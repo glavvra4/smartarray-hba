@@ -553,6 +553,14 @@ static void test_read_capacity(void)
 	ident.sectors = 0x100000000ULL;
 	emulate(&ident, cdb_10, sizeof(cdb_10), resp, &reply);
 	CHECK(memcmp(resp, large, sizeof(large)) == 0);
+	/* Nonzero LBA with PMI=0 or reserved bits in READ CAPACITY(10) are refused. */
+	{
+		static const u8 bad_lba[] = { 0x25, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+		static const u8 bad_res[] = { 0x25, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+		CHECK(emulate(&ident, bad_lba, sizeof(bad_lba), resp, &reply) == 0 && has_sense(&reply, 0x05, 0x24, 0x00));
+		CHECK(emulate(&ident, bad_res, sizeof(bad_res), resp, &reply) == 0 && has_sense(&reply, 0x05, 0x24, 0x00));
+	}
 	ident.sectors = 0xffffffffULL;
 	emulate(&ident, cdb_10, sizeof(cdb_10), resp, &reply);
 	CHECK(resp[0] == 0xff && resp[3] == 0xfe);

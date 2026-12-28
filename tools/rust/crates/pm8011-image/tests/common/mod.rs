@@ -3,19 +3,23 @@
 #![allow(clippy::unwrap_used, reason = "clippy exempts the test functions, but not their helpers")]
 
 use pm8011_image::checksum::recalculate_checksum8;
-use pm8011_image::{CpqLzhContainer, FIRMWARE_SLOTS, IMAGE_SIZE, update_slot_crc};
+use pm8011_image::{CpqLzhContainer, FIRMWARE_SLOTS, IMAGE_SIZE, build_mips_park_elf, update_slot_crc};
 
-/// The containers of the stock image, with a payload that starts as the stock one does.
-const CONTAINERS: [(usize, &str, &[u8]); 8] = [
-    (0x01_0100, "firmware.stp", b"\x7fELF iop"),
-    (0x1c_0000, "HOSTINIT.TMP", b"\x55\xaa hostinit"),
-    (0x1c_6000, "orca.tmp", b"orca"),
-    (0x20_0000, "aap2.mem", b"\x7fELF aap2"),
-    (0x24_0000, "aap2_zmr.mem", b"\x7fELF aap2 zmr"),
-    (0x29_0000, "aap1.mem", b"\x7fELF aap1"),
-    (0x2a_0000, "aap1_zmr.mem", b"\x7fELF aap1 zmr"),
-    (0x2c_0000, "flash.tmp", b"Flashlight FPGA Image Rev=0x38"),
-];
+/// Returns the containers of the stock image, with a payload that starts as the stock one does.
+///
+/// The programs of the FFR mode are ones the ILA accepts, at other addresses than the parked programs of an HBA image.
+fn containers() -> [(usize, &'static str, Vec<u8>); 8] {
+    [
+        (0x01_0100, "firmware.stp", build_mips_park_elf(0x8081_0000)),
+        (0x1c_0000, "HOSTINIT.TMP", b"\x55\xaa hostinit".to_vec()),
+        (0x1c_6000, "orca.tmp", b"orca".to_vec()),
+        (0x20_0000, "aap2.mem", build_mips_park_elf(0x8033_0000)),
+        (0x24_0000, "aap2_zmr.mem", b"\x7fELF aap2 zmr".to_vec()),
+        (0x29_0000, "aap1.mem", build_mips_park_elf(0x8019_0000)),
+        (0x2a_0000, "aap1_zmr.mem", b"\x7fELF aap1 zmr".to_vec()),
+        (0x2c_0000, "flash.tmp", b"Flashlight FPGA Image Rev=0x38".to_vec()),
+    ]
+}
 
 /// Returns the image, valid as a whole.
 pub(crate) fn synthetic_image() -> Vec<u8> {
@@ -85,8 +89,8 @@ pub(crate) fn synthetic_image() -> Vec<u8> {
         put(offset + 0x2c, &[blocks, 0, 0, 0, code_type, indicator]);
     }
 
-    for (offset, name, payload) in CONTAINERS {
-        put(offset, &CpqLzhContainer::encode(name, [0, 0, 0, 0x7b, 0x30], payload).unwrap());
+    for (offset, name, payload) in containers() {
+        put(offset, &CpqLzhContainer::encode(name, [0, 0, 0, 0x7b, 0x30], &payload).unwrap());
     }
     // The trailers; the balance bytes before them stay erased.
     for slot in &FIRMWARE_SLOTS {

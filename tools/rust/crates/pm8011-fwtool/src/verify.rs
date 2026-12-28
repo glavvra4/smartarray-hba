@@ -1,13 +1,17 @@
-//! The checks of an image whose headers are valid: checksums, unpacking and the contents of the components.
+//! The checks of an image whose headers are valid: checksums, the tables of `boot_cfg`, unpacking and the contents of
+//! the components.
 
 use pm8011_image::checksum::ila_image_checksum8;
-use pm8011_image::{FIRMWARE_SLOTS, FirmwareImage, SlotCrcReport, verify_boot_cfg_slots, verify_slot_crc};
+use pm8011_image::{BootCfg, FirmwareImage, IlaCore, SlotCrcReport, SlotLayout, validate_ila_elf, verify_slot_crc};
+
+use crate::summary;
 
 const ELF: &[u8] = b"\x7fELF";
 /// What the version of the ILA follows in its strings.
 const ILA_VERSION: &[u8] = b"PMC ILA: ILA version: ";
 
-/// The containers the boot chain needs and what their data starts with; `orca.tmp` has no signature.
+/// The containers the boot chain needs and what their data starts with; `orca.tmp` has no signature. The programs of
+/// the FFR mode also go through the checks of the ILA.
 const COMPONENTS: [(&str, &[u8]); 8] = [
     ("firmware.stp", ELF),
     ("HOSTINIT.TMP", b"\x55\xaa"),
@@ -49,18 +53,21 @@ pub(crate) fn check(bytes: &[u8], image: &FirmwareImage<'_>) -> Report {
     let sum = ila_image_checksum8(bytes);
     let sum_note = format!("{sum:#04x}");
     report.add("ILA checksum", if sum == 0 { Ok(sum_note) } else { Err(sum_note + ", expected 0x00") });
-    for slot in &FIRMWARE_SLOTS {
+    let layout = SlotLayout::of_image(bytes);
+    for slot in layout.slots() {
         let result = verify_slot_crc(bytes, slot).map_err(|error| error.to_string());
         report.add(&format!("slot {} CRC-32", slot.name), result.and_then(check_crc));
     }
-    let slots = verify_boot_cfg_slots(&image.boot_cfg().slots);
-    let slots = slots.map(|()| "aap1.mem, aap2.mem, firmware.stp".to_owned());
+    let slots = layout.verify_boot_cfg().map(|()| "aap1.mem, aap2.mem, firmware.stp".to_owned());
     report.add("boot_cfg slot table", slots.map_err(|error| error.to_string()));
+    let boot_cfg = image.boot_cfg();
+    report.add("initstring", check_initstring(boot_cfg));
+    report.add("CLD tables", check_cld(boot_cfg));
 
     for container in image.containers() {
         let name = container.name().as_str();
         let result = container.decompress().map_err(|error| error.to_string());
-        report.add(name, result.and_then(|(data, _)| check_signature(name, &data)));
+        report.add(name, result.and_then(|(data, _)| check_contents(name, &data)));
     }
     for (name, _) in COMPONENTS {
         if !image.containers().iter().any(|container| container.name().as_str() == name) {
@@ -87,13 +94,28 @@ fn check_crc(SlotCrcReport { stored, actual }: SlotCrcReport) -> Result<String, 
     }
 }
 
-fn check_signature(name: &str, data: &[u8]) -> Result<String, String> {
+/// Checks that the initstring is whole and has records: without them the ILA and the cores set up no registers.
+fn check_initstring(boot_cfg: &BootCfg<'_>) -> Result<String, String> {
+    let is_valid = boot_cfg.initstring.as_ref().is_ok_and(|initstring| !initstring.keys.is_empty());
+    let text = summary::initstring(boot_cfg);
+    if is_valid { Ok(text) } else { Err(text) }
+}
+
+/// Checks that all four tables have their mark.
+fn check_cld(boot_cfg: &BootCfg<'_>) -> Result<String, String> {
+    let text = summary::cld(boot_cfg);
+    if boot_cfg.cld.iter().all(Option::is_some) { Ok(text) } else { Err(text) }
+}
+
+fn check_contents(name: &str, data: &[u8]) -> Result<String, String> {
     let signature = COMPONENTS.iter().find(|component| component.0 == name).map_or(b"".as_slice(), |found| found.1);
-    if data.starts_with(signature) {
-        Ok(format!("{} B", data.len()))
-    } else {
-        Err(format!("data does not start with \"{}\"", signature.escape_ascii()))
+    if !data.starts_with(signature) {
+        return Err(format!("data does not start with \"{}\"", signature.escape_ascii()));
     }
+    if let Some(core) = [IlaCore::Aap1, IlaCore::Aap2, IlaCore::Iop].into_iter().find(|core| core.container() == name) {
+        validate_ila_elf(data, core).map_err(|error| format!("cannot be loaded by ILA: {error}"))?;
+    }
+    Ok(format!("{} B", data.len()))
 }
 
 /// Returns the version among the strings of the ILA: printable ASCII up to the end of the line or of the string.

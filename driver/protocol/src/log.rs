@@ -11,6 +11,9 @@ pub const LOG_MAGIC: u32 = u32::from_le_bytes(*b"LOG1");
 pub const LOG_FLAG_PANIC: u32 = 1 << 0;
 /// The bit of [`LogRingHeader::flags`]: the firmware stopped on an exception of the CPU.
 pub const LOG_FLAG_EXCEPTION: u32 = 1 << 1;
+/// The bit of [`LogRingHeader::flags`]: the text has filled the ring once, so all of it is text even when
+/// [`LogRingHeader::write_pos`] is small again after 2^32 bytes. A firmware of the protocol 1.1 does not set it.
+pub const LOG_FLAG_WRAPPED: u32 = 1 << 2;
 /// The offset of the ring in BAR0 when there is no table that tells it.
 pub const DEFAULT_LOG_OFFSET: u32 = 0x2000;
 /// The size of the ring with its header.
@@ -26,7 +29,7 @@ wire_struct! {
         0x04 => capacity: u32,
         /// The number of bytes ever written, modulo 2^32. The next byte goes to `write_pos % capacity`.
         0x08 => write_pos: u32,
-        /// [`LOG_FLAG_PANIC`] and [`LOG_FLAG_EXCEPTION`].
+        /// [`LOG_FLAG_PANIC`], [`LOG_FLAG_EXCEPTION`] and [`LOG_FLAG_WRAPPED`].
         0x0c => flags: u32,
     }
 }
@@ -42,8 +45,9 @@ pub fn extract_log(header: &LogRingHeader, data: &[u8], out: &mut [u8]) -> usize
     }
     let Some(ring) = data.get(..capacity) else { return 0 };
     let written = header.write_pos as usize;
-    let len = written.min(capacity).min(out.len());
-    let start = (written - len) % capacity;
+    let is_full = header.flags & LOG_FLAG_WRAPPED != 0 || written >= capacity;
+    let len = if is_full { capacity } else { written }.min(out.len());
+    let start = (written % capacity + capacity - len) % capacity;
     let until_end = len.min(capacity - start);
     out[..until_end].copy_from_slice(&ring[start..start + until_end]);
     out[until_end..len].copy_from_slice(&ring[..len - until_end]);
@@ -52,7 +56,7 @@ pub fn extract_log(header: &LogRingHeader, data: &[u8], out: &mut [u8]) -> usize
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_MAGIC, LogRingHeader, extract_log};
+    use super::{LOG_FLAG_PANIC, LOG_FLAG_WRAPPED, LOG_MAGIC, LogRingHeader, extract_log};
     use crate::wire::image;
 
     fn header(write_pos: u32) -> LogRingHeader {
@@ -90,6 +94,30 @@ mod tests {
     fn a_short_buffer_gets_the_newest_bytes() {
         assert_eq!(extract::<4>(&header(11), b"ijkdefgh"), (*b"hijk", 4));
         assert_eq!(extract::<2>(&header(3), b"abc\0\0\0\0\0"), (*b"bc", 2));
+    }
+
+    #[test]
+    fn a_ring_that_was_filled_stays_full_when_the_position_starts_again() {
+        let filled = |write_pos| LogRingHeader { flags: LOG_FLAG_WRAPPED, ..header(write_pos) };
+        assert_eq!(extract::<8>(&filled(3), b"ijkdefgh"), (*b"defghijk", 8));
+        assert_eq!(extract::<8>(&filled(0), b"abcdefgh"), (*b"abcdefgh", 8));
+        assert_eq!(extract::<4>(&filled(1), b"ibcdefgh"), (*b"fghi", 4));
+        // Another flag says nothing about the text.
+        let stopped = LogRingHeader { flags: LOG_FLAG_PANIC, ..header(3) };
+        assert_eq!(extract::<8>(&stopped, b"abc\0\0\0\0\0"), (*b"abc.....", 3));
+    }
+
+    #[test]
+    fn the_text_keeps_its_order_when_the_position_passes_32_bits() {
+        let mut data = *b"abcdefgh";
+        let mut write_pos = u32::MAX - 1;
+        for (byte, text) in [(b'1', b"habcdef1"), (b'2', b"abcdef12"), (b'3', b"bcdef123"), (b'4', b"cdef1234")] {
+            data[(write_pos % 8) as usize] = byte;
+            write_pos = write_pos.wrapping_add(1);
+            let header = LogRingHeader { flags: LOG_FLAG_WRAPPED, ..header(write_pos) };
+            assert_eq!(extract::<8>(&header, &data), (*text, 8), "{write_pos:#x}");
+        }
+        assert_eq!(write_pos, 2);
     }
 
     #[test]

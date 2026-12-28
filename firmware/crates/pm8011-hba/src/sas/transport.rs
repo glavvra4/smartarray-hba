@@ -5,6 +5,9 @@
 //! it can run any more. After an error of a transfer that is known only once its PHY is stopped, so such an error
 //! restarts the PHY, and the other commands of the device end as [`StatusCode::Aborted`].
 
+use core::mem;
+
+use pm8011_boot::line::LineBuf;
 use pm8011_pac::sas::PhyId;
 use pm8011_proto::cfg::Capabilities;
 use pm8011_proto::queue::{Direction, Opcode, Sqe, SqeFlags, StatusCode};
@@ -23,7 +26,7 @@ use super::iost::{
 use super::itct::{ItctDevice, ItctEntry, ItctPool};
 use super::phy::{Device, DeviceKind, PhyRuntime, PhyState, Recovery, SasHw, SasHwError, StopReason};
 use super::sgl::{LIST_SIZE, ListPool, SglList};
-use crate::bus::{DmaEngine, DmaError};
+use crate::bus::{AlignedBuf, DmaEngine, DmaError};
 use crate::command::bare;
 use crate::identity::{MAX_DEPTH, MAX_QUEUE_PAIRS, MAX_TRANSFER_BYTES};
 use crate::transport::{CommandId, Finished, Request, Transport, TransportOutcome};
@@ -38,6 +41,8 @@ const IDENTIFY_TIMEOUT_MS: u64 = 35_000;
 const READ_LOG_TIMEOUT_MS: u64 = 5000;
 /// The most events that are handled in a row.
 const MAX_EVENTS: usize = 64;
+/// The most events that wait in the chip: the sizes of its two queues for them.
+const EVENTS_IN_CHIP: usize = 0x400 + 0x20;
 /// The bits ERR and DF of the status of a SATA device.
 const ATA_FAILED: u8 = 0x21;
 /// The bit ERR alone.
@@ -57,7 +62,7 @@ enum FinishedSlot {
 
 impl FinishedSlot {
     fn take(&mut self) -> Option<Finished> {
-        match core::mem::replace(self, Self::Empty) {
+        match mem::replace(self, Self::Empty) {
             Self::Empty => None,
             Self::Ready(finished) => Some(finished),
         }
@@ -125,6 +130,8 @@ pub struct SasTransport<'a, H> {
     memory: &'a mut SasMemory,
     frame: ReceivedFrame,
     last_tick_ms: u64,
+    /// The PHYs whose state has changed since [`Transport::take_phy_events`], one bit for each.
+    pending_phy_events: u16,
 }
 
 impl<'a, H: SasHw> SasTransport<'a, H> {
@@ -139,7 +146,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             }
         }
         let (itct, lists, frame) = (ItctPool::new(), ListPool::default(), ReceivedFrame::new());
-        Self { hw, present, phys, itct, lists, memory, frame, last_tick_ms: 0 }
+        Self { hw, present, phys, itct, lists, memory, frame, last_tick_ms: 0, pending_phy_events: 0 }
     }
 
     /// Writes the state of all PHYs to the host.
@@ -233,9 +240,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let kind = CommandKind::Stp { ncq_tag, returns_fis, recovers, reads_error_log };
         let iost_kind = if returns_fis { IostKind::StpWithFis } else { IostKind::Stp };
         let active = ActiveCommand { list, answer, ..new_command(request, phy, kind) };
-        self.launch(&device, active, iost_kind, data, |tags| {
-            Slot::stp_command(tags, &command.fis, protocol, command.ncq_tag, reads_error_log)
-        })
+        self.launch(&device, active, iost_kind, data, &Outgoing::Stp { command: &command, protocol, reads_error_log })
     }
 
     /// Sends a SCSI command to a SAS device.
@@ -251,7 +256,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let (data, list) = self.place_data(request, dma)?;
         let kind = CommandKind::Ssp { lun: command.lun };
         let active = ActiveCommand { list, answer, ..new_command(request, phy, kind) };
-        self.launch(&device, active, IostKind::Ssp, data, |tags| Slot::ssp_command(tags, &command))
+        self.launch(&device, active, IostKind::Ssp, data, &Outgoing::Ssp(&command))
     }
 
     /// Sends a task management function to a SAS device.
@@ -273,9 +278,8 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             return Ok(Started::Ended(TransportOutcome { detail: TmfResponse::Complete as u32, ..OK }));
         }
         let active = new_command(request, phy, CommandKind::Tmf { function, lun: command.lun, managed });
-        self.launch(&device, active, IostKind::Management, Data::None, |tags| {
-            Slot::ssp_task(tags, &command.lun, function, managed)
-        })
+        let frame = Outgoing::Task { lun: &command.lun, function, managed };
+        self.launch(&device, active, IostKind::Management, Data::None, &frame)
     }
 
     /// Sends a request to an expander.
@@ -301,7 +305,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let body = buffer.get_mut(..sqe.data_len as usize).ok_or(UNSUPPORTED)?;
         dma.dma_read_host(sqe.sgl_addr, body)?;
         let active = ActiveCommand { answer, ..new_command(request, phy, CommandKind::Smp) };
-        self.launch(&device, active, IostKind::Management, Data::None, |tags| Slot::smp_request(tags, body))
+        self.launch(&device, active, IostKind::Management, Data::None, &Outgoing::Smp(body))
     }
 
     /// Returns the PHY and the device of a `target_id`: the number of a PHY or a handle.
@@ -345,8 +349,8 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             return Ok((transfer(Place::Host(sqe.sgl_addr)), None));
         }
 
-        let mut raw = [0_u8; LIST_SIZE];
-        let raw = raw.get_mut(..usize::from(sqe.sgl_count) * 16).ok_or(INVALID)?;
+        let mut raw = AlignedBuf([0; LIST_SIZE]);
+        let raw = raw.0.get_mut(..usize::from(sqe.sgl_count) * 16).ok_or(INVALID)?;
         require(sqe.sgl_addr.is_multiple_of(16) && limit.reaches(sqe.sgl_addr, raw.len() as u64))?;
         require(!raw.is_empty())?;
         dma.dma_read_host(sqe.sgl_addr, raw)?;
@@ -365,13 +369,13 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
     }
 
     /// Gives a command to the hardware. Nothing of it stays when that fails.
-    fn launch<S: Into<Option<Slot>>>(
+    fn launch(
         &mut self,
         device: &Device,
         command: ActiveCommand,
         kind: IostKind,
         data: Data,
-        frame: impl FnOnce(Tags) -> S,
+        frame: &Outgoing<'_>,
     ) -> Result<Started, TransportOutcome> {
         let Some(tag) = self.memory.iost.allocate(ActiveCommand { data_len: data.length(), ..command }) else {
             if let Some(slot) = command.list {
@@ -379,8 +383,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             }
             return Err(BUSY);
         };
-        let slot: Option<Slot> = frame(Tags { itct: device.tag, iost: tag }).into();
-        let Some(slot) = slot else {
+        let Some(slot) = frame.slot(Tags { itct: device.tag, iost: tag }) else {
             self.release(tag);
             return Err(INVALID);
         };
@@ -420,43 +423,60 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         }
     }
 
-    /// Ends the commands of a PHY that a rule accepts as aborted, then the one in `failed` with its own result. The
-    /// other commands of the device go on.
+    /// Ends the commands of a PHY that its device has dropped as aborted, then the one in `failed` with its own result.
+    /// The other commands of the device go on. The entries of the commands in `taken` have come back from the hardware
+    /// already.
     ///
-    /// The device has dropped the commands, but data of them may still be on its way to the memory of the host. When it
-    /// does not get there in time, the PHY restarts and all its commands end.
+    /// Data of the commands may still be on its way to the memory of the host. When it does not get there in time, the
+    /// PHY restarts, all its commands end, and the result is `false`.
     fn abort(
         &mut self,
         phy: PhyId,
-        failed: Option<(IostTag, TransportOutcome)>,
+        dropped: &Dropped,
+        failed: (IostTag, TransportOutcome),
+        taken: &[IostTag],
         now_ms: u64,
-        is_affected: impl Fn(IostTag, &ActiveCommand) -> bool,
-    ) {
+    ) -> bool {
         if !self.hw.pause_phy_bdma(phy) {
             self.hw.resume_phy_bdma(phy);
-            return self.restart(phy, StatusCode::Aborted, failed, now_ms);
+            self.restart(phy, StatusCode::Aborted, Some(failed), now_ms);
+            return false;
         }
         for number in 0..IOST_COUNT as u16 {
             let Some((tag, command)) = self.memory.iost.at(number) else { continue };
-            let is_failed = failed.is_some_and(|(other, _)| other == tag);
-            if command.phy == phy && !is_failed && is_affected(tag, command) {
-                // An entry that the hardware does not give back is refused at its next use.
-                let _ = self.hw.take_iost(number);
+            if command.phy == phy && tag != failed.0 && dropped.contains(tag, command) {
+                self.take_back(tag, taken);
                 self.finish(tag, ABORTED);
             }
         }
-        if let Some((tag, outcome)) = failed {
-            // As above.
-            let _ = self.hw.take_iost(tag.index());
-            self.finish(tag, outcome);
-        }
+        self.take_back(failed.0, taken);
+        self.finish(failed.0, failed.1);
         self.hw.resume_phy_bdma(phy);
+        true
+    }
+
+    /// Takes the entry of a command back from the hardware unless it is one of those in `taken`.
+    fn take_back(&mut self, tag: IostTag, taken: &[IostTag]) {
+        if !taken.contains(&tag) {
+            // An entry that the hardware does not give back is refused at its next use.
+            let _ = self.hw.take_iost(tag.index());
+        }
+    }
+
+    /// Changes the state of a PHY and remembers it for the host. The same state again is no news.
+    fn set_state(&mut self, phy: PhyId, state: PhyState) {
+        let runtime = &mut self.phys[index(phy)];
+        if runtime.state != state {
+            runtime.state = state;
+            self.pending_phy_events |= 1 << phy.number();
+        }
     }
 
     fn start_phy(&mut self, phy: PhyId, now_ms: u64) {
+        self.set_state(phy, PhyState::Down);
         let runtime = &mut self.phys[index(phy)];
         self.hw.start_phy(phy, runtime.rates);
-        (runtime.state, runtime.started_ms, runtime.saw_signal) = (PhyState::Down, Some(now_ms), false);
+        (runtime.started_ms, runtime.saw_signal) = (Some(now_ms), false);
     }
 
     /// Stops a PHY, forgets its device and ends its commands. When its transfers do not end, the commands stay and
@@ -473,19 +493,19 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
     /// Forgets the device of a PHY whose transfers have ended, ends its commands, the one with its own result last, and
     /// starts the PHY again when the reason says so.
     fn end_stop(&mut self, phy: PhyId, reason: StopReason, now_ms: u64) {
-        let runtime = &mut self.phys[index(phy)];
-        let device = runtime.device().copied();
-        (runtime.state, runtime.stopping) = (PhyState::Disabled, None);
+        let device = self.phys[index(phy)].device().copied();
+        self.phys[index(phy)].stopping = None;
+        self.set_state(phy, PhyState::Disabled);
         if let Some(device) = device {
             self.hw.detach(phy, device.tag);
             self.itct.free(device.tag);
         }
         let recovery = device.and_then(|device| device.recovery);
         if recovery.is_some() {
-            self.hw.log_event(format_args!("NCQ recovery phy={} fail", phy.number()));
+            self.log_recovery(phy, "fail");
         }
         let is_reset = reason.restarts && reason.status != StatusCode::LinkDown;
-        self.hw.log_event(format_args!("PHY {}: {}", phy.number(), if is_reset { "reset" } else { "down" }));
+        self.hw.log_event(phy_line(phy).put_str(if is_reset { "reset" } else { "down" }));
 
         let failed = reason.failed.or(recovery.and_then(|recovery| recovery.named));
         for number in 0..IOST_COUNT as u16 {
@@ -547,12 +567,13 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
     /// Takes a link that is ready, or starts the PHY again: once for a signal, as the stock firmware does, and each
     /// time the limit is over.
     fn wait_for_link(&mut self, phy: PhyId, now_ms: u64) {
-        let runtime = &mut self.phys[index(phy)];
         if let Some(rate) = self.hw.accept_link(phy) {
-            (runtime.state, runtime.up_since_ms) = (PhyState::Up(rate), now_ms);
-            self.hw.log_event(format_args!("PHY {}: up {}", phy.number(), rate_name(rate)));
+            self.set_state(phy, PhyState::Up(rate));
+            self.phys[index(phy)].up_since_ms = now_ms;
+            self.hw.log_event(phy_line(phy).put_str("up ").put_str(rate_name(rate)));
             return;
         }
+        let runtime = &mut self.phys[index(phy)];
         // The stack may start long after the clock, and the start itself does not know the time.
         let started_ms = *runtime.started_ms.get_or_insert(now_ms);
         let has_new_signal = self.hw.take_link_events(phy).has_signal && !runtime.saw_signal;
@@ -589,20 +610,31 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
     }
 
     fn log_error(&mut self, name: &str, phy: PhyId, detail: u32) {
-        self.hw.log_event(format_args!("IMQ: {name} phy={} detail={detail:#x}", phy.number()));
+        let mut line = LineBuf::new();
+        line.put_str("IMQ: ").put_str(name).put_str(" phy=").put_u32_dec(u32::from(phy.number()));
+        line.put_str(" detail=0x").put_hex(detail);
+        self.hw.log_event(&mut line);
+    }
+
+    fn log_recovery(&mut self, phy: PhyId, step: &str) {
+        let mut line = LineBuf::new();
+        line.put_str("NCQ recovery phy=").put_u32_dec(u32::from(phy.number())).put_byte(b' ').put_str(step);
+        self.hw.log_event(&mut line);
     }
 
     /// Gives the slot of a data descriptor back and ends its command. The data of the command has not moved, so its PHY
     /// restarts.
     fn free_stuck_slot(&mut self, element: u32, status: u32, detail: u32, now_ms: u64) {
+        let mut line = LineBuf::new();
+        line.put_str("IMQ: the slot 0x").put_hex(element);
         let Some(slot) = self.hw.stuck_slot(element) else {
-            self.hw.log_event(format_args!("IMQ: the slot {element:#x} is not in a queue of descriptors"));
+            self.hw.log_event(line.put_str(" is not in a queue of descriptors"));
             return;
         };
         let command = self.memory.iost.get(slot.iost).copied();
         let Some(command) = command.filter(|_| status == SLOT_IS_STUCK) else {
-            let tag = slot.iost.raw();
-            self.hw.log_event(format_args!("IMQ: the slot {element:#x} of the tag {tag:#06x} has no command to end"));
+            line.put_str(" of the tag 0x").put_hex_u16(slot.iost.raw()).put_str(" has no command to end");
+            self.hw.log_event(&mut line);
             self.hw.free_stuck_slot(element, slot.space);
             return;
         };
@@ -652,9 +684,9 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let Some(tag) = self.itct.allocate() else { return };
         self.hw.attach(phy, tag, &ItctEntry::new(itct_device, rate, tag));
         let device = Device { tag, kind, recovery: None, ncq_error_pending: false };
-        self.phys[index(phy)].state = PhyState::Attached(rate, device);
-        let name = if matches!(kind, DeviceKind::Sata(_)) { "SATA" } else { "SAS" };
-        self.hw.log_event(format_args!("PHY {}: attached {name} h={}", phy.number(), tag.index()));
+        self.set_state(phy, PhyState::Attached(rate, device));
+        let text = if matches!(kind, DeviceKind::Sata(_)) { "attached SATA h=" } else { "attached SAS h=" };
+        self.hw.log_event(phy_line(phy).put_str(text).put_u32_dec(u32::from(tag.index())));
     }
 
     /// Ends the command of an event. An event of a command that has ended already is dropped, unless it is an error of
@@ -774,16 +806,8 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
 
     /// Ends the commands that a task management function has aborted in the device, then the function itself.
     fn abort_managed(&mut self, tag: IostTag, task: &ActiveCommand, outcome: TransportOutcome, now_ms: u64) {
-        self.abort(task.phy, Some((tag, outcome)), now_ms, |tag, command| {
-            let CommandKind::Tmf { function, lun, managed } = task.kind else { return false };
-            let CommandKind::Ssp { lun: other } = command.kind else { return false };
-            match function {
-                TmfFunction::AbortTask => managed == Some(tag),
-                TmfFunction::AbortTaskSet | TmfFunction::ClearTaskSet | TmfFunction::LogicalUnitReset => lun == other,
-                TmfFunction::ItNexusReset => true,
-                TmfFunction::QueryTask => false,
-            }
-        });
+        let CommandKind::Tmf { function, lun, managed } = task.kind else { return };
+        self.abort(task.phy, &Dropped::Tasks { function, lun, managed }, (tag, outcome), &[tag], now_ms);
     }
 
     /// Handles an error of a SATA device that names no command: it concerns the whole queue.
@@ -823,19 +847,23 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             // The link stays: its reset would erase the log, which the host is going to read.
             device.ncq_error_pending = true;
             self.hw.set_recovery(device.tag, false);
-            let failed = match command {
+            match command {
                 Some((tag, residual, command)) => {
-                    (tag, pass_fis(&command, StatusCode::DeviceError, residual, &fis, dma))
+                    let outcome = pass_fis(&command, StatusCode::DeviceError, residual, &fis, dma);
+                    self.abort(phy, &Dropped::Queue, (tag, outcome), &[tag], now_ms);
                 }
                 // The host has to learn of the error, and the length 0 of the FIS says that the command is not known.
-                None => (first, fis_outcome(&fis, StatusCode::DeviceError, 0, 0)),
-            };
-            return self.abort(phy, Some(failed), now_ms, |_, other| other.ncq_tag().is_some());
+                None => {
+                    let outcome = fis_outcome(&fis, StatusCode::DeviceError, 0, 0);
+                    self.abort(phy, &Dropped::Queue, (first, outcome), &[], now_ms);
+                }
+            }
+            return;
         }
         let named = command.map(|(tag, residual, _)| (tag, fis_outcome(&fis, StatusCode::DeviceError, residual, 0)));
         device.recovery = Some(Recovery { fis, named });
         let device = *device;
-        self.hw.log_event(format_args!("NCQ recovery phy={} start", phy.number()));
+        self.log_recovery(phy, "start");
         self.hw.set_recovery(device.tag, true);
         let place = Place::Ddr(self.hw.log_address(phy));
         let data = Data::Transfer { access: Access::Read, length: NCQ_LOG_SIZE as u32, place };
@@ -848,7 +876,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             list: None,
             deadline_ms: Some(now_ms + READ_LOG_TIMEOUT_MS),
         };
-        if self.launch(&device, read_log, IostKind::Stp, data, Slot::stp_read_log).is_err() {
+        if self.launch(&device, read_log, IostKind::Stp, data, &Outgoing::ReadLog).is_err() {
             self.restart(phy, StatusCode::Aborted, None, now_ms);
         }
     }
@@ -862,17 +890,28 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             Some((tag, *command, fis))
         });
         let Some((blamed, command, fis)) = blamed else { return self.give_recovery_up(phy, now_ms, dma) };
-        let outcome = match self.take_residual(blamed, &command, detail) {
+        // The entry of the command that the event has named came back with the event.
+        let named = self.phys[index(phy)].device().and_then(|device| device.recovery?.named);
+        let residual = match named {
+            Some((tag, outcome)) if tag == blamed => Ok(outcome.residual),
+            _ => self.take_residual(blamed, &command, detail),
+        };
+        let outcome = match residual {
             Ok(residual) => pass_fis(&command, StatusCode::DeviceError, residual, &fis, dma),
             Err(outcome) => return self.restart(phy, StatusCode::Aborted, Some((blamed, outcome)), now_ms),
         };
         self.finish(tag, OK);
-        if let Some(device) = self.phys[index(phy)].device_mut() {
-            device.recovery = None;
+        if let Some(device) = self.phys[index(phy)].device() {
             self.hw.set_recovery(device.tag, false);
         }
-        self.hw.log_event(format_args!("NCQ recovery phy={} ok", phy.number()));
-        self.abort(phy, Some((blamed, outcome)), now_ms, |_, command| command.ncq_tag().is_some());
+        let taken = [blamed, named.map_or(blamed, |(tag, _)| tag)];
+        // A restart of the PHY ends the recovery as failed.
+        if self.abort(phy, &Dropped::Queue, (blamed, outcome), &taken, now_ms) {
+            if let Some(device) = self.phys[index(phy)].device_mut() {
+                device.recovery = None;
+            }
+            self.log_recovery(phy, "ok");
+        }
     }
 
     /// Restarts a PHY whose device has not told which command has failed. The command that the event has named, if
@@ -885,6 +924,28 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             Some((tag, pass_fis(command, outcome.status, outcome.residual, &fis, dma)))
         });
         self.restart(phy, StatusCode::Aborted, failed, now_ms);
+    }
+
+    /// Takes the events that are left after a reset without a look at the commands, and gives their frames and slots
+    /// back. `stopped` has the PHYs that the reset has started again.
+    ///
+    /// The first frame of a device may be among them, and no device sends it twice: its PHY starts again too.
+    fn drop_events(&mut self, mut stopped: u8, now_ms: u64) {
+        for _ in 0..EVENTS_IN_CHIP {
+            let Some(words) = self.hw.next_event() else { break };
+            let event = Event::parse(words);
+            let has_frame = event.header.is_some_and(|header| self.hw.take_frame(header, &mut self.frame));
+            if let EventKind::StuckSlot { element, .. } = event.kind
+                && let Some(slot) = self.hw.stuck_slot(element)
+            {
+                self.hw.free_stuck_slot(element, slot.space);
+            }
+            let bit = 1_u8 << event.phy.number();
+            if has_frame && stopped & bit == 0 && self.phys[index(event.phy)].state == PhyState::Down {
+                self.start_phy(event.phy, now_ms);
+                stopped |= bit;
+            }
+        }
     }
 }
 
@@ -911,6 +972,7 @@ impl<H: SasHw> Transport for SasTransport<'_, H> {
                 | Opcode::IdentifyController
                 | Opcode::EchoDma
                 | Opcode::LoadWcs
+                | Opcode::AsyncEvent
                 | Opcode::FlashInfo
                 | Opcode::FlashRead
                 | Opcode::FlashWriteSector
@@ -939,21 +1001,82 @@ impl<H: SasHw> Transport for SasTransport<'_, H> {
         self.memory.finished.pop()
     }
 
-    fn reset(&mut self) -> Result<(), DmaError> {
+    fn take_phy_events(&mut self) -> u16 {
+        mem::take(&mut self.pending_phy_events)
+    }
+
+    fn reset(&mut self, now_ms: u64) -> Result<(), DmaError> {
         let mut result = Ok(());
+        let mut stopped = 0_u8;
         for phy in PhyId::ALL {
-            let stopping = self.phys[index(phy)].stopping;
-            let is_used = self.memory.iost.iter().any(|(_, command)| command.phy == phy);
-            if stopping.is_none() && !is_used {
+            let runtime = &self.phys[index(phy)];
+            let stopping = runtime.stopping;
+            // A PHY without a link has no device, no command and nothing that the last host has left.
+            if stopping.is_none() && matches!(runtime.state, PhyState::Disabled | PhyState::Down) {
                 continue;
             }
             let reason = StopReason { status: StatusCode::Aborted, failed: None, restarts: true };
-            if self.stop(phy, stopping.unwrap_or(reason), self.last_tick_ms).is_err() {
+            if self.stop(phy, stopping.unwrap_or(reason), now_ms).is_err() {
                 result = Err(DmaError::Timeout);
             }
+            stopped |= 1 << phy.number();
         }
+        self.drop_events(stopped, now_ms);
         self.memory.finished.clear();
         result
+    }
+}
+
+/// A frame that starts a command.
+enum Outgoing<'a> {
+    /// A FIS of the host.
+    Stp { command: &'a StpExecCmd, protocol: StpProtocol, reads_error_log: bool },
+    /// A SCSI command.
+    Ssp(&'a SspExecCmd),
+    /// A task management function.
+    Task { lun: &'a [u8; 8], function: TmfFunction, managed: Option<IostTag> },
+    /// A request to an expander.
+    Smp(&'a [u8]),
+    /// The read of the log of the errors of NCQ by the firmware itself.
+    ReadLog,
+}
+
+impl Outgoing<'_> {
+    /// Returns the slot with the frame, `None` for a request that does not fit.
+    fn slot(&self, tags: Tags) -> Option<Slot> {
+        match *self {
+            Self::Stp { command, protocol, reads_error_log } => {
+                Some(Slot::stp_command(tags, &command.fis, protocol, command.ncq_tag, reads_error_log))
+            }
+            Self::Ssp(command) => Some(Slot::ssp_command(tags, command)),
+            Self::Task { lun, function, managed } => Some(Slot::ssp_task(tags, lun, function, managed)),
+            Self::Smp(request) => Slot::smp_request(tags, request),
+            Self::ReadLog => Some(Slot::stp_read_log(tags)),
+        }
+    }
+}
+
+/// The commands that a device has dropped.
+enum Dropped {
+    /// All that are queued, after an error of NCQ.
+    Queue,
+    /// Those that a task management function is about.
+    Tasks { function: TmfFunction, lun: [u8; 8], managed: Option<IostTag> },
+}
+
+impl Dropped {
+    /// Returns whether a command of the device is one of them.
+    fn contains(&self, tag: IostTag, command: &ActiveCommand) -> bool {
+        match (self, command.kind) {
+            (Self::Queue, _) => command.ncq_tag().is_some(),
+            (Self::Tasks { function, lun, managed }, CommandKind::Ssp { lun: other }) => match function {
+                TmfFunction::AbortTask => *managed == Some(tag),
+                TmfFunction::AbortTaskSet | TmfFunction::ClearTaskSet | TmfFunction::LogicalUnitReset => *lun == other,
+                TmfFunction::ItNexusReset => true,
+                TmfFunction::QueryTask => false,
+            },
+            (Self::Tasks { .. }, _) => false,
+        }
     }
 }
 
@@ -1000,6 +1123,13 @@ const fn is_ata_reset(protocol: StpProtocol) -> bool {
         StpProtocol::SrstAssert | StpProtocol::SrstDeassert | StpProtocol::DeviceReset => true,
         StpProtocol::NonData | StpProtocol::Pio | StpProtocol::Dma | StpProtocol::Ncq => false,
     }
+}
+
+/// Returns the start of a line of the log about a PHY.
+fn phy_line(phy: PhyId) -> LineBuf {
+    let mut line = LineBuf::new();
+    line.put_str("PHY ").put_u32_dec(u32::from(phy.number())).put_str(": ");
+    line
 }
 
 /// Returns the name of a rate for the log.

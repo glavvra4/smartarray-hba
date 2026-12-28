@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_pac::sas::PhyId;
 use pm8011_proto::queue::StatusCode;
 use pm8011_proto::sas::{FIS_SIZE, LinkRate, LinkState, NO_HANDLE, PhyControlCmd, PhyInfoEntry, PhyProtocol};
@@ -26,12 +27,21 @@ pub enum SasHwError {
     NoSlot,
 }
 
+impl SasHwError {
+    /// Appends the text of the error to a line.
+    pub fn describe(&self, line: &mut LineBuf) {
+        match self {
+            Self::Timeout(what) => line.put_str("no end in time: ").put_str(what),
+            Self::NoSlot => line.put_str("no free slot for a frame"),
+        };
+    }
+}
+
 impl fmt::Display for SasHwError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timeout(what) => write!(f, "no end in time: {what}"),
-            Self::NoSlot => f.write_str("no free slot for a frame"),
-        }
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 
@@ -172,7 +182,7 @@ pub trait SasHw {
     fn data_space(&mut self, index: u16) -> u8;
 
     /// Writes a line to the log that the host reads. A block without a log drops it.
-    fn log_event(&mut self, _line: fmt::Arguments<'_>) {}
+    fn log_event(&mut self, _line: &mut LineBuf) {}
 }
 
 /// The slot of a data descriptor that the sequencer has not given back.

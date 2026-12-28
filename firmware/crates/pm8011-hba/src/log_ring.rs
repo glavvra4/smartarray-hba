@@ -3,10 +3,9 @@
 //! The functions keep no state: the caller holds the position, because the host can write to the ring itself. They work
 //! by whole words, do not allocate and do not panic, so the handler of an exception can use them.
 
-use core::fmt::{self, Write as _};
 use core::mem::offset_of;
 
-use pm8011_proto::log::{DEFAULT_LOG_SIZE, LOG_MAGIC, LogRingHeader};
+use pm8011_proto::log::{DEFAULT_LOG_SIZE, LOG_FLAG_WRAPPED, LOG_MAGIC, LogRingHeader};
 
 /// The number of words in the ring with its header.
 pub const RING_WORDS: usize = DEFAULT_LOG_SIZE as usize / 4;
@@ -46,7 +45,11 @@ pub fn format(memory: &impl RingMemory) {
 }
 
 /// Writes the text at a position, shows the new position to the host and returns it.
+///
+/// The text that fills the ring for the first time sets [`LOG_FLAG_WRAPPED`]: the position alone tells that only until
+/// it starts again after 2^32 bytes.
 pub fn append(memory: &impl RingMemory, mut position: u32, mut text: &[u8]) -> u32 {
+    let was_filled = position >= CAPACITY;
     while !text.is_empty() {
         let place = (position % CAPACITY) as usize;
         let (index, start) = (HEADER_WORDS + place / 4, place % 4);
@@ -63,28 +66,10 @@ pub fn append(memory: &impl RingMemory, mut position: u32, mut text: &[u8]) -> u
     memory.sync();
     memory.write(WRITE_POS, position);
     memory.sync();
-    position
-}
-
-/// Writes a line and its end at a position, as [`append`] does, and returns the new position.
-pub fn append_line(memory: &impl RingMemory, position: u32, line: fmt::Arguments<'_>) -> u32 {
-    let mut writer = LineWriter { memory, position };
-    // The ring takes any text; only a value that cannot be formatted fails, and it leaves the line short.
-    let _ = writer.write_fmt(line);
-    append(memory, writer.position, b"\n")
-}
-
-/// The ring as the target of a formatted text.
-struct LineWriter<'a, M> {
-    memory: &'a M,
-    position: u32,
-}
-
-impl<M: RingMemory> fmt::Write for LineWriter<'_, M> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.position = append(self.memory, self.position, text.as_bytes());
-        Ok(())
+    if !was_filled && position >= CAPACITY {
+        set_flags(memory, LOG_FLAG_WRAPPED);
     }
+    position
 }
 
 /// Sets bits of [`LogRingHeader::flags`].
@@ -102,9 +87,9 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use pm8011_proto::log::{LOG_MAGIC, LogRingHeader, extract_log};
+    use pm8011_proto::log::{LOG_FLAG_WRAPPED, LOG_MAGIC, LogRingHeader, extract_log};
 
-    use super::{CAPACITY, RING_WORDS, RingMemory, append, append_line, format, set_flags};
+    use super::{CAPACITY, RING_WORDS, RingMemory, append, format, set_flags};
 
     /// The words of the ring and the indices of the writes between two calls of `sync`.
     struct MockMemory {
@@ -173,11 +158,18 @@ mod tests {
     }
 
     #[test]
-    fn a_formatted_line_goes_on_from_the_position() {
+    fn a_ring_that_was_filled_is_full_after_the_position_has_started_again() {
         let memory = MockMemory::formatted();
-        let position = append(&memory, 0, b"HBA\n");
-        assert_eq!(append_line(&memory, position, format_args!("PHY {}: {}", 3, "down")), 16);
-        assert_eq!((memory.header().write_pos, memory.text().as_str()), (16, "HBA\nPHY 3: down\n"));
+        let position = append(&memory, 0, &[b'.'; CAPACITY as usize - 1]);
+        assert_eq!(memory.header().flags, 0);
+        append(&memory, position, b".");
+        assert_eq!(memory.header().flags, LOG_FLAG_WRAPPED);
+        // The position passes 2^32 after the first byte.
+        let position = append(&memory, u32::MAX, &[b'x'; 41]);
+        assert_eq!((position, memory.header().write_pos), (40, 40));
+        let text = memory.text();
+        assert_eq!(text.len(), CAPACITY as usize);
+        assert!(text.ends_with(&"x".repeat(40)), "{text}");
     }
 
     #[test]

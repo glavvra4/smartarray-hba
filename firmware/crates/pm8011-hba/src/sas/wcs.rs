@@ -1,10 +1,11 @@
 //! The microcode of the sequencer (WCS) that the owner of the board supplies.
 //!
 //! Nothing in the data tells the revision or that the table is right: the owner compares its SHA-256
-//! (`docs/flashing-and-recovery.md`), and the console shows its CRC-32.
+//! (`docs/recovery-runbook.md`, 1.4), and the console shows its CRC-32.
 
 use core::fmt;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_pac::spc::AsicRevision;
 use pm8011_proto::crc32::crc32_update;
 use pm8011_proto::queue::StatusCode;
@@ -26,13 +27,25 @@ pub enum WcsError {
     Empty,
 }
 
+impl WcsError {
+    /// Appends the text of the error to a line.
+    pub fn describe(&self, line: &mut LineBuf) {
+        match self {
+            Self::Revision => line.put_str("there is no microcode for this revision of the chip"),
+            Self::Length(length) => {
+                line.put_str("the microcode has ").put_u32_dec(*length as u32).put_str(" bytes instead of ");
+                line.put_u32_dec(WCS_SIZE as u32)
+            }
+            Self::Empty => line.put_str("no microcode was supplied"),
+        };
+    }
+}
+
 impl fmt::Display for WcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Revision => f.write_str("there is no microcode for this revision of the chip"),
-            Self::Length(length) => write!(f, "the microcode has {length} bytes instead of {WCS_SIZE}"),
-            Self::Empty => f.write_str("no microcode was supplied"),
-        }
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 

@@ -59,6 +59,17 @@ impl BoardModel {
             Self::Unknown { .. } => None,
         }
     }
+
+    /// Returns whether the controller is soldered to the system board of a server, so that a flash without a working
+    /// boot block takes the whole server out of service. An unknown board is not known to be.
+    pub fn is_embedded(&self) -> bool {
+        match self {
+            Self::P410i => true,
+            Self::P212 | Self::P410 | Self::P411 | Self::P711m | Self::P712m | Self::P812 | Self::Unknown { .. } => {
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -83,5 +94,12 @@ mod tests {
             let found = BoardModel::from_subsys(vendor, device);
             assert_eq!((found, found.name()), (model, name), "{vendor:04x}:{device:04x}");
         }
+    }
+
+    #[test]
+    fn only_the_p410i_is_embedded() {
+        let devices = [0x3241, 0x3243, 0x3245, 0x3247, 0x3249, 0x324a, 0x324b, 0x3242];
+        let embedded = devices.map(|device| BoardModel::from_subsys(0x103c, device)).into_iter();
+        assert_eq!(embedded.filter(BoardModel::is_embedded).collect::<Vec<_>>(), [BoardModel::P410i]);
     }
 }

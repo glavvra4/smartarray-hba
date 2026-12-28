@@ -2,7 +2,7 @@
 
 Structured test plan spanning host unit tests through multi-hour drive integrity stress runs for P212 (`103c:3241`) and P410i (`103c:3245`). For backup, flashing, and rollback procedures, see [Flashing and Recovery](flashing-and-recovery.md).
 
-**Current status:** Level 0 (host & cross-compilation) passes cleanly. On live P212 hardware, key Level 2 items (dual-bank boot, BDMA self-test, handshake, 4 queues, 4 MSI-X vectors, `ECHO_DMA` up to 1 MiB, `LOAD_WCS`, 8-PHY bringup, and NOR CFI flash read/write/bank switch) have been verified. Level 1 (`ila-boot`/UART/DDR2) and Level 3 (live SAS/SATA drive I/O and stress testing) remain pending hardware execution.
+**Current status (`0.1.0`, 2026-12-29):** Level 0 (host & cross-compilation) passes completely on release `0.1.0`. On live P212 hardware (`103c:3241`), key Level 2 items and diskless Level 3 bringup have passed: dual-bank boot of `pm8011-hba 0.1.0` under stock ILA `02.31`, DKMS `initrd` autoload via `softdep hpsa pre: pm8011_hba`, BDMA self-test, handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS`, 8-PHY bringup, `PHY_CONTROL`, `AEN`, `emergency-switch-bank`, `controller_reset`, and dual-bank NOR CFI flashing. Real SAS/SATA disk I/O and forced >4 GiB IOVA (`iommu.forcedac=1`) remain pending; [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) and `fio` profiles in [`tools/scripts/fio/`](../tools/scripts/fio/) are ready for Level 3.
 
 ## 1. Testing Rules
 
@@ -30,7 +30,7 @@ Run from the repository root:
 | A6 | `pm8011-proto` on host | `cargo test --manifest-path driver/protocol/Cargo.toml && cargo clippy --manifest-path driver/protocol/Cargo.toml --all-targets -- -D warnings` | All tests pass, zero warnings | ready |
 | A7 | `pm8011-proto` for MIPS | Included in `pm8011-hba` build (A5) | Compiles cleanly | ready |
 | A8 | C struct layout vs. Rust protocol (ASan + UBSan) | `make -C driver/linux test-abi` | Exit 0, clean sanitizers | ready |
-| A9 | Linux kernel module (`-Wall -Wextra -Werror`) | `make -C driver/linux modules KDIR=/lib/modules/<ver>/build` | `pm8011_hba.ko` builds with zero warnings | ready |
+| A9 | Linux kernel module (`WERROR=1` enables `-Werror`) | `make -C driver/linux WERROR=1 modules KDIR=/lib/modules/<ver>/build` | `pm8011_hba.ko` builds with zero warnings | ready |
 | A10 | SCSI ↔ ATA translation (SATL) under ASan + UBSan | `make -C driver/linux test-satl` | Exit 0, clean sanitizers | ready |
 | A11 | `pm8011-vfio` unit tests | `cargo test --manifest-path driver/vfio/Cargo.toml && cargo clippy --manifest-path driver/vfio/Cargo.toml --all-targets -- -D warnings` | All tests pass, zero warnings | ready |
 
@@ -71,15 +71,15 @@ echo 65536 | sudo tee /sys/bus/pci/devices/0000:01:00.0/echo_test
 | ID | Test | Procedure | Pass Criterion | Status |
 |---|---|---|---|---|
 | C1 | Stock card protection | [Flashing & Recovery §4.4](flashing-and-recovery.md#44-stock-card-protection-test) | `probe` returns `-ENODEV`; `hpsa` continues working afterward | bench |
-| C2 | Firmware BDMA self-test | UART or `pm8011-vfio bar0 … read-log` | `BDMA : DDR2 to DDR2 ok` | verified (P212) |
-| C3 | Handshake | Load `pm8011_hba.ko` | `self-test passed`, correct `board`, `state` = `running 0x504d0003`, `heartbeat` advancing | verified (P212) |
-| C4 | `ECHO_DMA` standard sizes | Write `64`, `4096`, `65536`, `1048576` to `echo_test` | Succeeds (driver checks CRC-32 and every byte) | verified (P212) |
+| C2 | Firmware BDMA self-test | UART or `pm8011-vfio drv … read-log` | `BDMA : DDR2 to DDR2 ok` | **verified (P212, `0.1.0`)** |
+| C3 | Handshake | DKMS autoload of `pm8011_hba` | `self-test passed`, correct `board`, `state` = `running 0x504d0003`, `heartbeat` advancing | **verified (P212, `0.1.0`)** |
+| C4 | `ECHO_DMA` standard sizes | Write `64`, `4096`, `65536`, `1048576` to `echo_test` or `pm8011-vfio drv … echo-dma` | Succeeds (driver checks CRC-32 and every byte) | **verified (P212, `0.1.0`, up to `1048576` B)** |
 | C5 | Boundary lengths | `1`, `63`, `65`, `4095`, `4097`, `65535`, `65537` | Same as C4 | bench |
 | C6 | Invalid lengths | `0` and `1048577` | Write fails cleanly; subsequent `64` succeeds | bench |
-| C7 | Ring wraparound | 100,000 sequential `echo_test` runs (loop below) | Zero errors, no `unknown tag` or `invalid SQ head` (> 1,500 wraps on depth-64 ring) | bench |
+| C7 | Ring wraparound | 100,000 sequential `echo_test` runs (loop below) | Zero errors, no `unknown tag` or `invalid SQ head` (~390 wraps on depth-256 ring) | bench |
 | C8 | Multi-queue concurrency | Parallel load across all 4 queues | Same as C7 | blocked (`echo_test` targets queue 0 only; other queues run 1 `NOP` at probe) |
-| C9 | DMA buffers ≥ 4 GiB | `ECHO_DMA` on host booted with `iommu.forcedac=1` | Same as C4 with > 4 GiB DMA address logged | blocked (`CAP_DMA_64BIT` currently disabled) |
-| C10 | MSI-X | Default mode, inspect `/proc/interrupts` | Queue 0 counter increments by 1 per echo; no `completed without an interrupt` | verified (P212) |
+| C9 | DMA buffers ≥ 4 GiB | `ECHO_DMA` on host booted with `iommu.forcedac=1` | Same as C4 with > 4 GiB DMA address (`hi32 != 0`) confirmed | partial (`CAP_DMA_64BIT` and `fw_dma_mask_bits=64` work on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`; needs run with `iommu.forcedac=1`) |
+| C10 | MSI-X | Default mode, inspect `/proc/interrupts` | Queue 0 counter increments by 1 per echo; `missed_irqs = 0`; no `completed without an interrupt` | **verified (P212, `0.1.0`, 4 vectors with `PCI_IRQ_AFFINITY`)** |
 | C11 | Legacy INTx | Set card `msi_bus` to `0` before probe or boot with `pci=nomsi` | C3, C4, C7 pass | bench |
 | C12 | MSI | Build firmware without `CAP_MSIX` | C3, C4, C7 pass | blocked (driver prefers MSI-X when advertised) |
 | C13 | `DB_SOFT_RESET` stability | 1,000 `unbind`/`bind` cycles | Every probe succeeds, zero `soft reset failed` | bench |
@@ -104,7 +104,9 @@ sudo dmesg | grep -iE 'dmar|iommu|aer|pm8011_hba'
 
 ## 5. Level 3: PHY, Drives, and Data Integrity
 
-Status: **bench** — firmware commands (`PHY_INFO`, `PHY_CONTROL`, `STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) and the Linux SCSI host driver are implemented, awaiting live drive verification. Requires WCS microcode extracted from your own dump ([Flashing & Recovery §3.4](flashing-and-recovery.md#34-pm8011-hba)); see [Architecture §11.5](architecture.md#115-hardware-verification-status-and-open-items) for unverified SAS/SATA details. Close C9 (or explicitly lock in 32-bit DMA) and a full DDR2 memory test before starting Level 3.
+Status: **bench** — firmware commands (`PHY_INFO`, `PHY_CONTROL`, `STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) and the Linux SCSI host driver are implemented, and diskless PHY bringup (`LOAD_WCS`, 8 PHYs, `PHY_CONTROL`, `AEN`) has passed on P212, while live drive I/O remains pending. Requires WCS microcode extracted from your own dump ([Flashing & Recovery §3.4](flashing-and-recovery.md#34-pm8011-hba)); see [Architecture §11.5](architecture.md#115-hardware-verification-status-and-open-items) for unverified SAS/SATA details. Close C9 (or explicitly lock in 32-bit DMA) and a full DDR2 memory test before starting Level 3.
+
+For automated quick and soak verification runs on a dedicated test disk, use [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) and the `fio` profiles in [`tools/scripts/fio/`](../tools/scripts/fio/) (`quick-verify.fio` and `soak-verify.fio`); see [`packaging/README.md`](../packaging/README.md#disk-verification).
 
 ### 5.1. Test Rig Requirements
 
@@ -181,8 +183,9 @@ General (any PM8011 board):
 - [ ] Level 0 passes on the release commit.
 - [ ] Levels 1–3 pass on P212 with the exact release firmware + driver pair.
 - [ ] D10, D13, and C16 pass on the target production kernel.
-- [ ] Autonomous boot from flash verified (no JTAG required): 50 consecutive cold boots with all drives enumerating cleanly.
-- [ ] Full rollback to stock firmware executed and timed after running `pm8011-hba`.
+- [x] Autonomous boot from flash verified (no debugger required): on P212, standalone boot of `pm8011-hba 0.1.0` under stock ILA `02.31` and DKMS `pm8011_hba` autoload from `initrd` via `softdep hpsa pre: pm8011_hba` are confirmed.
+- [ ] 50 consecutive cold boots with all drives enumerating cleanly and zero manual intervention.
+- [x] Full rollback to stock firmware verified on P212 after running `pm8011-hba` (`flash-update-inactive` + `flash-switch-bank`, `emergency-switch-bank` + `controller_reset`, and ZMR without DDR2).
 - [ ] Controller ASIC thermals and server fan-control behavior verified (some HPE servers ramp chassis fans when stock RAID telemetry is absent).
 - [ ] 7-day continuous workload soak on scratch drives with zero errors.
 

@@ -9,10 +9,10 @@
 //! mock of the tests: no board with such a chip has been tried.
 
 use core::fmt;
-use core::iter;
 use core::ops::Range;
 
 use pm8011_boot::checksum::sum8;
+use pm8011_boot::line::LineBuf;
 use pm8011_proto::flash::{
     BANK_DATA, BANK_SIZE, FLASH_SIZE, FlashBank, FlashFault, MX29LV640EB_DEVICE, MX29LV640EB_MANUFACTURER, SECTOR_SIZE,
     SELECTOR_OFFSET,
@@ -166,19 +166,8 @@ impl CfiInfo {
     }
 
     /// Returns the erase sectors that lie in a window as a whole, from the lowest offset up.
-    pub fn sectors_in_window(&self, start: u32, len: u32) -> impl Iterator<Item = Range<u32>> {
-        let end = start.saturating_add(len);
-        let sizes = self.regions().iter().flat_map(|region| {
-            let count = region.block_count as usize;
-            iter::repeat_n(region.block_size, count)
-        });
-        let mut next = 0;
-        let sectors = sizes.map(move |size| {
-            let sector = next..next + size;
-            next = sector.end;
-            sector
-        });
-        sectors.skip_while(move |sector| sector.start < start).take_while(move |sector| sector.end <= end)
+    pub fn sectors_in_window(&self, start: u32, len: u32) -> WindowSectors<'_> {
+        WindowSectors { regions: self.regions(), block: 0, offset: 0, start, end: start.saturating_add(len) }
     }
 
     /// Returns whether an erase of the sectors in a window erases the window and nothing else, and none of them is
@@ -193,6 +182,42 @@ impl CfiInfo {
             covered += size;
         }
         covered == len
+    }
+}
+
+/// The erase sectors in a window, see [`CfiInfo::sectors_in_window`].
+#[derive(Debug, Clone)]
+pub struct WindowSectors<'a> {
+    /// The regions from the current one on, and the number of its sectors before the next one.
+    regions: &'a [EraseRegion],
+    block: u32,
+    /// The start of the next sector.
+    offset: u32,
+    /// The window.
+    start: u32,
+    end: u32,
+}
+
+impl Iterator for WindowSectors<'_> {
+    type Item = Range<u32>;
+
+    fn next(&mut self) -> Option<Range<u32>> {
+        loop {
+            let (region, rest) = self.regions.split_first()?;
+            if self.block == region.block_count {
+                (self.regions, self.block) = (rest, 0);
+                continue;
+            }
+            let sector = self.offset..self.offset + region.block_size;
+            if sector.end > self.end {
+                return None;
+            }
+            self.block += 1;
+            self.offset = sector.end;
+            if sector.start >= self.start {
+                return Some(sector);
+            }
+        }
     }
 }
 
@@ -216,14 +241,23 @@ pub struct ChipError {
     pub offset: u32,
 }
 
-impl fmt::Display for ChipError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ChipError {
+    /// Appends the text of the error to a line.
+    pub fn describe(&self, line: &mut LineBuf) {
         let what = match self.fault {
             FlashFault::Timeout => "did not finish in time",
             FlashFault::Failed => "reported a failure",
             FlashFault::Verify => "returns other data than was written",
         };
-        write!(f, "the flash {what} at {:#08x}", self.offset)
+        line.put_str("the flash ").put_str(what).put_str(" at 0x").put_hex_u32(self.offset);
+    }
+}
+
+impl fmt::Display for ChipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 
@@ -355,8 +389,9 @@ impl<B: NorBus> NorFlash<B> {
         u16::from_le_bytes([self.cfi_byte(word), self.cfi_byte(word + 1)])
     }
 
-    /// Erases a sector of the chip, whatever its size: all its bytes become `0xff`.
-    fn erase_sector(&mut self, sector: u32) -> Result<(), ChipError> {
+    /// Erases a sector of the chip, whatever its size: all its bytes become `0xff`. `on_wait` runs while the chip is
+    /// busy.
+    fn erase_sector(&mut self, sector: u32, on_wait: &mut dyn FnMut()) -> Result<(), ChipError> {
         match self.protocol {
             FlashProtocol::Amd => {
                 self.write_cycles(&[UNLOCK_1, UNLOCK_2, (COMMAND, 0x80), UNLOCK_1, UNLOCK_2, (sector, 0x30)]);
@@ -367,11 +402,11 @@ impl<B: NorBus> NorFlash<B> {
                 self.write_cycles(&[(sector, INTEL_ERASE_SETUP), (sector, INTEL_CONFIRM)]);
             }
         }
-        self.finish(sector, 0xffff, ERASE_POLL_US, ERASE_LIMIT_US)
+        self.finish(sector, 0xffff, (ERASE_POLL_US, ERASE_LIMIT_US), on_wait)
     }
 
-    /// Writes 16 bits at an even offset of an erased sector.
-    fn program_word(&mut self, offset: u32, value: u16) -> Result<(), ChipError> {
+    /// Writes 16 bits at an even offset of an erased sector. `on_wait` runs while the chip is busy.
+    fn program_word(&mut self, offset: u32, value: u16, on_wait: &mut dyn FnMut()) -> Result<(), ChipError> {
         // The erased state already.
         if value == 0xffff {
             return Ok(());
@@ -385,7 +420,7 @@ impl<B: NorBus> NorFlash<B> {
                 self.write_cycles(&[(offset, INTEL_PROGRAM), (offset, value)]);
             }
         }
-        self.finish(offset, value, PROGRAM_POLL_US, PROGRAM_LIMIT_US)
+        self.finish(offset, value, (PROGRAM_POLL_US, PROGRAM_LIMIT_US), on_wait)
     }
 
     /// Takes the lock off the block of an offset: the blocks of Intel may be locked after the power-on. The stock
@@ -397,7 +432,8 @@ impl<B: NorBus> NorFlash<B> {
     /// Erases [`SECTOR_SIZE`] bytes from an offset, writes the data and compares every byte.
     ///
     /// Only the sectors of the chip that lie in this window are erased. The caller has checked with
-    /// [`CfiInfo::window_is_erase_safe`] that they fill it.
+    /// [`CfiInfo::window_is_erase_safe`] that they fill it. `on_wait` runs again and again while the chip is busy, which
+    /// takes seconds.
     ///
     /// # Errors
     ///
@@ -407,12 +443,13 @@ impl<B: NorBus> NorFlash<B> {
         geometry: &CfiInfo,
         sector: u32,
         data: &Sector,
+        on_wait: &mut dyn FnMut(),
     ) -> Result<(), ChipError> {
         for part in geometry.sectors_in_window(sector, SECTOR_SIZE) {
-            self.erase_sector(part.start)?;
+            self.erase_sector(part.start, on_wait)?;
         }
         for (offset, bytes) in (sector..).step_by(2).zip(data.as_chunks::<2>().0) {
-            self.program_word(offset, u16::from_le_bytes(*bytes))?;
+            self.program_word(offset, u16::from_le_bytes(*bytes), on_wait)?;
         }
         self.verify(sector, data)
     }
@@ -428,9 +465,16 @@ impl<B: NorBus> NorFlash<B> {
         Ok(())
     }
 
-    /// Ends an operation that leaves `value` at the offset: whatever the result, the chip returns its data then.
-    fn finish(&mut self, offset: u32, value: u16, poll_us: u32, limit_us: u32) -> Result<(), ChipError> {
-        let result = self.wait(offset, value, poll_us, limit_us);
+    /// Ends an operation that leaves `value` at the offset: whatever the result, the chip returns its data then. The
+    /// times are the pause between two looks and the limit.
+    fn finish(
+        &mut self,
+        offset: u32,
+        value: u16,
+        times_us: (u32, u32),
+        on_wait: &mut dyn FnMut(),
+    ) -> Result<(), ChipError> {
+        let result = self.wait(offset, value, times_us, on_wait);
         if self.protocol == FlashProtocol::Intel {
             // The bits of a failure stay until this command.
             self.write_cycles(&[(offset, INTEL_CLEAR_STATUS)]);
@@ -440,7 +484,13 @@ impl<B: NorBus> NorFlash<B> {
     }
 
     /// Waits for the end of an operation that leaves `value` at the offset.
-    fn wait(&mut self, offset: u32, value: u16, poll_us: u32, limit_us: u32) -> Result<(), FlashFault> {
+    fn wait(
+        &mut self,
+        offset: u32,
+        value: u16,
+        (poll_us, limit_us): (u32, u32),
+        on_wait: &mut dyn FnMut(),
+    ) -> Result<(), FlashFault> {
         let mut waited_us = 0;
         loop {
             match self.status(offset, value) {
@@ -449,7 +499,7 @@ impl<B: NorBus> NorFlash<B> {
                 Status::Exceeded if self.status(offset, value) == Status::Done => return Ok(()),
                 Status::Exceeded => return Err(FlashFault::Failed),
                 Status::Busy if waited_us >= limit_us => return Err(FlashFault::Timeout),
-                Status::Busy => {}
+                Status::Busy => on_wait(),
             }
             self.bus.delay_us(poll_us);
             waited_us += poll_us;
@@ -576,6 +626,9 @@ mod tests {
     /// An operation on [`SECTOR`].
     type Operation = fn(&mut NorFlash<MockNor>) -> Result<(), ChipError>;
 
+    const ERASE: Operation = |flash| flash.erase_sector(SECTOR, &mut || ());
+    const PROGRAM: Operation = |flash| flash.program_word(SECTOR, 0, &mut || ());
+
     fn flash() -> NorFlash<MockNor> {
         NorFlash::new(MockNor::new())
     }
@@ -595,7 +648,7 @@ mod tests {
     /// Erases and programs [`SECTOR`].
     fn write_sector(flash: &mut NorFlash<MockNor>, data: &Sector) -> Result<(), ChipError> {
         let geometry = flash.geometry().unwrap();
-        flash.erase_and_program_sector(&geometry, SECTOR, data)
+        flash.erase_and_program_sector(&geometry, SECTOR, data, &mut || ())
     }
 
     /// Returns data with a word of `0xffff` at the start of each 256 bytes.
@@ -736,7 +789,7 @@ mod tests {
     fn an_erase_changes_only_its_sector() {
         let mut flash = flash();
         flash.bus().flash.fill(0x55);
-        assert_eq!(flash.erase_sector(SECTOR), Ok(()));
+        assert_eq!(ERASE(&mut flash), Ok(()));
         let bytes = &flash.bus().flash;
         assert!(bytes[0x41_0000..0x42_0000].iter().all(|byte| *byte == 0xff));
         assert_eq!((bytes[0x40_ffff], bytes[0x42_0000]), (0x55, 0x55));
@@ -745,14 +798,14 @@ mod tests {
     #[test]
     fn a_word_is_written_with_the_low_byte_first() {
         let mut flash = flash();
-        assert_eq!(flash.program_word(SECTOR + 2, 0x1234), Ok(()));
+        assert_eq!(flash.program_word(SECTOR + 2, 0x1234, &mut || ()), Ok(()));
         assert_eq!(flash.bus().flash[0x41_0000..0x41_0006], [0xff, 0xff, 0x34, 0x12, 0xff, 0xff]);
     }
 
     #[test]
     fn a_word_of_the_erased_state_is_not_written() {
         let mut flash = flash();
-        assert_eq!(flash.program_word(SECTOR, 0xffff), Ok(()));
+        assert_eq!(flash.program_word(SECTOR, 0xffff, &mut || ()), Ok(()));
         assert_eq!(flash.bus().programmed, 0);
     }
 
@@ -791,8 +844,7 @@ mod tests {
 
     #[test]
     fn a_finished_operation_resets_the_chip_once() {
-        let operations: [Operation; 2] = [|flash| flash.erase_sector(SECTOR), |flash| flash.program_word(SECTOR, 0)];
-        for operation in operations {
+        for operation in [ERASE, PROGRAM] {
             let mut flash = flash();
             flash.bus().resets.clear();
             assert_eq!(operation(&mut flash), Ok(()));
@@ -802,20 +854,27 @@ mod tests {
 
     #[test]
     fn the_wait_for_the_chip_has_a_limit() {
-        let erase: Operation = |flash| flash.erase_sector(SECTOR);
-        let program: Operation = |flash| flash.program_word(SECTOR, 0);
         // The cycles, the start of the erase of AMD, the limit, the clear of the status of Intel and the two resets.
         for (mut flash, operation, time_us) in [
-            (flash(), erase, 5_000_108),
-            (flash(), program, 5_006),
-            (intel_flash(), erase, 5_000_007),
-            (intel_flash(), program, 5_007),
+            (flash(), ERASE, 5_000_108),
+            (flash(), PROGRAM, 5_006),
+            (intel_flash(), ERASE, 5_000_007),
+            (intel_flash(), PROGRAM, 5_007),
         ] {
             flash.bus().time_us = 0;
             flash.bus().breakdown = Some((SECTOR, Breakdown::Hang));
             assert_eq!(operation(&mut flash), Err(ChipError { fault: FlashFault::Timeout, offset: SECTOR }));
             assert_eq!(flash.bus().time_us, time_us);
         }
+    }
+
+    #[test]
+    fn the_caller_runs_at_each_look_at_a_busy_chip() {
+        let (mut flash, mut looks) = (flash(), 0);
+        flash.bus().breakdown = Some((SECTOR, Breakdown::Hang));
+        assert!(flash.erase_sector(SECTOR, &mut || looks += 1).is_err());
+        // One each 100 us of the 5 s.
+        assert_eq!(looks, 50_000);
     }
 
     #[test]

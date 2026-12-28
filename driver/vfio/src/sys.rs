@@ -97,6 +97,12 @@ const _: () = {
     assert!(offset_of!(IocPhyControl, fw_status) == 12 && offset_of!(IocLoadWcs, fw_status) == 12);
     assert!(offset_of!(IocLoadWcs, capabilities) == 24 && offset_of!(IocPhyProbe, data) == 24);
     assert!(offset_of!(IocEmergencySwitch, last_error) == 4 && offset_of!(IocEmergencySwitch, fw_state) == 8);
+
+    // Explicit size assertions for every UAPI v1/v2 structure, matching driver/linux/pm8011_uapi.h.
+    assert!(size_of::<IocFlashInfo>() == 72 && size_of::<IocFlashRw>() == 24 && size_of::<IocFlashSwitch>() == 16);
+    assert!(size_of::<IocInfo>() == 288 && size_of::<IocLog>() == 40 && size_of::<IocAnswer<256>>() == 264);
+    assert!(size_of::<IocEcho>() == 24 && size_of::<IocAnswer<512>>() == 520 && size_of::<IocPhyControl>() == 24);
+    assert!(size_of::<IocLoadWcs>() == 32 && size_of::<IocPhyProbe>() == 536 && size_of::<IocEmergencySwitch>() == 16);
 };
 
 /// `struct pm8011_ioc_info`.
@@ -115,6 +121,26 @@ pub(crate) struct IocInfo {
     pad: u8,
     reserved: u32,
     pub(crate) cfg_table: [u8; 256],
+}
+
+#[cfg(test)]
+impl IocInfo {
+    pub(crate) fn zeroed_for_test() -> Self {
+        Self {
+            uapi_version: 2,
+            state: 0,
+            flags: 0,
+            dma_mask_bits: 64,
+            scratchpad: 0x504d_0003,
+            pci_domain: 0,
+            pci_bus: 1,
+            pci_dev: 0,
+            pci_fn: 0,
+            pad: 0,
+            reserved: 0,
+            cfg_table: [0; 256],
+        }
+    }
 }
 
 /// `struct pm8011_ioc_log`.
@@ -612,9 +638,9 @@ pub(crate) fn phy_info_ioctl(file: &File) -> io::Result<((u32, u32), [u8; 512])>
     Ok(((answer.fw_status, answer.fw_detail), answer.data))
 }
 
-/// Runs `PHY_CONTROL` and leaves the rates as they are.
-pub(crate) fn phy_control_ioctl(file: &File, phy_id: u32, action: u32) -> io::Result<(u32, u32)> {
-    let mut request = IocPhyControl { phy_id, action, ..IocPhyControl::default() };
+/// Runs `PHY_CONTROL` with the requested rate mask (0 leaves the rates as they are).
+pub(crate) fn phy_control_ioctl(file: &File, phy_id: u32, action: u32, rate_mask: u32) -> io::Result<(u32, u32)> {
+    let mut request = IocPhyControl { phy_id, action, rate_mask, ..IocPhyControl::default() };
     // SAFETY: the request takes the structure, whose size is in its number, and does not write past it.
     unsafe { ioctl_pointer(file, PM8011_IOC_PHY_CONTROL, &mut request) }?;
     Ok((request.fw_status, request.fw_detail))
@@ -637,12 +663,12 @@ pub(crate) fn probe_disk_ioctl(file: &File, phy_id: u32, protocol: u32) -> io::R
     Ok(((request.fw_status, request.fw_detail), request.data, request.resp_len))
 }
 
-/// Runs `EMERGENCY_SWITCH_BANK`. Returns the error of the firmware, 0 for success.
-pub(crate) fn emergency_switch_ioctl(file: &File, bank: u8, magic: [u8; 3]) -> io::Result<u32> {
+/// Runs `EMERGENCY_SWITCH_BANK`. Returns `(last_error, fw_state)`.
+pub(crate) fn emergency_switch_ioctl(file: &File, bank: u8, magic: [u8; 3]) -> io::Result<(u32, u32)> {
     let mut request = IocEmergencySwitch { bank, magic, ..IocEmergencySwitch::default() };
     // SAFETY: the request takes the structure, whose size is in its number, and does not write past it.
     unsafe { ioctl_pointer(file, PM8011_IOC_EMERGENCY_SWITCH_BANK, &mut request) }?;
-    Ok(request.last_error)
+    Ok((request.last_error, request.fw_state))
 }
 
 /// Memory shared with the device: a BAR or a buffer of DMA. Every access is volatile and within the bounds, and a write

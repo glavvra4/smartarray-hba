@@ -14,6 +14,7 @@ use pm8011_pac::addr;
 use crate::arch::mips;
 use crate::cause;
 use crate::console::{self, Console};
+use crate::line::LineBuf;
 use crate::mbic::{self, IrqOutcome};
 use crate::post::{self, PostCode};
 
@@ -163,7 +164,19 @@ pub fn stop_on_panic(info: &PanicInfo<'_>) -> ! {
     mips::disable_interrupts();
     post::show(PostCode::Panic);
     notify(Fatal::Panic);
-    Console::attach().line(format_args!("\nPANIC: {info}"));
+    let mut console = Console::attach();
+    console.write_line(&mut LineBuf::new());
+    let mut line = LineBuf::new();
+    line.put_str("PANIC: ");
+    // The message has a text only when it takes no arguments; the place of the panic tells the rest.
+    line.put_str(info.message().as_str().unwrap_or("no text"));
+    console.write_line(&mut line);
+    if let Some(location) = info.location() {
+        // The numbers go first: a long path is cut.
+        let mut line = LineBuf::new();
+        line.put_str("  line ").put_u32_dec(location.line()).put_str(" of ").put_str(location.file());
+        console.write_line(&mut line);
+    }
     // Last: the access may fail when the PCIe block is in reset.
     post::report_fatal(PostCode::Panic);
     mips::halt()
@@ -178,11 +191,23 @@ fn stop(frame: &ExceptionFrame) -> ! {
         notify(Fatal::Exception);
         let mut console = Console::attach();
         let code = cause::code(frame.cause);
-        console.line(format_args!("\nEXCEPTION {code}: {}", cause::name(code)));
-        console.line(format_args!("  Cause    {:#010x}  Status   {:#010x}", frame.cause, frame.status));
-        console.line(format_args!("  EPC      {:#010x}  BadVAddr {:#010x}", frame.epc, frame.badvaddr));
-        console.line(format_args!("  ErrorEPC {:#010x}", frame.error_epc));
-        console.line(format_args!("  ra       {:#010x}  sp       {:#010x}", frame.registers[31], frame.registers[29]));
+        console.write_line(&mut LineBuf::new());
+        console.write_line(
+            LineBuf::new().put_str("EXCEPTION ").put_u32_dec(code).put_str(": ").put_str(cause::name(code)),
+        );
+        let rows: [&[(&str, u32)]; 4] = [
+            &[("  Cause    0x", frame.cause), ("  Status   0x", frame.status)],
+            &[("  EPC      0x", frame.epc), ("  BadVAddr 0x", frame.badvaddr)],
+            &[("  ErrorEPC 0x", frame.error_epc)],
+            &[("  ra       0x", frame.registers[31]), ("  sp       0x", frame.registers[29])],
+        ];
+        for row in rows {
+            let mut line = LineBuf::new();
+            for (name, value) in row {
+                line.put_str(name).put_hex_u32(*value);
+            }
+            console.write_line(&mut line);
+        }
         // Last: the access may fail when the PCIe block is in reset.
         post::report_fatal(PostCode::Exception);
     }

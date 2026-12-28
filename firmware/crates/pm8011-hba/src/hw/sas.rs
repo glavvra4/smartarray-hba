@@ -8,10 +8,9 @@
 // write-back.
 #![allow(unsafe_code)]
 
-use core::fmt;
-
 use pm8011_boot::arch::mips;
-use pm8011_boot::overrides::{KEY_SAS, TABLE_OFFSET, register_writes};
+use pm8011_boot::line::LineBuf;
+use pm8011_boot::overrides::{KEY_SAS, TABLE_OFFSET, for_each_register_write};
 use pm8011_boot::{flash, time};
 use pm8011_pac::addr::{GSM_DEVICE_OFFSET, GSM_IOST};
 use pm8011_pac::mmio::ReadWrite;
@@ -22,6 +21,7 @@ use pm8011_pac::sas::{
     LINK_READY, PHY_HOLD, PHY_RATES_SHIFT, PHY_RESET, PhyId, PhyRegisters, SERDES_POWER_DOWN, WCS_BUSY, WCS_MODE_LOAD,
     WCS_MODE_RUN,
 };
+use pm8011_pac::spc::AsicRevision;
 use pm8011_proto::sas::{LinkRate, WCS_SIZE};
 
 use super::log;
@@ -32,10 +32,12 @@ use crate::sas::iost::{IOST_COUNT, IOST_STRIDE, IostEntry, IostTag, SPACE_MASK, 
 use crate::sas::itct::{ITCT_COUNT, ItctEntry, ItctTag, RECOVERY};
 use crate::sas::phy::{LinkEvents, PhyCounters, SasHw, SasHwError, StuckSlot};
 use crate::sas::sgl::{SglList, bst_entry};
-use crate::sas::wcs::WcsImage;
+use crate::sas::wcs::{WcsError, WcsImage};
 
 /// The place of the microcode in the payload. The owner of the board can fill it with the debugger before the start
-/// (`docs/flashing-and-recovery.md`); the zeros here mean that the host has to load it.
+/// (`docs/recovery-runbook.md`); the zeros here mean that the host has to load it. It takes 2 KiB of the image, so only
+/// a build for the debugger has it.
+#[cfg(feature = "embedded-wcs")]
 // SAFETY: no other symbol of the program has this name, and the section is part of `.data` in the linker script.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".data.wcs")]
@@ -63,10 +65,18 @@ const DESCRIPTOR_WORDS: usize = 8;
 /// The number of the word with the tag of the command in the slot of a data descriptor.
 const DESCRIPTOR_TAG_WORD: usize = 6;
 
-/// Returns the microcode as it is in the memory now.
-pub(super) fn supplied_wcs() -> [u8; WCS_SIZE] {
+/// Checks and returns the microcode as it is in the memory now.
+///
+/// # Errors
+///
+/// The first rule that the table breaks; [`WcsError::Empty`] in a build without a place for it.
+pub(super) fn supplied_wcs(revision: Option<AsicRevision>) -> Result<WcsImage, WcsError> {
+    #[cfg(feature = "embedded-wcs")]
     // SAFETY: the pointer comes from a static. The read is volatile, so the zeros of the program are not taken for it.
-    unsafe { (&raw const PM8011_WCS).read_volatile() }
+    let supplied = unsafe { (&raw const PM8011_WCS).read_volatile() };
+    #[cfg(not(feature = "embedded-wcs"))]
+    let supplied = [0; WCS_SIZE];
+    WcsImage::parse(&supplied, revision)
 }
 
 /// The SAS block and the memory in the DDR2 that it works with.
@@ -140,7 +150,9 @@ impl Pm8011SasHw {
     fn element_offset(&self, queue: QueueId, element: u32) -> Option<u32> {
         let offset = sas_element_offset(&self.plan, queue, element);
         if offset.is_none() {
-            log::event(format_args!("GSM: the queue {:#04x} has no element {element:#x}", queue.number()));
+            let mut line = LineBuf::new();
+            line.put_str("GSM: the queue 0x").put_hex_u8(queue.number()).put_str(" has no element 0x").put_hex(element);
+            log::event(&mut line);
         }
         offset
     }
@@ -150,11 +162,11 @@ impl Pm8011SasHw {
 fn apply_initstring(boot_cfg_offset: u32) {
     let mut table = [0; REGISTER_TABLE_SIZE];
     flash::read(boot_cfg_offset + TABLE_OFFSET, &mut table);
-    for write in register_writes(&table, KEY_SAS) {
+    for_each_register_write(&table, KEY_SAS, &mut |write| {
         if let Some(register) = periph::sas_parameter(write.address) {
             register.write(write.value);
         }
-    }
+    });
 }
 
 /// Sets up the transport of a PHY and the frame it introduces itself with.
@@ -478,7 +490,7 @@ impl SasHw for Pm8011SasHw {
         iost_cells(index).get(SPACE_WORD).map_or(0, |cell| (cell.read() & SPACE_MASK) as u8)
     }
 
-    fn log_event(&mut self, line: fmt::Arguments<'_>) {
+    fn log_event(&mut self, line: &mut LineBuf) {
         log::event(line);
     }
 }

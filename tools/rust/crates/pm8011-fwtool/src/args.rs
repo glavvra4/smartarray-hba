@@ -12,7 +12,7 @@ Usage: pm8011-fwtool <command>
 
   inspect <image_or_dump.bin>               headers, tables and containers of a 4 MiB image,
                                             or a two-bank summary of an 8 MiB flash dump
-  verify <firmware.bin>                     check checksums, decompression and signatures of all segments
+  verify <firmware.bin>                     check checksums, boot_cfg tables, decompression and segment contents
   extract <firmware.bin> <out_dir>          extract CPQ_LZH segments, option_rom.bin and cinfo_*.bin to a directory
   extract-wcs <firmware.bin> <out_dir>      extract PHY microcode from aap2.mem: wcs_rev1.bin and wcs_rev2.bin
   extract-bank <dump_8mib.bin> <1|2> <output_4mib.bin>

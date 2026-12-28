@@ -3,14 +3,19 @@
 //! The words belong to the vendor: they are taken out of the owner's image, and none of them is in this repository
 //! (`re/registers/pm8011-sas-phy.md`, 5.7 and 9).
 
+use std::collections::BTreeSet;
+
 use crate::elf::check_ident;
-use crate::error::ElfDefect;
+use crate::error::{ElfDefect, WcsDefect};
 use crate::{Error, read, sha256};
 
 /// The number of words the microcode of a PHY has.
 pub const WCS_WORDS: usize = 512;
 /// The size of a table in bytes.
 pub const WCS_BYTES: usize = WCS_WORDS * 4;
+/// A table with fewer different words is a pattern, not a program. The value is a cautious guess, far below what 512
+/// instructions need.
+const MIN_DISTINCT_WORDS: usize = 8;
 
 /// A revision of the PM8011 that has a table of its own; the firmware reads it from `0xbf800024`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,7 @@ impl WcsTable {
         for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *word = u32::from_le_bytes(*bytes);
         }
+        check_words(&words).map_err(|defect| Error::BadWcsContents { revision, vma, defect })?;
         Ok(Self { revision, vma, elf_offset, words })
     }
 
@@ -74,6 +80,23 @@ impl WcsTable {
     }
 }
 
+/// Checks that the words may be microcode.
+///
+/// The instructions of the sequencer are not known, so only what no program can be is refused.
+fn check_words(words: &[u32; WCS_WORDS]) -> Result<(), WcsDefect> {
+    let distinct = words.iter().collect::<BTreeSet<_>>().len();
+    if distinct == 1 {
+        return Err(WcsDefect::Filler { word: words[0] });
+    }
+    if distinct < MIN_DISTINCT_WORDS {
+        return Err(WcsDefect::FewWords { distinct });
+    }
+    if words.iter().fold(0_u32, |sum, word| sum.wrapping_add(*word)) == 0 {
+        return Err(WcsDefect::ZeroSum);
+    }
+    Ok(())
+}
+
 /// The microcode for both revisions of the chip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WcsSet {
@@ -85,13 +108,15 @@ pub struct WcsSet {
 
 /// Returns the microcode tables of an unpacked `aap2.mem`.
 ///
-/// The pointers to the tables are at the addresses of the firmware 6.64. Nothing marks a table as one, so for another
-/// version compare [`WcsTable::sha256`] with a known digest.
+/// The pointers to the tables are at the addresses of the firmware 6.64. Nothing marks a table as one, and the check of
+/// the words only refuses what no program can be, so for another version compare [`WcsTable::sha256`] with a known
+/// digest.
 ///
 /// # Errors
 ///
 /// - [`Error::BadElf`] when the input is not a little-endian ELF32 for MIPS with a whole section table;
-/// - [`Error::BadWcsTable`] when a pointer or the table it points to is not in the data of one section.
+/// - [`Error::BadWcsTable`] when a pointer or the table it points to is not in the data of one section;
+/// - [`Error::BadWcsContents`] when the words of a table are no microcode.
 pub fn extract_wcs_from_aap2_elf(elf: &[u8]) -> Result<WcsSet, Error> {
     let elf = Elf32::parse(elf).map_err(|defect| Error::BadElf { defect })?;
     Ok(WcsSet { rev_b: WcsTable::read(&elf, AsicRevision::RevB)?, rev_c: WcsTable::read(&elf, AsicRevision::RevC)? })

@@ -17,7 +17,7 @@ pub struct TransportOutcome {
     pub status: StatusCode,
     /// The number of bytes that were not transferred; the CRC-32 for `ECHO_DMA` and `LOAD_WCS`.
     pub residual: u32,
-    /// The status of the device or the code of the hardware error.
+    /// The status of the device, the code of the hardware error or what has happened at the PHYs.
     pub detail: u32,
 }
 
@@ -138,12 +138,16 @@ pub trait Transport {
     /// Does what is due and returns a command that has ended. No transfer of that command runs any more.
     fn poll(&mut self, now_ms: u64, dma: &mut impl DmaEngine) -> Option<Finished>;
 
-    /// Drops all commands without a result.
+    /// Returns the PHYs whose link or device has changed since the last call, one bit for each, and forgets them.
+    fn take_phy_events(&mut self) -> u16;
+
+    /// Drops all commands without a result, and the devices with them: their PHYs start again. `now_ms` is the time of
+    /// [`crate::bus::HostBus::now_ms`].
     ///
     /// # Errors
     ///
     /// [`DmaError`] when a transfer of one may still run: the memory of the host is in danger.
-    fn reset(&mut self) -> Result<(), DmaError>;
+    fn reset(&mut self, now_ms: u64) -> Result<(), DmaError>;
 }
 
 /// The transport of a firmware without the SAS stack: it has none of the commands.
@@ -167,7 +171,11 @@ impl Transport for StubTransport {
         None
     }
 
-    fn reset(&mut self) -> Result<(), DmaError> {
+    fn take_phy_events(&mut self) -> u16 {
+        0
+    }
+
+    fn reset(&mut self, _now_ms: u64) -> Result<(), DmaError> {
         Ok(())
     }
 }

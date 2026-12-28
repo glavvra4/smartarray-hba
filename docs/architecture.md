@@ -5,9 +5,9 @@ The firmware is bare-metal Rust targeting boot core 2 (AAP1) of the PMC-Sierra P
 - **`pm8011-boot`** (Stage 1) — low-level chip bringup and diagnostics, with two build modes:
   - `ila-boot` (default) — replaces the stock ILA bootblock and executes directly from parallel NOR flash at reset vector `0xbfc00000` (§3, §5).
   - `ila-payload` — runs from DDR2, loaded either by the stock HPE ILA bootloader or via JTAG; the stock bootblock remains untouched (§9).
-- **`pm8011-hba`** (Stage 2) — the HBA controller firmware implementing the [PM8011-HBA v1 protocol](protocol.md). It boots in the same DDR2 payload layout as `ila-payload` (§11).
+- **`pm8011-hba`** (Stage 2) — the HBA controller firmware implementing the [PM8011-HBA v1 protocol](protocol.md) (revision `1.2`). It boots in the same DDR2 payload layout as `ila-payload` (§11).
 
-Hardware register maps and initialization sequences are derived from static reverse engineering documented in [`re/registers/`](../re/registers/pm8011-memory-uart-boot.md) and disassembly of the stock HPE 6.64 ILA (function addresses referenced below are VMAs in the stock ILA).
+Hardware register maps and initialization sequences were originally derived from static reverse engineering documented in [`re/registers/`](../re/registers/pm8011-memory-uart-boot.md) and disassembly of the stock HPE 6.64 ILA (function addresses referenced below are VMAs in the stock ILA). On live P212 hardware, `pm8011-hba 0.1.0` has been verified booting under stock ILA `02.31` from both flash banks (details in §11.5); `ila-boot` mode has not yet been executed on hardware.
 
 All hardware tables taken from ILA have been verified byte-for-byte against the unpacked `cinfo_02_unpacked.bin` block of HPE firmware 6.64 with zero discrepancies: the DMC template (38 and 15 words), DQS line skew adjustments (`SKEW`), all nine DDR2 PHY tables, and `DELAYS_800` timing constants.
 
@@ -228,12 +228,13 @@ RUSTC_BOOTSTRAP=1 cargo build --manifest-path firmware/Cargo.toml \
 cp firmware/target/mipsel-unknown-none/release/pm8011-boot firmware/out/pm8011-payload.elf
 ```
 
-Build `pm8011-hba`:
+Build `pm8011-hba` (release builds use `-Zunstable-options -Cpanic=immediate-abort` to strip panic formatting and minimize the compressed `aap1.mem` slot size to `50,829 / 65,007 B`; pass `--features embedded-wcs`, disabled by default, only for JTAG/GDB workflows loading WCS into symbol `PM8011_WCS`):
 
 ```sh
-RUSTC_BOOTSTRAP=1 cargo build --manifest-path firmware/Cargo.toml \
+RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort" \
+  cargo build --manifest-path firmware/Cargo.toml \
   -p pm8011-hba --release --target mipsel-unknown-none \
-  -Z build-std=core -Z build-std-features=compiler-builtins-mem
+  -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
 ```
 
 Both `ila-payload` and `pm8011-hba` align ELF segments to 4 KiB (`build.rs` passes `-z max-page-size=4096` and `link-payload.x` aligns `.data` to a page boundary). Stock ILA's ELF loader requires `p_vaddr % p_align == 0`, whereas `lld` defaults to 64 KiB `p_align` on MIPS. Strip and validate the ELF with `pm8011-fwtool`:
@@ -261,7 +262,7 @@ This replaces `0x000000..0x010000` and adjusts byte `0x38ffff` so the ILA checks
 **`pm8011-hba` image (keeps stock ILA intact):**
 
 ```sh
-pm8011-fwtool build-hba-image bank1.bin firmware/out/pm8011-hba.stripped.elf p212-hba.bin
+pm8011-fwtool build-hba-image bank1.bin firmware/out/pm8011-hba.stripped.elf pm8011-hba-image.bin
 ```
 
 This places `pm8011-hba` into the `aap1.mem` slot (core 2) and puts 4-instruction sleep stubs into `aap2.mem` and `firmware.stp` so cores 4 and 0 stay halted. See [Flashing and Recovery](flashing-and-recovery.md#41-flashing-and-running-firmware-on-the-card) for flashing preconditions and rollback procedures.
@@ -351,12 +352,12 @@ Host: write SQE to ring, write (queue_id << 16 | tail) -> BAR0+0x40
 The main loop polls without interrupts. Controller-local commands run to completion synchronously; disk commands are submitted asynchronously and completed when `Transport::poll` reports them so that hung disk I/O can be aborted via `SSP_TMF` or `PHY_CONTROL`. CQEs never overtake data transfers, and interrupts never overtake CQEs. Each CQE is written in a single 16-byte BDMA transfer.
 
 - `ECHO_DMA` streams through a 64 KiB DDR2 bounce buffer in chunks, checking `cmd_timeout_ms` before each chunk.
-- Flash commands (`protocol.md` §7.11–7.14) block the firmware loop while executing (sector erase can take up to 5 seconds); `heartbeat` pauses and drive commands wait during a flash operation.
+- Flash commands (`protocol.md` §7.11–7.14) occupy the firmware loop while executing (sector erase can take up to 5 seconds); inside `flash_cfi` polling loops, `on_wait` is called continuously to keep incrementing `heartbeat` so the host watchdog does not trip.
 - Configuration errors leave the controller in `READY` with the error code in `last_error` (not `FAULT`).
 - `FAULT` is entered when queue servicing fails: `0x10` (SQE read failed), `0x11` (CQE write failed), `0x12` (interrupt write failed), `0x13` (BDMA or PHY transfers failed to quiesce during reset). Recovery is via `DB_SOFT_RESET`.
 - `DB_SOFT_RESET` clears only once both BDMA and all active PHYs have halted; otherwise the doorbell bit stays set and the firmware retries.
 - `DB_EMERGENCY_SWITCH_BANK` (`protocol.md` §3.6) is checked before `DB_SOFT_RESET` so bank switching still works even if BDMA is wedged.
-- `CAP_DMA_64BIT` is withheld until 64-bit DMA is verified on hardware; host addresses ≥ 4 GiB are rejected.
+- Release `0.1.0` (protocol `1.2`) advertises both `CAP_DMA_64BIT` (`AddressLimit::HOST_64_BIT` rejects overlaps with `MSI_WINDOW` and CPU outbound ATU windows) and `CAP_AEN` (`OP_ASYNC_EVENT` notifications on PHY events).
 
 ### 11.3. Startup Sequence
 
@@ -381,22 +382,22 @@ Step errors are logged to UART/GSM without halting startup.
 | 64 KiB bounce buffer (`ECHO_DMA`, `LOAD_WCS`, flash sector), 1 KiB unaligned buffer, MSI word | `.bss` in DDR2, 64-byte aligned |
 | 256 × 1 KiB SGL lists, pool 0 BST, 8 × 512 B NCQ logs | `.bss` in DDR2 |
 | Software IOST shadow table & completion queue | `.bss` in DDR2 |
-| Static WCS microcode slot (`PM8011_WCS`, 2 KiB) | `.data` in DDR2 |
+| Static WCS microcode slot (`PM8011_WCS`, 2 KiB) | Only with `--features embedded-wcs` (`.data` in DDR2); without it, `.data = 8 B` |
 
 Because DDR2 is cached, output buffers are flushed before DMA reads and input buffers are invalidated after DMA writes.
 
 ### 11.5. Hardware Verification Status and Open Items
 
-**Verified on live P212 hardware** (with `pm8011_hba.ko` on Linux 6.12):
+**Verified on live P212 hardware** (release `0.1.0`, compressed `aap1.mem` `50,829 / 65,007 B`, with `pm8011-hba-dkms 0.1.0` on Linux 6.12):
 
-- Boot via stock HPE ILA from both flash banks (bank 1 and bank 2), `Warm` PCIe and GSM branches (`QueuePlan::from_boot_cfg`), `BootCfg : flash 0x680000 (handoff)`, factory WWN from handoff (e.g., `50014380xxxxxxxx`) propagated to `CfgTable`, `IDENTIFY_CONTROLLER`, and SAS PHYs.
-- `BDMA : DDR2 to DDR2 ok`, 4 submission/completion queues, 4 MSI-X vectors, `ECHO_DMA` up to 1 MiB.
-- Runtime `LOAD_WCS` (`wcs_rev2.bin`, CRC-32 `0x9abc28a7`), 8-PHY initialization, `scsi host0: pm8011_hba` registration, and runtime event logging in `log_ring`.
-- Universal NOR CFI driver over flash window `0xb8000000` and `/dev/pm8011_hba0`: detected `00c2:22cb` (`MX29LV640EB`, CFI command set `0x0002`, 8192 KiB, 2 erase regions), `FLASH_INFO`, 56-sector writes to both banks (`0x410000..0x78ffff` and `0x010000..0x38ffff`) with byte-for-byte `FLASH_READ` verification, and bidirectional `FLASH_SWITCH_BANK` (`1 <-> 2`).
+- Boot via stock HPE ILA `02.31` from both flash banks (bank 1 and bank 2), automatic kernel module loading from `initrd` via `softdep hpsa pre: pm8011_hba`, `Warm` PCIe and GSM branches (`QueuePlan::from_boot_cfg`), `BootCfg : flash 0x00280000 (handoff)` / `0x00680000 (handoff)`, and factory 64-bit WWN from ILA handoff (matching stock 6.64) propagated to `CfgTable`, `IDENTIFY_CONTROLLER`, and SAS PHYs.
+- `BDMA : DDR2 to DDR2 ok`, 4 submission/completion queues (depth 256), 4 MSI-X vectors with `PCI_IRQ_AFFINITY`, `capabilities = 0x0fff` (including `CAP_DMA_64BIT` and `CAP_AEN`), `fw_dma_mask_bits = 64`, and `ECHO_DMA` up to 1 MiB with zero `DMAR`/`AER` errors.
+- Runtime `LOAD_WCS` from `initrd` (`wcs_rev2.bin`, CRC-32 `0x9abc28a7`), 8-PHY initialization, `scsi host0: pm8011_hba` registration, `PHY_CONTROL` (`disable`/`enable`/`hard-reset`/`link-reset`/`clear-counters`), `OP_ASYNC_EVENT` delivery (`aen_events: 0 -> 4`), and runtime event logging in `log_ring`.
+- Universal NOR CFI driver over flash window `0xb8000000` and `/dev/pm8011_hba0`: detected `00c2:22cb` (`MX29LV640EB`, CFI command set `0x0002`, 8192 KiB, 2 erase regions), `FLASH_INFO`, 56-sector writes to both banks (`0x410000..0x78ffff` and `0x010000..0x38ffff`) with byte-for-byte `FLASH_READ` verification, bidirectional `FLASH_SWITCH_BANK` (`1 <-> 2`), and `DB_EMERGENCY_SWITCH_BANK` (`emergency-switch-bank 2` → `fw_state=0x504d0002`, queues restored via `sysfs/controller_reset`).
 
 **Not yet verified on hardware:**
 
-- *PCIe, GSM, and Flash:* `Cold` PCIe initialization (reconstructed from ILA; PCIe capability list construction is not implemented); `Cold` GSM reset and full-depth ring edge case; Intel CFI command set (`0x0001`/`0x0003`, unit-tested on mock only); standalone `DB_EMERGENCY_SWITCH_BANK` via BAR0 (shares the verified `flash_bank::switch_bank` logic); empty handoff bank field edge case; `phy_present_mask` on boards other than P212.
+- *PCIe, GSM, and Flash:* `Cold` PCIe initialization (reconstructed from ILA; PCIe capability list construction is not implemented); `Cold` GSM reset and full-depth ring edge case; physical DMA transfers with non-zero upper 32 address bits (`hi32 != 0`, > 4 GiB — under Intel VT-d `DMA-FQ`, `iommu-dma` allocated IOVA `< 4 GiB`, so a run with `iommu.forcedac=1` is still needed); Intel CFI command set (`0x0001`/`0x0003`, unit-tested on mock only); empty handoff bank field edge case; `phy_present_mask` on boards other than P212.
 - *SAS and SATA drive I/O:* PHYs start cleanly (defaulting to 1.5 and 3 Gbit/s until DFE receiver adaptation is implemented; 6 Gbit/s can be enabled via `PHY_CONTROL ENABLE`), but real SAS/SATA disk transfers are untested:
   - DFE adaptation events (events 9 and 30) are currently acknowledged without running an adaptation algorithm.
   - PHY register `+0x20a0` (stock value unknown; not written) and the second constant in `+0x30d4`.
@@ -438,4 +439,4 @@ Design notes:
 
 **WCS Microcode:** The PM8011 SAS block requires vendor microcode (`wcs_rev2.bin` for rev C, `wcs_rev1.bin` for rev B), which is proprietary and not distributed in this repository. Owners extract it from their own card's stock flash dump ([Flashing and Recovery](flashing-and-recovery.md#34-pm8011-hba)) and supply it at runtime via `LOAD_WCS` (automatically handled by `pm8011_hba.ko` from `/lib/firmware/pm8011/`) or via JTAG at symbol `PM8011_WCS`. Without microcode, the log prints `SAS : waits for LOAD_WCS, no disks: no microcode was supplied`, disk capability bits remain cleared, and controller commands (`NOP`, `IDENTIFY_CONTROLLER`, `ECHO_DMA`, `FLASH_*`) still operate normally.
 
-**SAS Address:** When the ILA handoff block supplies a factory WWN, it is used directly. As a fallback (if no WWN is present in handoff), a locally administered address `0x3000000080110001` is used — do not attach two controllers using the fallback address to the same SAS expander.
+**SAS Address:** Firmware reads the board's factory 64-bit WWN from the ILA handoff block (`0xbc4fff80`, confirmed on live P212 to match stock HPE 6.64). If no WWN is supplied in the handoff block, it falls back to the locally administered address `0x3000000080110001` — do not attach two controllers using the fallback address to the same SAS expander.

@@ -73,6 +73,9 @@ fn a_bank_without_an_ila_is_known_by_the_sector_of_the_selector() {
     let cases = [
         ("the first bank selected", 1, 0x40_ffff, b"\x55".as_slice(), without_ila(None)),
         ("the second bank selected", 2, 0x40_ffff, b"\x55", without_ila(None)),
+        ("the selector of an image written as a whole", 0, 0x40_ffff, b"\x55", without_ila(None)),
+        ("an erased selector", 0xff, 0x40_ffff, b"\x55", without_ila(None)),
+        ("an erased sector", 0xff, 0x40_ffff, b"\xff", without_ila(None)),
         ("another balance of the sector", 2, 0x40_ffff, b"\x00", without_ila(None)),
         ("a header at the end", 1, 0x7f_0000, header, without_ila(Some("6.64"))),
         ("something else at the end", 1, 0x7f_0000, b"SANDMAN", without_ila(None)),
@@ -106,7 +109,7 @@ fn a_bank_without_an_ila_is_known_by_the_sector_of_the_selector() {
 fn an_extracted_second_bank_is_an_image_with_the_ila_of_the_first() {
     let mut first = common::synthetic_image();
     first[0] = 0x42;
-    let mut image = replace_container(&common::synthetic_image(), "aap1.mem", b"\x7fELF mine", None).unwrap();
+    let mut image = replace_container(&common::synthetic_image(), "aap1.mem", b"\x7fELF mine", None).unwrap().image;
     image[0] = 0x42;
     let mut dump = live::dump(&first, &image, 1);
     // A byte outside the checksums, which the image keeps.
@@ -158,11 +161,17 @@ fn a_bank_that_is_not_intact_is_not_extracted() {
 #[test]
 fn the_selector_is_the_first_byte_of_the_second_bank() {
     let mut bytes = vec![0xff; FLASH_DUMP_SIZE];
-    let cases =
-        [(0, BankSelector::Other(0)), (1, BankSelector::First), (2, BankSelector::Second), (3, BankSelector::Other(3))];
-    for (byte, selector) in cases {
+    let cases = [
+        (0, BankSelector::Other(0), true),
+        (1, BankSelector::First, false),
+        (2, BankSelector::Second, false),
+        (3, BankSelector::Other(3), false),
+        (0xff, BankSelector::Other(0xff), true),
+    ];
+    for (byte, selector, is_unset) in cases {
         bytes[0x40_0000] = byte;
-        assert_eq!(FlashDump::parse(&bytes).unwrap().selector(), selector);
+        let found = FlashDump::parse(&bytes).unwrap().selector();
+        assert_eq!((found, found.is_unset()), (selector, is_unset));
     }
 }
 

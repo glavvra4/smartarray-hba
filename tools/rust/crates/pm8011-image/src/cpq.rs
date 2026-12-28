@@ -113,18 +113,16 @@ impl<'a> CpqLzhContainer<'a> {
     /// - [`Error::UnpackedSizeTooLarge`] when the payload is above [`MAX_UNPACKED_SIZE`].
     pub fn encode(name: &str, meta: [u8; 5], payload: &[u8]) -> Result<Vec<u8>, Error> {
         let name = ContainerName::new(name)?;
-        let too_large = || Error::UnpackedSizeTooLarge { size: payload.len() };
-        let size = u32::try_from(payload.len()).map_err(|_| too_large())?;
-        if payload.len() > MAX_UNPACKED_SIZE {
-            return Err(too_large());
-        }
+        let stream = lzhuf::compress(payload)?;
+        // Whatever is packed is not longer than `MAX_UNPACKED_SIZE`, so the field holds its length.
+        let size = payload.len() as u32;
         let mut container = MAGIC.to_vec();
         container.extend_from_slice(name.as_str().as_bytes());
         container.resize(META, 0);
         container.push(sum8(payload));
         container.extend_from_slice(&meta[1..]);
         container.extend_from_slice(&size.to_le_bytes());
-        container.extend_from_slice(&lzhuf::compress(payload));
+        container.extend_from_slice(&stream);
         Ok(container)
     }
 

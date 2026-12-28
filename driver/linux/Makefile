@@ -6,13 +6,17 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 TEST_DIR := $(CURDIR)/../build
 TEST_CFLAGS := -std=gnu11 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: modules modules_install clean test test-abi test-satl
+.PHONY: modules modules_install clean test test-abi test-satl sparse
 
 modules:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 modules_install:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install
+	@if [ -z "$(INSTALL_MOD_PATH)" ]; then depmod -a; fi
+
+sparse:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) C=2 modules
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean

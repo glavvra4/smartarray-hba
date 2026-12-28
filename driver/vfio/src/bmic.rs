@@ -1,8 +1,8 @@
 //! The flash of a card with the stock firmware, read and written with the vendor commands BMIC over SCSI generic.
 //!
 //! The commands and the behavior of the firmware come from the static analysis of `ccissflash` and of the IOP 6.64
-//! (`re/firmware-layout/stock-6.64-layout.md`, 3.7). The read (`0xF6`) and the failure of `0xD3` without a buffer are
-//! confirmed on a P212, the write is not.
+//! (`re/firmware-layout/stock-6.64-layout.md`, 3.7). Read (`0xF6`), `0xD3` without a buffer, and inactive-bank write
+//! (`0xD2`/`0xF7`) are all confirmed on a live P212.
 //!
 //! The firmware writes the bank it does not run from and leaves the boot block of the ILA alone only when the new
 //! image has the same one. The ILA has no spare copy, so [`flash_inactive_bank`] compares the boot blocks before the
@@ -130,6 +130,15 @@ impl fmt::Display for Bank {
     }
 }
 
+/// Whether an embedded controller soldered onto the motherboard (e.g. P410i) may be flashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmbeddedPolicy {
+    /// Refuse flashing an embedded controller unless explicitly confirmed.
+    Refuse,
+    /// The operator explicitly confirmed flashing an embedded controller (`--allow-embedded`).
+    Allow,
+}
+
 /// Whether the image may have another boot block than the flash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IlaPolicy {
@@ -179,6 +188,10 @@ pub(crate) enum BmicError {
     NotSelected { target: Bank, selected: Bank },
     /// The background activity stays stopped; `cause` is the failure before that, if any.
     NotResumed { cause: Option<Box<BmicError>>, failure: Box<BmicError> },
+    /// The target `/dev/sg*` does not identify itself as an HPE Smart Array controller.
+    NotSmartArray { vendor: String, product: String },
+    /// Refused to flash an embedded controller (such as P410i) without `--allow-embedded`.
+    EmbeddedController { product: String },
 }
 
 impl fmt::Display for BmicError {
@@ -206,16 +219,35 @@ impl fmt::Display for BmicError {
                 }
                 write!(f, "controller background activity remains paused until restart: {failure}")
             }
+            Self::NotSmartArray { vendor, product } => {
+                write!(f, "device ({vendor} {product}) is not an HPE Smart Array controller; write aborted")
+            }
+            Self::EmbeddedController { product } => write!(
+                f,
+                "detected embedded controller {product}: write refused without --allow-embedded (dump flash first)"
+            ),
         }
     }
 }
 
 impl std::error::Error for BmicError {}
 
+/// Vendor and product strings from a standard 36-byte SCSI INQUIRY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ControllerInquiry {
+    pub(crate) vendor: String,
+    pub(crate) product: String,
+}
+
 /// The way of the commands to a controller.
 pub(crate) trait BmicTransport {
     /// Sends a command and waits for its end. Success means that all the data has been transferred.
     fn send(&mut self, cdb: &Cdb, data: SgDirection<'_>, timeout: Duration) -> Result<(), CommandFailure>;
+
+    /// Optionally queries standard SCSI INQUIRY (36 bytes) to identify the controller before writing.
+    fn inquiry(&mut self) -> Result<Option<ControllerInquiry>, CommandFailure> {
+        Ok(None)
+    }
 }
 
 /// A controller behind a file of SCSI generic, `/dev/sg0`.
@@ -244,6 +276,53 @@ impl BmicTransport for SgBmicDevice {
         }
         if outcome.residual == 0 { Ok(()) } else { Err(CommandFailure::Short { missing: outcome.residual }) }
     }
+
+    fn inquiry(&mut self) -> Result<Option<ControllerInquiry>, CommandFailure> {
+        let cdb: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
+        let mut buf = [0_u8; 36];
+        let mut sense = [0; 64];
+        let timeout_ms = u32::try_from(TIMEOUT.as_millis()).unwrap_or(u32::MAX);
+        let outcome = sys::sg_io(&self.0, &cdb, SgDirection::FromDev(&mut buf), &mut sense, timeout_ms)
+            .map_err(CommandFailure::Io)?;
+        if (outcome.status, outcome.host_status, outcome.driver_status) != (0, 0, 0) {
+            return Err(CommandFailure::Status {
+                status: outcome.status,
+                host: outcome.host_status,
+                driver: outcome.driver_status,
+                sense: sense[..outcome.sense_len].to_vec(),
+            });
+        }
+        let clean = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+        Ok(Some(ControllerInquiry { vendor: clean(&buf[8..16]), product: clean(&buf[16..32]) }))
+    }
+}
+
+/// Checks via SCSI INQUIRY (when supported by the transport) that the device is an HPE Smart Array controller and
+/// guards embedded controllers (such as P410i) unless `embedded == EmbeddedPolicy::Allow`.
+pub(crate) fn verify_controller<T: BmicTransport>(
+    transport: &mut T,
+    embedded: EmbeddedPolicy,
+) -> Result<(), BmicError> {
+    let Ok(Some(inq)) = transport.inquiry() else {
+        return Ok(());
+    };
+    let vendor_upper = inq.vendor.to_ascii_uppercase();
+    let product_upper = inq.product.to_ascii_uppercase();
+    let is_hp = matches!(vendor_upper.as_str(), "HP" | "HPE" | "COMPAQ");
+    let is_sa = product_upper.contains("P212")
+        || product_upper.contains("P410")
+        || product_upper.contains("P411")
+        || product_upper.contains("P711")
+        || product_upper.contains("P712")
+        || product_upper.contains("P812")
+        || product_upper.contains("SMART ARRAY");
+    if !is_hp || !is_sa {
+        return Err(BmicError::NotSmartArray { vendor: inq.vendor, product: inq.product });
+    }
+    if embedded == EmbeddedPolicy::Refuse && product_upper.contains("P410I") {
+        return Err(BmicError::EmbeddedController { product: inq.product });
+    }
+    Ok(())
 }
 
 /// Sends a command without a parameter and data.
@@ -301,6 +380,28 @@ fn selector(header: &[u8; HEADER]) -> Option<Bank> {
     if rest.iter().all(|byte| *byte == 0xff) { Bank::from_selector(*selector) } else { None }
 }
 
+/// Returns whether the header looks like a factory/unset selector sector (`0x00` or `0xff` followed by `0xff`).
+/// ILA treats any selector other than `0x02` as Bank 1, so `dump_flash_8mib` can safely read from Bank 1.
+fn is_unset_selector(header: &[u8; HEADER]) -> bool {
+    let [byte, rest @ ..] = header;
+    matches!(*byte, 0x00 | 0xff) && rest.iter().all(|b| *b == 0xff)
+}
+
+/// Finds the running bank for a read-only dump, tolerating a factory/unset selector (`0x00` or `0xff`) at `0x400000`.
+fn detect_dump_bank<T: BmicTransport>(transport: &mut T) -> Result<Bank, BmicError> {
+    let mut at_start = [0; HEADER];
+    read_flash(transport, Bank::First, 0, &mut at_start)?;
+    if selector(&at_start).is_some() {
+        return Ok(Bank::Second);
+    }
+    let mut at_second = [0; HEADER];
+    read_flash(transport, Bank::First, SECOND_BANK, &mut at_second)?;
+    if selector(&at_second).is_some() || is_unset_selector(&at_second) {
+        return Ok(Bank::First);
+    }
+    Err(BmicError::UnknownBank { at_start, at_second })
+}
+
 /// Returns the bank the firmware runs from, when the ILA takes the same one at the next start.
 ///
 /// # Errors
@@ -322,7 +423,7 @@ pub(crate) fn detect_active_bank<T: BmicTransport>(transport: &mut T) -> Result<
 ///
 /// [`BmicError::Command`] and [`BmicError::UnknownBank`], as for [`detect_active_bank`].
 pub(crate) fn dump_flash_8mib<T: BmicTransport>(transport: &mut T) -> Result<(Bank, Vec<u8>), BmicError> {
-    let running = bank_state(transport)?.running;
+    let running = detect_dump_bank(transport)?;
     let mut dump = vec![0; FLASH_DUMP_SIZE];
     read_flash(transport, running, 0, &mut dump)?;
     Ok((running, dump))

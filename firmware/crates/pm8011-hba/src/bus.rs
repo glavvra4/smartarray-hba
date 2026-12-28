@@ -5,6 +5,7 @@
 use core::fmt;
 use core::mem::offset_of;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_proto::cfg::CfgTable;
 
 /// The offset of the half of the [`CfgTable`] that the host fills.
@@ -35,17 +36,33 @@ impl DmaError {
     }
 }
 
+impl DmaError {
+    /// Appends the text of the error to a line.
+    pub fn describe(&self, line: &mut LineBuf) {
+        match self {
+            Self::Timeout => line.put_str("the DMA engine did not finish in time"),
+            Self::Engine(code) => line.put_str("the DMA engine reported the error 0x").put_hex_u16(*code),
+            Self::Invalid => line.put_str("the DMA engine has no such transfer"),
+        };
+    }
+}
+
 impl fmt::Display for DmaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timeout => f.write_str("the DMA engine did not finish in time"),
-            Self::Engine(code) => write!(f, "the DMA engine reported the error {code:#05x}"),
-            Self::Invalid => f.write_str("the DMA engine has no such transfer"),
-        }
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 
 impl core::error::Error for DmaError {}
+
+/// A buffer on the stack that starts at a cache line, so the DMA engine writes to it without a copy.
+#[repr(C, align(64))]
+pub struct AlignedBuf<const N: usize>(pub [u8; N]);
+
+// The alignment is the one that a transfer without a copy needs: whole lines of the data cache.
+const _: () = assert!(align_of::<AlignedBuf<64>>() == 64 && size_of::<AlignedBuf<64>>() == 64);
 
 /// Transfers between the memory of the controller and that of the host. Each returns after it has ended.
 pub trait DmaEngine {
@@ -133,5 +150,5 @@ pub trait HostBus: DmaEngine {
     fn now_ms(&mut self) -> u64;
 
     /// Writes a line to the log that the host reads. A bus without a log drops it.
-    fn log_event(&mut self, _line: fmt::Arguments<'_>) {}
+    fn log_event(&mut self, _line: &mut LineBuf) {}
 }

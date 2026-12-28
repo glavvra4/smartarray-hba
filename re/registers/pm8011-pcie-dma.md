@@ -1,6 +1,6 @@
 # PM8011 (Smart Array P212): PCIe Endpoint, BARs, DMA, and MSI-X
 
-Static analysis of the unpacked AAP1 and IOP firmware images (HPE 6.64), supplemented by passive PCIe configuration space dumps from a live P212 card.
+Originally compiled from static analysis of the unpacked AAP1 and IOP firmware images (HPE 6.64) and passive PCIe configuration space dumps; key paths — command ingestion from `BAR0+0x40` via GSM queue #9, BDMA DDR2↔DDR2 and host↔DDR2 transfers up to 1 MiB, and 4 MSI-X vectors via AXI `0x1c0_00000000 + 4 * n` — have since been confirmed on live P212 hardware running `pm8011-hba` `[verified]`.
 
 **Summary.** The full host ↔ controller command and completion path reconstructed from stock firmware 6.64:
 
@@ -12,7 +12,7 @@ Static analysis of the unpacked AAP1 and IOP firmware images (HPE 6.64), supplem
 - Transfer directions for all seven BDMA arbitration groups come from an explicit table in `aap1.mem`;
 - GSM ring queues are fully documented: descriptors, pointers, interrupt vectors, error registers, cold-start initialization sequence, and depths of all 128 queues (§4.3). Host command port queue #9 has depth 1024.
 
-See §§5–6 for details and §9 for open items.
+See §§5–6 for details and §9 for remaining open items (`Cold` initialization, BAR2, and >4 GiB IOVA testing with `iommu.forcedac=1`).
 
 ## Sources and Conventions
 

@@ -1,6 +1,6 @@
 # PM8011 (SRC 8x6G) SAS/SATA Subsystem — Analysis of HPE P212 Firmware 6.64
 
-Static analysis of the uncompressed IOP image and unpacked AAP2 and IOP images from HPE Smart Array P212 stock firmware 6.64.
+Originally compiled from static analysis of the uncompressed IOP image and unpacked AAP2 and IOP images from HPE Smart Array P212 stock firmware 6.64; loading the 512-word WCS microcode table (`wcs_rev2.bin`), bringing up all 8 PHYs, `PHY_CONTROL`, and IMQ/AEN event delivery without `aap2.mem` executable code have since been confirmed on live P212 hardware running `pm8011-hba` `[verified]`. Live command exchange with physical SAS/SATA drives remains pending hardware verification.
 
 - **Firmware image:** `firmware.bin`, 4 MiB, SHA-256 `f614538a06ee0157345c1c59b67d0902b507a1df02bd0d68c4ac8480d344c286`.
 - **AAP2 (FFR):** `aap2.mem`, 441,683 B, SHA-256 `2f12c0bfb38351bfdaba7ddb36f21126898a5a66f89772a3833a4e4784907791`, ELF32 MIPS32r2 LE, entry `0x9c841a58`.

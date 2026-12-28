@@ -2,10 +2,11 @@
 
 #![allow(clippy::unwrap_used, reason = "clippy exempts the test functions, but not their helpers")]
 
-use pm8011_image::checksum::{ila_image_checksum8, recalculate_checksum8};
+use pm8011_image::checksum::{crc32_bzip2, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
-    ContainerName, CpqLzhContainer, ElfDefect, Error, FIRMWARE_SLOTS, FirmwareImage, IMAGE_SIZE, SegmentDefect,
-    build_hba_image, build_mips_park_elf, patch_ila_bootblock, replace_container, verify_checksums, verify_slot_crc,
+    ContainerName, CpqLzhContainer, ElfDefect, Error, FIRMWARE_SLOTS, FirmwareImage, HbaImage, IMAGE_SIZE,
+    ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image, build_mips_park_elf, patch_ila_bootblock,
+    replace_container, verify_checksums, verify_slot_crc,
 };
 
 mod common;
@@ -27,6 +28,10 @@ fn noise(length: usize) -> Vec<u8> {
 /// Returns the length of the container `HOSTINIT.TMP` with the payload.
 fn packed_len(payload: &[u8]) -> usize {
     CpqLzhContainer::encode("HOSTINIT.TMP", [0; 5], payload).unwrap().len()
+}
+
+fn overflow(slot: &str, needed: usize, capacity: usize) -> Error {
+    Error::SlotOverflow { slot: ContainerName::new(slot).unwrap(), needed, capacity }
 }
 
 #[test]
@@ -62,10 +67,10 @@ fn a_boot_block_or_a_base_of_a_wrong_size_is_refused() {
 #[test]
 fn a_replaced_container_changes_only_its_slot_and_the_balance() {
     let base = common::synthetic_image();
-    let long = replace_container(&base, "HOSTINIT.TMP", &noise(5000), None).unwrap();
+    let long = replace_container(&base, "HOSTINIT.TMP", &noise(5000), None).unwrap().image;
     // The second replacement leaves nothing of the longer first one.
     for (case, from, payload) in [("longer", &base, noise(5000)), ("shorter", &long, b"new".to_vec())] {
-        let image = replace_container(from, "HOSTINIT.TMP", &payload, None).unwrap();
+        let image = replace_container(from, "HOSTINIT.TMP", &payload, None).unwrap().image;
         assert_eq!(ila_image_checksum8(&image), 0, "{case}");
         let parsed = FirmwareImage::parse(&image).unwrap();
         let container = parsed.containers().iter().find(|it| it.offset() == HOSTINIT).unwrap();
@@ -85,8 +90,9 @@ fn a_container_before_a_trailer_changes_its_crc_and_nothing_else_there() {
     let base = common::synthetic_image();
     for slot in FIRMWARE_SLOTS.iter().filter(|slot| slot.start != 0x0b_0000) {
         let name = slot.name;
-        let image = replace_container(&base, name, &noise(5000), None).unwrap();
+        let ReplacedContainer { image, usage } = replace_container(&base, name, &noise(5000), None).unwrap();
         let crc = verify_slot_crc(&image, slot).unwrap();
+        assert_eq!(usage.crc, Some(crc.actual), "{name}");
         assert_eq!(crc.stored, crc.actual, "{name}");
         assert_ne!(crc.stored, verify_slot_crc(&base, slot).unwrap().stored, "{name}");
         assert_eq!(ila_image_checksum8(&image), 0, "{name}");
@@ -106,7 +112,65 @@ fn a_slot_never_takes_the_balance_byte_of_its_trailer() {
     let payload = noise(0x1_1000);
     let needed = CpqLzhContainer::encode("aap1.mem", [0; 5], &payload).unwrap().len();
     let result = replace_container(&base, "aap1.mem", &payload, None);
-    assert_eq!(result.err(), Some(Error::SlotOverflow { needed, capacity: 0xfdef }));
+    assert_eq!(result.err(), Some(overflow("aap1.mem", needed, 0xfdef)));
+}
+
+#[test]
+fn a_slot_with_a_trailer_is_whole_whatever_is_after_the_old_container() {
+    let clean = common::synthetic_image();
+    let expected = replace_container(&clean, "aap1.mem", &noise(5000), None).unwrap();
+    assert_eq!(expected.usage.slot_capacity, 0xfdef);
+    // The last of the free bytes, one right after the old container, one of the stream.
+    for offset in [0x29_fdee, 0x29_0200, 0x29_0030] {
+        let mut base = clean.clone();
+        base[offset] ^= 0x55;
+        assert!(replace_container(&base, "aap1.mem", &noise(5000), None).as_ref() == Ok(&expected), "{offset:#x}");
+    }
+}
+
+#[test]
+fn the_usage_tells_how_much_of_the_slot_is_free() {
+    let base = common::synthetic_image();
+    let payload = noise(100);
+    let packed_len = packed_len(&payload);
+    let usage = replace_container(&base, "HOSTINIT.TMP", &payload, None).unwrap().usage;
+    let name = ContainerName::new("HOSTINIT.TMP").unwrap();
+    let expected =
+        SlotUsage { name, offset: HOSTINIT, unpacked_len: 100, packed_len, slot_capacity: 0x6000, crc: None };
+    assert_eq!((usage.free_bytes(), usage), (0x6000 - packed_len, expected));
+}
+
+/// Makes the slot of the record shorter, as on another board, with the CRC-32 in its new trailer.
+fn shorten_slot(image: &mut [u8], record: usize, start: usize, size: usize) {
+    let length = 0x28_1014 + record * 0x18;
+    image[length..length + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    let crc = crc32_bzip2(&image[start..start + size - 0x210]);
+    let stored = start + size - 0x208;
+    image[stored..stored + 4].copy_from_slice(&crc.to_be_bytes());
+}
+
+#[test]
+fn a_slot_is_as_long_as_the_record_of_boot_cfg_says() {
+    let mut base = common::synthetic_image();
+    shorten_slot(&mut base, 0, 0x29_0000, 0x8000);
+    let replaced = replace_container(&base, "aap1.mem", &noise(5000), None).unwrap();
+    assert_eq!(replaced.usage.slot_capacity, 0x8000 - 0x211);
+    assert_eq!(verify_checksums(&replaced.image), Ok(()));
+    assert!(replaced.image[0x29_7def..0x29_7df8] == base[0x29_7def..0x29_7df8]);
+    assert!(replaced.image[0x29_7dfc..BALANCE] == base[0x29_7dfc..BALANCE]);
+}
+
+#[test]
+fn an_overflow_of_a_parked_program_names_its_own_slot() {
+    let elf = hba_elf(0x2000);
+    for (record, start, slot, vaddr) in
+        [(1, 0x20_0000, "aap2.mem", 0x8032_0000), (2, 0x01_0100, "firmware.stp", 0x8080_0000)]
+    {
+        let mut base = common::synthetic_image();
+        shorten_slot(&mut base, record, start, 0x280);
+        let needed = CpqLzhContainer::encode(slot, [0; 5], &build_mips_park_elf(vaddr)).unwrap().len();
+        assert_eq!(build_hba_image(&base, &elf).err(), Some(overflow(slot, needed, 0x280 - 0x211)));
+    }
 }
 
 #[test]
@@ -126,7 +190,7 @@ fn a_slot_ends_before_the_first_byte_of_something_else() {
         let mut base = clean.clone();
         base[HOSTINIT + offset] = byte;
         let result = replace_container(&base, "HOSTINIT.TMP", &payload, limit);
-        assert_eq!(result.err(), Some(Error::SlotOverflow { needed, capacity }), "{case}");
+        assert_eq!(result.err(), Some(overflow("HOSTINIT.TMP", needed, capacity)), "{case}");
     }
 }
 
@@ -137,7 +201,7 @@ fn a_container_may_fill_its_slot_to_the_last_byte() {
     let needed = packed_len(&payload);
     let replace = |limit| replace_container(&base, "HOSTINIT.TMP", &payload, Some(limit)).err();
     assert_eq!(replace(HOSTINIT + needed), None);
-    assert_eq!(replace(HOSTINIT + needed - 1), Some(Error::SlotOverflow { needed, capacity: needed - 1 }));
+    assert_eq!(replace(HOSTINIT + needed - 1), Some(overflow("HOSTINIT.TMP", needed, needed - 1)));
 }
 
 #[test]
@@ -154,7 +218,7 @@ fn a_slot_never_takes_the_balance_byte() {
     let payload = noise(0x2000);
     let needed = CpqLzhContainer::encode("last.mem", [0; 5], &payload).unwrap().len();
     let result = replace_container(&base, "last.mem", &payload, None);
-    assert_eq!(result.err(), Some(Error::SlotOverflow { needed, capacity: 0xfff }));
+    assert_eq!(result.err(), Some(overflow("last.mem", needed, 0xfff)));
 }
 
 /// Returns a program for AAP1 of the length.
@@ -168,8 +232,12 @@ fn hba_elf(length: usize) -> Vec<u8> {
 fn an_hba_image_differs_from_the_base_in_the_slots_of_three_cores_only() {
     let base = common::synthetic_image();
     let elf = hba_elf(0x4000);
-    let image = build_hba_image(&base, &elf).unwrap();
+    let HbaImage { image, slots } = build_hba_image(&base, &elf).unwrap();
     assert_eq!(verify_checksums(&image), Ok(()));
+    let ranges = slots.each_ref().map(|usage| (usage.name.as_str(), usage.offset, usage.slot_capacity));
+    let expected =
+        [("aap1.mem", 0x29_0000, 0xfdef), ("aap2.mem", 0x20_0000, 0x3_fdef), ("firmware.stp", 0x01_0100, 0x9_fcef)];
+    assert_eq!(ranges, expected);
 
     let parsed = FirmwareImage::parse(&image).unwrap();
     let programs = [
@@ -199,7 +267,7 @@ fn a_program_the_ila_would_refuse_gets_into_no_image() {
 
     let large = hba_elf(0x2_0000);
     let needed = CpqLzhContainer::encode("aap1.mem", [0; 5], &large).unwrap().len();
-    assert_eq!(build(&large), Some(Error::SlotOverflow { needed, capacity: 0xfdef }));
+    assert_eq!(build(&large), Some(overflow("aap1.mem", needed, 0xfdef)));
 }
 
 #[test]

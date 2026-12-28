@@ -2,13 +2,14 @@
 
 extern crate std;
 
-use core::fmt;
+use core::mem;
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_proto::cfg::{Capabilities, CfgTable, FwVersion, HOST_PAGE_SIZE, Notification, QueueDesc};
 use pm8011_proto::crc32::crc32;
 use pm8011_proto::queue::{CqCursor, Cqe, Direction, EchoParams, QueueDepth, RingState, Sqe, SqeFlags, StatusCode};
@@ -20,7 +21,7 @@ use crate::command::STAGING_SIZE;
 use crate::flash_bank::BankedFlash;
 use crate::flash_cfi::mock::MockNor;
 use crate::identity::Identity;
-use crate::transport::{StubTransport, Transport};
+use crate::transport::{Finished, Request, StubTransport, Transport, TransportOutcome};
 
 mod disks;
 mod flash;
@@ -32,6 +33,9 @@ const DEPTH: u16 = 16;
 /// The DMA address where the memory of the host starts; the queue descriptors are there.
 const MEMORY: u64 = 0x10_0000;
 const MEMORY_SIZE: usize = 0x30_0000;
+/// The DMA address of more memory of the host. Without its high half it is [`MEMORY`], where the bytes are others.
+const HIGH_MEMORY: u64 = 0x7f_0010_0000;
+const HIGH_MEMORY_SIZE: usize = 0x5_0000;
 /// The buffers of the commands.
 const SOURCE: u64 = 0x20_0000;
 const DESTINATION: u64 = 0x30_0000;
@@ -61,6 +65,7 @@ type Fault = Option<(u64, DmaError)>;
 /// The host and the registers between it and the engine.
 struct MockHostBus {
     memory: Vec<u8>,
+    high_memory: Vec<u8>,
     table: [u8; CfgTable::SIZE],
     doorbell: u32,
     words: VecDeque<u32>,
@@ -85,6 +90,7 @@ impl MockHostBus {
     fn new() -> Self {
         Self {
             memory: vec![0; MEMORY_SIZE],
+            high_memory: vec![0; HIGH_MEMORY_SIZE],
             table: [0xee; CfgTable::SIZE],
             // The bits and the word are left from before the start.
             doorbell: 0x05,
@@ -105,7 +111,12 @@ impl MockHostBus {
 
     /// Returns a range of the memory; one outside of it fails the test.
     fn bytes(&mut self, address: u64, length: usize) -> &mut [u8] {
-        &mut self.memory[(address - MEMORY) as usize..][..length]
+        let (memory, start) = if address < HIGH_MEMORY {
+            (&mut self.memory, address - MEMORY)
+        } else {
+            (&mut self.high_memory, address - HIGH_MEMORY)
+        };
+        &mut memory[start as usize..][..length]
     }
 
     fn write(&mut self, address: u64, data: &[u8]) {
@@ -119,7 +130,7 @@ impl MockHostBus {
     }
 
     fn take_log(&mut self) -> Vec<Event> {
-        core::mem::take(&mut self.log)
+        mem::take(&mut self.log)
     }
 
     /// Returns the values of the scratchpad and of the table: the state, the state again and the error.
@@ -208,8 +219,8 @@ impl HostBus for MockHostBus {
         self.now_ms
     }
 
-    fn log_event(&mut self, line: fmt::Arguments<'_>) {
-        self.lines.push(std::format!("{line}"));
+    fn log_event(&mut self, line: &mut LineBuf) {
+        self.lines.push(String::from(line.as_str()));
     }
 }
 
@@ -408,7 +419,7 @@ fn the_start_publishes_the_table_and_forgets_what_was_rung_before() {
     #[rustfmt::skip]
     let head = [
         b'P', b'M', b'8', b'0', b'1', b'1', b'H', 0, // signature
-        1, 0, 1, 0, 3, 0, 2, 1, // protocol 1.1, firmware 1.2.3
+        1, 0, 2, 0, 3, 0, 2, 1, // protocol 1.2, firmware 1.2.3
         2, 0, 0, 0, 0, 0, 0, 0, // revision of the chip
         0x86, 2, 0, 0, 0, 0, 0, 0, // MSIX, ECHO_DMA, LOG_RING and FLASH_OPS
         4, 0, 0, 1, 64, 0, 8, 0, // queues, depth, list, PHYs
@@ -448,7 +459,7 @@ fn a_wrong_table_leaves_the_controller_ready_with_the_code_of_the_error() {
     type Case = (fn(&mut CfgTable), u32);
     let cases: [Case; 12] = [
         (|table| table.host_proto_major = 2, 1),
-        (|table| table.host_proto_minor = 2, 1),
+        (|table| table.host_proto_minor = 3, 1),
         (|table| table.host_features = 3, 2),
         (|table| table.host_features = 4, 2),
         (|table| table.num_queues = 0, 3),
@@ -490,6 +501,78 @@ fn a_wrong_queue_descriptor_is_refused() {
         rig.commit(|_| {});
         assert_eq!(rig.bus().states(), (Some(READY), READY, 6), "case {index}");
     }
+}
+
+#[test]
+fn rings_that_share_memory_are_refused() {
+    const REFUSED: (u32, u32) = (READY, 6);
+    type Case = (fn(&mut QueueDesc), (u32, u32));
+    let cases: [Case; 6] = [
+        // The last entry of the ring of the other queue, and the first one behind it.
+        (|desc| desc.sq_dma_addr = sq_addr(0) + 0x3c0, REFUSED),
+        (|desc| desc.sq_dma_addr = sq_addr(0) + 0x400, (RUNNING, 0)),
+        (|desc| desc.cq_dma_addr = sq_addr(0), REFUSED),
+        (|desc| desc.cq_dma_addr = cq_addr(0) + 0xc0, REFUSED),
+        (|desc| desc.cq_dma_addr = desc.sq_dma_addr + 0x200, REFUSED),
+        // The descriptors themselves.
+        (|desc| desc.sq_dma_addr = MEMORY, REFUSED),
+    ];
+    for (index, (change, expected)) in cases.into_iter().enumerate() {
+        let mut rig = Rig::started();
+        rig.write_desc(0, |_| {});
+        rig.write_desc(1, change);
+        rig.commit(|_| {});
+        let (_, state, error) = rig.bus().states();
+        assert_eq!((state, error), expected, "case {index}");
+    }
+}
+
+#[test]
+fn a_disabled_queue_may_name_any_memory() {
+    let mut rig = Rig::started();
+    rig.write_desc(0, |_| {});
+    rig.write_desc(1, |desc| (desc.flags, desc.sq_dma_addr) = (0, sq_addr(0)));
+    rig.commit(|_| {});
+    assert_eq!(rig.bus().states(), (Some(RUNNING), RUNNING, 0));
+}
+
+/// Returns the identity of a P212 that reaches the memory above 4 GiB.
+fn identity_of_64_bits() -> Identity {
+    let identity = identity(0x103c, 0x3241);
+    Identity { capabilities: identity.capabilities.union(Capabilities::DMA_64BIT), ..identity }
+}
+
+#[test]
+fn rings_and_buffers_above_4_gib_are_reached() {
+    const SQ: u64 = HIGH_MEMORY + 0x1_0000;
+    const CQ: u64 = HIGH_MEMORY + 0x2_0000;
+    const FROM: u64 = HIGH_MEMORY + 0x3_0000;
+    const TO: u64 = HIGH_MEMORY + 0x4_0000;
+    let mut rig = Rig::with_transport(identity_of_64_bits(), StubTransport);
+    rig.write_desc(0, |desc| (desc.sq_dma_addr, desc.cq_dma_addr) = (SQ, CQ));
+    let descriptor = rig.bus().bytes(MEMORY, QueueDesc::SIZE).to_vec();
+    rig.bus().bytes(MEMORY, QueueDesc::SIZE).fill(0);
+    rig.bus().write(HIGH_MEMORY, &descriptor);
+    rig.commit(|table| (table.queue_desc_addr, table.num_queues) = (HIGH_MEMORY, 1));
+    assert_eq!(rig.bus().states(), (Some(RUNNING), RUNNING, 0));
+
+    rig.bus().write(FROM, b"123456789");
+    rig.bus().write(SQ, &Sqe { sgl_addr: FROM, aux_addr: TO, ..echo(9) }.to_bytes());
+    rig.bus().words.push_back(1);
+    rig.engine.poll();
+    let mut raw = [0; Cqe::SIZE];
+    raw.copy_from_slice(rig.bus().bytes(CQ, Cqe::SIZE));
+    let expected = Cqe { tag: 0x0ec0, sq_head: 1, status: 0x0001, residual: 0xcbf4_3926, detail: 0 };
+    assert_eq!(Cqe::from_bytes(&raw), expected);
+    assert_eq!(rig.bus().bytes(TO, 10), b"123456789\0");
+}
+
+#[test]
+fn a_ring_in_the_window_of_the_interrupts_is_refused() {
+    let mut rig = Rig::with_transport(identity_of_64_bits(), StubTransport);
+    rig.write_desc(0, |desc| desc.cq_dma_addr = 0x1c0_0000_0000);
+    rig.commit(|table| table.num_queues = 1);
+    assert_eq!(rig.bus().states(), (Some(READY), READY, 6));
 }
 
 #[test]
@@ -575,7 +658,7 @@ fn identify_writes_the_data_of_the_board() {
 
     #[rustfmt::skip]
     let head = [
-        1, 0, 1, 0, 3, 0, 2, 1, // protocol, firmware
+        1, 0, 2, 0, 3, 0, 2, 1, // protocol, firmware
         2, 0, 0, 0, 0, 1, 0, 0, // revision, 256 MiB
         0x86, 2, 0, 0, 0, 0, 0, 0, // capabilities
         1, 0, 0, 0, 0, 0, 0, 0x50, // SAS address
@@ -719,6 +802,144 @@ fn a_command_the_firmware_does_not_have_is_told_from_an_unknown_one() {
         let result = (cqe.code(), cqe.residual, cqe.detail);
         assert_eq!(result, (Some(StatusCode::Unsupported), 0, 0), "{opcode:#06x}");
     }
+}
+
+/// A transport without disks whose PHYs change when the test says so.
+struct EventTransport {
+    phys: u16,
+}
+
+impl Transport for EventTransport {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::AEN
+    }
+
+    fn enabled_phys(&self) -> u32 {
+        0
+    }
+
+    fn submit(&mut self, _request: &Request<'_>, _dma: &mut impl DmaEngine) -> Option<TransportOutcome> {
+        Some(TransportOutcome::from_status(StatusCode::Unsupported))
+    }
+
+    fn poll(&mut self, _now_ms: u64, _dma: &mut impl DmaEngine) -> Option<Finished> {
+        None
+    }
+
+    fn take_phy_events(&mut self) -> u16 {
+        mem::take(&mut self.phys)
+    }
+
+    fn reset(&mut self, _now_ms: u64) -> Result<(), DmaError> {
+        Ok(())
+    }
+}
+
+/// Returns a controller with two queue pairs that work and an empty log.
+fn with_events() -> Rig<EventTransport> {
+    let mut rig = Rig::with_transport(identity(0x103c, 0x3241), EventTransport { phys: 0 });
+    rig.configure();
+    rig.bus().take_log();
+    rig
+}
+
+impl Rig<EventTransport> {
+    /// Lets the PHYs change and the engine see it.
+    fn change_phys(&mut self, phys: u16) {
+        self.engine.controller.transport.phys = phys;
+        self.engine.poll();
+    }
+}
+
+fn async_event(tag: u32) -> Sqe {
+    Sqe { opcode: 0x0005, tag, ..Sqe::zeroed() }
+}
+
+#[test]
+fn an_event_completes_the_command_that_waits_for_it() {
+    let mut rig = with_events();
+    rig.submit_in(0, &async_event(1));
+    rig.engine.poll();
+    assert!(rig.bus().log.is_empty());
+    rig.change_phys(0x0081);
+    assert_eq!(rig.bus().log, [Event::Write(cq_addr(0), 16), Event::Irq(0)]);
+    let expected = Cqe { tag: 1, sq_head: 1, status: 0x0001, residual: 0, detail: 0x0001_0081 };
+    assert_eq!(rig.completion(0), expected);
+
+    // The event is told once.
+    rig.bus().take_log();
+    rig.submit_in(0, &async_event(2));
+    assert!(rig.bus().log.is_empty());
+    // Other commands go past the one that waits.
+    assert_eq!(rig.execute(&nop(3)).tag, 3);
+    rig.change_phys(0x0002);
+    assert_eq!((rig.completion(0).tag, rig.bus().table_word(0x34)), (2, 0));
+}
+
+#[test]
+fn events_without_a_command_add_up_for_the_next_one() {
+    let mut rig = with_events();
+    rig.change_phys(0x0001);
+    rig.change_phys(0x0004);
+    assert!(rig.bus().log.is_empty());
+    let cqe = rig.execute(&async_event(1));
+    assert_eq!((cqe.tag, cqe.code(), cqe.detail), (1, Some(StatusCode::Ok), 0x0001_0005));
+}
+
+#[test]
+fn a_second_command_that_would_wait_is_busy() {
+    let mut rig = with_events();
+    rig.submit_in(0, &async_event(1));
+    let cqe = rig.execute(&async_event(2));
+    assert_eq!((cqe.tag, cqe.code(), cqe.detail), (2, Some(StatusCode::Busy), 0));
+    rig.change_phys(0x0001);
+    let cqe = rig.completion(0);
+    assert_eq!((cqe.tag, cqe.detail), (1, 0x0001_0001));
+}
+
+#[test]
+fn an_async_event_waits_only_in_the_queue_0_and_without_data() {
+    let mut rig = with_events();
+    assert_eq!(rig.execute_in(1, &async_event(1)).code(), Some(StatusCode::InvalidParam));
+    let wrong = Sqe { target_id: 1, ..async_event(2) };
+    assert_eq!(rig.execute(&wrong).code(), Some(StatusCode::InvalidParam));
+}
+
+#[test]
+fn an_async_event_waits_longer_than_the_time_of_the_configuration() {
+    let mut rig = with_events();
+    rig.soft_reset();
+    rig.write_desc(0, |_| {});
+    rig.sq[0] = RingState::new(QueueDepth::new(DEPTH).unwrap());
+    rig.commit(|table| (table.cmd_timeout_ms, table.num_queues) = (100, 1));
+    rig.bus().take_log();
+    rig.submit_in(0, &async_event(1));
+    rig.bus().now_ms = 60_000;
+    rig.engine.poll();
+    assert_eq!(rig.bus().log, [Event::Table(TableWord::Heartbeat, 1)]);
+}
+
+#[test]
+fn a_soft_reset_forgets_the_events_and_the_command_that_waits() {
+    let mut rig = with_events();
+    rig.submit_in(0, &async_event(1));
+    rig.engine.controller.transport.phys = 0x0001;
+    rig.soft_reset();
+    rig.configure();
+    rig.bus().take_log();
+    rig.change_phys(0x0002);
+    assert!(rig.bus().log.is_empty());
+    let cqe = rig.execute(&async_event(2));
+    assert_eq!((cqe.tag, cqe.detail), (2, 0x0001_0002));
+}
+
+#[test]
+fn a_commit_in_another_state_is_logged_and_changes_nothing() {
+    let mut rig = Rig::running();
+    rig.commit(|table| table.num_queues = 0);
+    assert_eq!(rig.bus().states(), (Some(RUNNING), RUNNING, 0));
+    assert_eq!(rig.bus().doorbell, 0);
+    assert_eq!(rig.bus().lines, ["CFG ignored, state 0x504d0003"]);
 }
 
 #[test]

@@ -212,7 +212,7 @@ fn the_phys_show_their_disks() {
 #[test]
 fn a_reset_goes_to_its_phy() {
     let device = MockDevice::new();
-    session(&device).phy_control(phy(5), PhyAction::HardReset).unwrap();
+    session(&device).phy_control(phy(5), PhyAction::HardReset, 0).unwrap();
     let card = device.card();
     let sqe = &card.commands[0];
     assert_eq!((sqe.opcode, sqe.target_id, sqe.cmd[0]), (0x11, 5, 2));
@@ -279,7 +279,7 @@ fn a_command_without_its_capability_is_not_sent() {
     let errors = [
         session.echo_dma(16).unwrap_err(),
         session.phy_info().unwrap_err(),
-        session.phy_control(phy(0), PhyAction::LinkReset).unwrap_err(),
+        session.phy_control(phy(0), PhyAction::LinkReset, 0).unwrap_err(),
         session.sat_identify(phy(0)).unwrap_err(),
         session.scsi_inquiry(phy(1)).unwrap_err(),
     ];

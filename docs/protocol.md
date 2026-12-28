@@ -1,6 +1,6 @@
 # PM8011-HBA v1 Protocol Specification
 
-Wire protocol between the host OS driver and the open-source `pm8011-hba` firmware for HPE Smart Array controllers based on the PMC-Sierra PM8011 (SRC 8x6G, PCI `103c:323a`): P212, P410, P410i, P411, P711m, P712m, and P812. Protocol version: **`1.1`**.
+Wire protocol between the host OS driver and the open-source `pm8011-hba` firmware for HPE Smart Array controllers based on the PMC-Sierra PM8011 (SRC 8x6G, PCI `103c:323a`): P212, P410, P410i, P411, P711m, P712m, and P812. Protocol version: **`1.2`**.
 
 **Overview:**
 
@@ -12,9 +12,13 @@ Wire protocol between the host OS driver and the open-source `pm8011-hba` firmwa
 - One unified protocol covers all PM8011 boards; the board model is reported in `board_id`.
 - Firmware logs, SAS microcode loading, and NOR flash operations are all accessible over PCIe — no UART or JTAG required.
 
-**What's new in `1.1`:** GSM log ring (§3.5), `LOAD_WCS` (§7.10), `FLASH_*` commands (§7.11–7.14), and DMA-less emergency bank switching (§3.6). A `1.0` host works unmodified with `1.1` firmware.
+**What's new in `1.1`:** GSM log ring (§3.5), `LOAD_WCS` (§7.10), `FLASH_*` commands (§7.11–7.14), and DMA-less emergency bank switching (§3.6).
 
-**Implementation status:** All commands are implemented in `pm8011-hba`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. Handshake, queues, MSI-X, `ECHO_DMA`, `LOAD_WCS`, and `FLASH_*` have been verified on live P212 hardware; see §11 for remaining hardware checks.
+**What's new in `1.2`:** `ASYNC_EVENT` command (§7.15) and `LOG_FLAG_WRAPPED` in the log ring header (§3.5). Firmware also rejects overlapping rings or descriptor arrays (§3.3) and continues to reject NCQ commands whose FIS tag does not match `ncq_tag` (§7.6).
+
+`1.0` and `1.1` hosts work unmodified with `1.2` firmware.
+
+**Implementation status:** All commands are implemented in `pm8011-hba`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. On live P212 hardware (`0.1.0`), handshake, 4 queues, 4 MSI-X vectors, `ECHO_DMA` up to 1 MiB, `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK` have been verified; live SAS/SATA disk I/O and physical DMA addresses > 4 GiB (`iommu.forcedac=1`) remain pending (see §11).
 
 This protocol is defined in three synchronized locations: this specification, the Rust crate [`driver/protocol/`](../driver/protocol/), and the C header [`driver/linux/pm8011_proto.h`](../driver/linux/pm8011_proto.h). Any wire-format change must update all three together.
 
@@ -64,6 +68,13 @@ Once `DB_SOFT_RESET` clears, firmware guarantees:
 - No DMA to or from host memory is in flight or will start until the next `DB_CFG_COMMIT`.
 - All previously submitted commands are discarded; no stale CQEs will be written.
 - GSM queue #9 is drained and all ring indices/phases are reset to initial state.
+- Any pending `ASYNC_EVENT` command and accumulated PHY event mask are discarded.
+
+Without this guarantee, the host cannot safely free ring and DMA buffer memory.
+
+`DB_SOFT_RESET` also restarts links on all PHYs that currently have a link or attached device, even if no commands are active, ensuring no stale devices or unfinished NCQ recovery persist from a prior host session. Immediately after returning to `READY`, `PHY_INFO` therefore reports no drives until links retrain. Disabled PHYs remain disabled.
+
+`DB_CFG_COMMIT` outside `READY` is ignored: firmware logs `CFG ignored` along with the current state, leaves `last_error` unchanged, and clears the doorbell bit.
 
 ### 2.2. `SCRATCHPAD` States
 
@@ -108,7 +119,7 @@ On the MIPS side, queue #9 elements are 8 bytes wide, read via two 32-bit reads 
 |---|---|---|---|
 | `0x00` | `signature` | `u8[8]` | `PM8011H\0` (stock firmware places `CISS` here) |
 | `0x08` | `proto_major` | `u16` | `1` |
-| `0x0a` | `proto_minor` | `u16` | `1` |
+| `0x0a` | `proto_minor` | `u16` | `2` |
 | `0x0c` | `fw_version` | `u32` | `major << 24 \| minor << 16 \| patch` |
 | `0x10` | `asic_rev` | `u32` | Chip revision from `0xbf800024` (`2` = rev C on P212) |
 | `0x14` | `reserved0` | `u32` | Reserved |
@@ -166,6 +177,9 @@ On the MIPS side, queue #9 elements are 8 bytes wide, read via two 32-bit reads 
 | 8 | `CAP_LOAD_WCS` | Supports runtime `LOAD_WCS` microcode loading |
 | 9 | `CAP_FLASH_OPS` | Supports `FLASH_INFO`, `FLASH_READ`, `FLASH_WRITE_SECTOR`, `FLASH_SWITCH_BANK` |
 | 10 | `CAP_EMERGENCY_BANK_SWITCH` | Supports `DB_EMERGENCY_SWITCH_BANK` (§3.6) |
+| 11 | `CAP_AEN` | Supports `ASYNC_EVENT`: asynchronous PHY event notifications (§7.15) |
+
+Even when `CAP_DMA_64BIT` is set, firmware rejects DMA ranges overlapping the controller's own internal address windows: `0x100_00000000`, `0x140_00000000`, and `0x180_00000000` (16 GiB each), plus the 64 KiB MSI window at `0x1c0_00000000`, as well as any range wrapping past 2⁶⁴.
 
 `PHY_INFO` and `PHY_CONTROL` are supported whenever either `CAP_SAS_STP` or `CAP_SAS_SSP` is set.
 
@@ -192,7 +206,7 @@ Firmware validates host configuration fields in ascending code order. On failure
 | 3 | `QUEUE_COUNT` | `num_queues` out of bounds |
 | 4 | `QUEUE_DEPTH` | `queue_depth` out of bounds or not a power of two |
 | 5 | `PAGE_SIZE` | `host_page_size != 4096` |
-| 6 | `QUEUE_DESC` | Invalid `queue_desc_addr` or enabled `QueueDesc` field |
+| 6 | `QUEUE_DESC` | Invalid `queue_desc_addr` or enabled `QueueDesc` field; or `QueueDesc[]` and enabled SQ/CQ rings overlap |
 | 7 | `QUEUE_DESC_DMA` | Failed to DMA-read `QueueDesc[]` |
 
 ### 3.4. Board Identification
@@ -221,11 +235,12 @@ All firmware UART output is mirrored into a ring buffer in GSM, readable over BA
 | `0x00` | `magic` | `u32` | `0x31474f4c` (ASCII `LOG1`) |
 | `0x04` | `capacity` | `u32` | Text buffer capacity (`log_size - 16`) |
 | `0x08` | `write_pos` | `u32` | Monotonic total bytes written (mod 2³²); next byte goes to `write_pos % capacity` |
-| `0x0c` | `flags` | `u32` | Bit 0 `LOG_FLAG_PANIC` (Rust panic), bit 1 `LOG_FLAG_EXCEPTION` (CPU exception) |
+| `0x0c` | `flags` | `u32` | Bit 0 `LOG_FLAG_PANIC` (Rust panic), bit 1 `LOG_FLAG_EXCEPTION` (CPU exception), bit 2 `LOG_FLAG_WRAPPED` (ring has wrapped at least once, since `1.2`) |
 | `0x10` | text | `u8[capacity]` | ASCII lines terminated by `\n` |
 
 - Both sides use aligned 32-bit accesses; the host never writes to the ring.
-- Firmware writes text bytes before updating `write_pos`. If `write_pos <= capacity`, valid text is `text[0..write_pos]`; if `write_pos > capacity`, the oldest surviving byte starts at `write_pos % capacity`.
+- Firmware writes text bytes before updating `write_pos`. If `write_pos <= capacity` and `LOG_FLAG_WRAPPED` is clear, valid text is `text[0..write_pos]`; otherwise older bytes have been overwritten and the oldest surviving byte starts at `write_pos % capacity`.
+- Without `LOG_FLAG_WRAPPED`, a full ring whose `write_pos` wrapped past 2³² would be indistinguishable from a nearly empty ring. Pre-`1.2` firmware never sets this flag.
 - To detect concurrent overwrite while reading, the host may re-read `write_pos` after copying the text.
 - **Fallback without `CfgTable`:** In `BOOTING`, `FAULT`, or `0x009f00xx`, `CfgTable` may not yet be published. Tools probe the default location: offset `0x2000`, size `0x2000`, validating `magic == LOG1`.
 
@@ -241,9 +256,9 @@ Host sequence:
 2. Write `emergency_magic = 0x504d5357` and `emergency_bank` (`1` or `2`).
 3. Write `0x08` to `INBOUND_DOORBELL`.
 4. Poll `INBOUND_DOORBELL` for bit `0x08` to clear (up to 15 seconds).
-5. Read `last_error`: `0` indicates success. Do not trigger other doorbells before reading `last_error`.
+5. Read `last_error`: `0` indicates success; `0x13` means the bank was switched, but active transfers failed to quiesce. Do not trigger other doorbells before reading `last_error`.
 
-Firmware validates the parameters, stops running queues (if any), verifies the target bank image, rewrites the bank selector sector, stores the status in `last_error`, and clears bit `0x08`. Invalid requests (`0x20`, `0x21`) do not disturb running queues. If queues fail to stop cleanly, firmware transitions to `FAULT` but still completes the bank switch. The new bank takes effect on the next power cycle / card reset.
+Firmware validates the parameters, stops running queues (if any), verifies the target bank image, rewrites the bank selector sector, stores the status in `last_error`, and clears bit `0x08`. Invalid requests (`0x20`, `0x21`) do not disturb running queues. If transfers fail to stop cleanly, firmware transitions to `FAULT` while still completing the bank switch, and records `0x13` (not `0`) in `last_error` because host memory may still be exposed to DMA. The new bank takes effect on the next power cycle / card reset.
 
 | Code | Name | Cause | Selector State |
 |---|---|---|---|
@@ -322,7 +337,7 @@ Disabled queues (`ENABLE == 0`) are ignored. At least one queue must be enabled 
 | `0x04` | `sq_head` | `u16` | Next SQ slot firmware will read (all prior slots are free) |
 | `0x06` | `status` | `u16` | Bit 0 = phase bit; bits `[15:1]` = completion status code |
 | `0x08` | `residual` | `u32` | Underrun byte count; for `ECHO_DMA` and `LOAD_WCS`, IEEE CRC-32 |
-| `0x0c` | `detail` | `u32` | SCSI status, ATA status/error, BDMA/SAS error, `LOAD_WCS` reason, or flash error |
+| `0x0c` | `detail` | `u32` | SCSI status, ATA status/error, BDMA/SAS error, `LOAD_WCS` reason, flash error, or `AsyncEventDetail` |
 
 | Status Code | Name | Meaning |
 |---|---|---|
@@ -347,6 +362,7 @@ On non-zero status, buffer contents and `residual` are undefined — *except* fo
 | `0x0002` | `IDENTIFY_CONTROLLER` | 2 | — |
 | `0x0003` | `ECHO_DMA` | 2 | `CAP_ECHO_DMA` |
 | `0x0004` | `LOAD_WCS` | 4 | `CAP_LOAD_WCS` |
+| `0x0005` | `ASYNC_EVENT` | 4 | `CAP_AEN` |
 | `0x0010` | `PHY_INFO` | 3 | `CAP_SAS_STP` or `CAP_SAS_SSP` |
 | `0x0011` | `PHY_CONTROL` | 3 | `CAP_SAS_STP` or `CAP_SAS_SSP` |
 | `0x0020` | `STP_EXEC` | 3 | `CAP_SAS_STP` |
@@ -463,7 +479,7 @@ SATA drive command. Direction `NONE`, `TO_DEVICE`, or `FROM_DEVICE`; direct buff
 | `0x18` | `stp_flags` | `u32` | Bit 0 `RETURN_D2H_ALWAYS`, bit 1 `READ_LOG_EXT_RECOVERY` |
 | `0x1c` | `reserved` | `u8[4]` | Reserved |
 
-- `Sqe.flags & NCQ` must be set iff `protocol == 7`; the FIS tag (byte 12 bits `[7:3]`) must equal `ncq_tag`.
+- `Sqe.flags & NCQ` must be set iff `protocol == 7`; the FIS tag (byte 12 bits `[7:3]`) must equal `ncq_tag`, otherwise firmware returns `INVALID_PARAM`.
 - The host manages NCQ tag allocation and must not mix queued (NCQ) and non-queued commands concurrently on the same drive.
 - `RETURN_D2H_ALWAYS`: copy D2H FIS to `aux_addr` on success as well as error (`aux_len >= 20` required).
 - `READ_LOG_EXT_RECOVERY`: on an NCQ error, firmware issues `READ LOG EXT` page `10h`, completes the faulting command with `DEVICE_ERROR` (writing status/error/LBA into its D2H FIS), and completes all other queued NCQ commands on that drive with `ABORTED`.
@@ -605,7 +621,31 @@ Selects the bank for the next boot. Direction `NONE`, `data_len = 0`. `FlashSwit
 
 If the target bank fails validation (§7.11), firmware returns `INVALID_PARAM` without touching flash. Otherwise it rewrites sector `0x400000` (`[target_bank, 0xff, ..., checksum_complement]`). The running bank is unaffected until reset/power cycle; until then, `FLASH_WRITE_SECTOR` returns `BUSY`. If DMA is broken, use `DB_EMERGENCY_SWITCH_BANK` (§3.6).
 
-**Flash command timing:** Flash operations execute synchronously (up to ~5 s per sector erase), pausing `heartbeat` and other commands. `cmd_timeout_ms` does not abort them; hosts must wait at least 15 seconds.
+**Flash command timing:** Flash operations execute synchronously (up to ~5 s per sector erase), pausing other commands while `heartbeat` continues incrementing (since `1.2`; earlier versions paused `heartbeat`). `cmd_timeout_ms` does not abort them; hosts must wait at least 15 seconds.
+
+### 7.15. `ASYNC_EVENT` (`0x0005`)
+
+`OP_ASYNC_EVENT` notifies the host when a PHY state changes so the host does not need to poll `PHY_INFO`. Direction is `NONE`, and all SQE fields other than `opcode` and `tag` must be zero. The command is accepted only on queue `0`; submitting it on any other queue returns `INVALID_PARAM`.
+
+The host keeps one `ASYNC_EVENT` command armed on queue `0`. Firmware completes it when there is an event to report:
+
+- **No pending events:** the command stays pending with no timeout (`cmd_timeout_ms` does not apply). Other commands on queue `0` proceed normally past it.
+- **Event occurs:** firmware completes the command with `OK` and sets `Cqe.detail` (`AsyncEventDetail`) with all PHYs that changed. The host reads `PHY_INFO` and re-arms a new `ASYNC_EVENT`.
+- **No command armed:** firmware accumulates events in an internal bitmask. The next `ASYNC_EVENT` completes immediately with the accumulated mask and clears it.
+- **Already armed:** a second concurrent `ASYNC_EVENT` fails immediately with `BUSY`.
+- **`DB_SOFT_RESET`:** cancels any pending `ASYNC_EVENT` without posting a CQE and clears the accumulated event mask. After `DB_CFG_COMMIT`, the host re-arms it.
+
+`Cqe.detail` (`AsyncEventDetail`):
+
+| Bits | Name | Meaning |
+|---|---|---|
+| `[15:0]` | `phy_mask` | Bitmask of PHYs that changed (one bit per PHY) |
+| `[23:16]` | `event_flags` | Bit 0 `EVENT_PHY_CHANGE` (`link_state` or `itct_handle` changed); bit 1 `EVENT_BROADCAST` (expander BROADCAST received) |
+| `[31:24]` | — | `0` |
+
+`EVENT_BROADCAST` is currently reserved: firmware does not parse BROADCAST primitives yet and never sets this bit. An event only signals that a PHY changed — by the time the host reads `PHY_INFO`, a link may already have bounced back (check `itct_handle` to detect drive replacement). PHYs reset or toggled by the host via `PHY_CONTROL` are also reported in `phy_mask`.
+
+An armed `ASYNC_EVENT` occupies one of the `N - 1` in-flight slots of queue `0` (§8). Firmware without `CAP_AEN` returns `INVALID_OPCODE`.
 
 ## 8. Ring Mechanics
 
@@ -680,17 +720,21 @@ If a controller command exceeds `cmd_timeout_ms` (or the host watchdog) without 
 
 ## 11. Hardware Verification Matrix
 
+**Verified on live P212 hardware** (release `0.1.0`, protocol `1.2`, with `pm8011_hba.ko` DKMS on Linux 6.12): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL` across all 8 PHYs, `OP_ASYNC_EVENT` (`CAP_AEN`, `aen_events: 0 -> 4`), runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`.
+
 | Item | Status / Risk | How to Verify |
 |---|---|---|
-| MSI-X window `0x1c0_00000000` | Verified on P212 (4 vectors) | `/proc/interrupts` increments; no `"completed without an interrupt"` in `dmesg` |
+| MSI-X window `0x1c0_00000000` | Verified on P212 (4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
 | `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 (`ECHO_DMA` up to 1 MiB) | Long `ECHO_DMA` soak; no bad-tag warnings |
-| `LOAD_WCS` & `FLASH_*` (Macronix CFI) | Verified on P212 (both banks + bank switch) | `load-wcs`, `phy-info`, `flash-info`, 56-sector write + `flash-read` compare |
+| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`) | Verified on P212 (8 PHYs, `aen_events: 0 -> 4`) | Live drive hot-plug to confirm end-to-end SCSI rescan |
+| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (both banks + emergency switch + `controller_reset`) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
+| 64-bit DMA addresses ≥ 4 GiB (`CAP_DMA_64BIT`) | Partial (`CAP_DMA_64BIT` & `fw_dma_mask_bits = 64` active on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`) | `ECHO_DMA` with `iommu.forcedac=1` confirming `hi32 != 0` |
 | INTx and `OUTBOUND_INTR_MASK` | Pending hardware test | Boot with `pci=nomsi` or `msi_bus=0` |
-| 64-bit DMA addresses ≥ 4 GiB | Pending (`CAP_DMA_64BIT` currently clear) | `ECHO_DMA` with `iommu.forcedac=1` |
 | Boards other than P212 (P410i, P410, etc.) | Pending hardware test | Check `board` and `state` in sysfs, run `ECHO_DMA` |
 | GSM queue #9 max depth | Pending hardware test | Saturate all queues concurrently |
+| Live SATA and SAS drives (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) | Pending live drive test | `phy-info`, `lsblk`, `fio --verify` |
 | Abort-before-complete ordering for `PHY_CONTROL` / `SSP_TMF` | Pending live drive test | Hot-unplug drive under I/O; zero unknown-tag logs |
 | Firmware NCQ `READ LOG EXT 10h` recovery | Pending live SATA drive test | Media error under queued NCQ reads |
 | `CK_COND` D2H FIS on success (`IOST` bit 21) | Pending live SATA drive test | `smartctl -H /dev/sdX` |
 | Log ring before `CfgTable` publication (`BOOTING`) | Pending | `pm8011-vfio bar0 … read-log` during `BOOTING` |
-| Standalone `DB_EMERGENCY_SWITCH_BANK` | Pending hardware test (shares verified flash bank switcher) | `emergency-switch-bank` to stock bank + power cycle |
+| Intel CFI NOR flash (`0x0001`/`0x0003`) | Mock-tested only (P212 uses AMD/Macronix `0x0002`) | `flash-info`, `flash-read`, inactive-bank write on Intel NOR board |

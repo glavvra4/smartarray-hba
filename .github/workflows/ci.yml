@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-c-tests:
+    name: Host tests, lints & C ASan/UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          TOOLCHAIN=$(grep '^channel' firmware/rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')
+          rustup toolchain install "$TOOLCHAIN" --component rust-src,clippy,rustfmt
+          rustup default "$TOOLCHAIN"
+
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Run all Rust and C tests
+        run: make test
+
+      - name: Run rustfmt and clippy
+        run: make lint
+
+      - name: Check shell scripts
+        run: |
+          bash -n packaging/build-dkms.sh tools/scripts/build-release.sh tools/scripts/verify-disk.sh
+          shellcheck packaging/build-dkms.sh tools/scripts/build-release.sh tools/scripts/verify-disk.sh
+
+  firmware-mips:
+    name: Bare-metal MIPS32r2 firmware & ELF check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & MIPS binutils
+        run: |
+          TOOLCHAIN=$(grep '^channel' firmware/rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')
+          rustup toolchain install "$TOOLCHAIN" --component rust-src
+          rustup default "$TOOLCHAIN"
+          sudo apt-get update && sudo apt-get install -y binutils-mipsel-linux-gnu
+
+      - name: Build pm8011-fwtool and MIPS32r2 firmware
+        run: |
+          cargo build --manifest-path tools/rust/Cargo.toml --release
+          make firmware
+
+      - name: Validate firmware ELF against ILA rules
+        run: |
+          ./tools/rust/target/release/pm8011-fwtool check-elf firmware/out/pm8011-hba.stripped.elf
+          BOOT_SIZE=$(stat -c '%s' firmware/out/pm8011-boot.bin)
+          echo "pm8011-boot.bin: ${BOOT_SIZE} bytes"
+          test "$BOOT_SIZE" -gt 0 -a "$BOOT_SIZE" -le 65536
+
+  linux-driver-and-dkms:
+    name: Linux kernel module & DKMS package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel headers & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential linux-headers-$(uname -r) dpkg-dev
+
+      - name: Build pm8011_hba.ko with WERROR=1
+        run: make -C driver/linux WERROR=1 modules KDIR=/lib/modules/$(uname -r)/build
+
+      - name: Build DKMS tarball & .deb
+        run: |
+          make dkms VERSION=0.1.0
+          ls -la dist/
+          dpkg-deb --info dist/pm8011-hba-dkms_0.1.0_all.deb
+          dpkg-deb --contents dist/pm8011-hba-dkms_0.1.0_all.deb

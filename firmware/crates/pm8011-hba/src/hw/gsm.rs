@@ -10,7 +10,7 @@ use pm8011_pac::periph;
 use pm8011_pac::spc::RESET_GSM;
 
 use super::log;
-use crate::gsm_queues::{QueuePlan, sas_elements};
+use crate::gsm_queues::{QueuePlan, sas_pools};
 
 /// The pause between two steps of the reset.
 const SETTLE_US: u32 = 10;
@@ -28,6 +28,17 @@ pub(super) enum Start {
     Cold,
     /// The queue of the host was not the one of the ILA, but its port is open, so the GSM was not reset.
     Open,
+}
+
+impl Start {
+    /// Returns the name for the console.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Warm => "Warm",
+            Self::Cold => "Cold",
+            Self::Open => "Open",
+        }
+    }
 }
 
 /// Sets up all queues by a plan and fills the SAS ones with free elements.
@@ -75,8 +86,11 @@ pub(super) fn init_queues(plan: &QueuePlan) -> Start {
     }
     mips::sync();
     // 9.
-    for (queue, element) in sas_elements(plan) {
-        periph::gsm_queue(queue, QueueOp::Free).write(element);
+    for pool in sas_pools(plan) {
+        let port = periph::gsm_queue(pool.queue, QueueOp::Free);
+        for slot in 0..pool.depth {
+            port.write(pool.element(slot));
+        }
     }
     mips::sync();
     start

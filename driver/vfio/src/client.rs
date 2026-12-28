@@ -608,9 +608,9 @@ impl<T: BarTransport> Session<T> {
     }
 
     /// Runs an action of `PHY_CONTROL`. The link comes up later, which `PHY_INFO` shows.
-    pub(crate) fn phy_control(&mut self, phy: PhyId, action: PhyAction) -> Result<(), ClientError> {
+    pub(crate) fn phy_control(&mut self, phy: PhyId, action: PhyAction, rate_mask: u8) -> Result<(), ClientError> {
         self.require_phys(Opcode::PhyControl)?;
-        let cmd = PhyControlCmd { action: action as u8, ..PhyControlCmd::zeroed() };
+        let cmd = PhyControlCmd { action: action as u8, rate_mask, ..PhyControlCmd::zeroed() };
         let sqe = Sqe {
             flags: SqeFlags::new(Direction::None).raw(),
             target_id: u16::from(phy.0),

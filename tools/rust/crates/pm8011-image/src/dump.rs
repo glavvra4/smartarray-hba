@@ -18,7 +18,7 @@ pub enum BankSelector {
     First,
     /// 2, the second bank.
     Second,
-    /// Another value; which bank the ILA takes then is not established.
+    /// Another value: the ILA reports it as bad and takes the first bank. See [`BankSelector::is_unset`].
     Other(u8),
 }
 
@@ -29,6 +29,13 @@ impl BankSelector {
             2 => Self::Second,
             other => Self::Other(other),
         }
+    }
+
+    /// Returns whether nobody has chosen a bank: the byte is erased or the 0 of an image written as a whole.
+    ///
+    /// The ILA takes the first bank then (`re/firmware-layout/stock-6.64-layout.md`, 3.5).
+    pub fn is_unset(self) -> bool {
+        matches!(self, Self::Other(0 | ERASED))
     }
 }
 
@@ -67,12 +74,14 @@ impl<'a> BankState<'a> {
         FirmwareImage::parse(bank).map_or_else(Self::Invalid, Self::Valid)
     }
 
-    /// Returns whether the bank starts with the sector the stock firmware writes for the selector.
+    /// Returns whether the bank starts with the sector the stock firmware writes for the selector, or with one where the
+    /// selector is not set.
     ///
     /// The last byte of the sector is the balance of its sum and may be any. A damaged full image has other bytes
     /// in between and does not pass for a bank without an ILA.
     fn has_selector_sector(bank: &[u8]) -> bool {
-        matches!(BankSelector::new(bank[0]), BankSelector::First | BankSelector::Second)
+        let selector = BankSelector::new(bank[0]);
+        (matches!(selector, BankSelector::First | BankSelector::Second) || selector.is_unset())
             && is_erased(&bank[1..BOOTBLOCK_SIZE - 1])
     }
 }

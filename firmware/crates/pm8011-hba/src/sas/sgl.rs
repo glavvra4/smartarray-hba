@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn a_list_of_one_entry_is_a_plain_buffer() {
         let raw = list(&[(0x12_3456_7890, 0xff_ffff, LAST)]);
-        let parsed = SglList::parse(&raw, 0xff_ffff, AddressLimit::NONE).unwrap();
+        let parsed = SglList::parse(&raw, 0xff_ffff, AddressLimit::HOST_64_BIT).unwrap();
         assert_eq!(parsed.single(), Some(0x12_3456_7890));
     }
 
@@ -143,10 +143,10 @@ mod tests {
             ("an unknown flag", &[(0x1000, 8, LAST | 1)], 8),
         ];
         for (name, entries, data_len) in cases {
-            assert_eq!(SglList::parse(&list(entries), data_len, AddressLimit::NONE), None, "{name}");
+            assert_eq!(SglList::parse(&list(entries), data_len, AddressLimit::HOST_64_BIT), None, "{name}");
         }
         let high = list(&[(0xffff_fff9, 8, LAST)]);
-        assert!(SglList::parse(&high, 8, AddressLimit::NONE).is_some());
+        assert!(SglList::parse(&high, 8, AddressLimit::HOST_64_BIT).is_some());
         assert_eq!(SglList::parse(&high, 8, AddressLimit::BELOW_4_GIB), None);
     }
 
@@ -155,7 +155,7 @@ mod tests {
         for (count, is_right) in [(64, true), (65, false)] {
             let mut entries = Vec::from_iter((0..count).map(|index| (0x1000 * index, 1, 0)));
             entries[count as usize - 1].2 = LAST;
-            let parsed = SglList::parse(&list(&entries), count as u32, AddressLimit::NONE).is_some();
+            let parsed = SglList::parse(&list(&entries), count as u32, AddressLimit::HOST_64_BIT).is_some();
             assert_eq!(parsed, is_right, "{count}");
         }
     }

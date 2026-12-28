@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use pm8011_pac::uart::Port;
 
+use crate::line::LineBuf;
 use crate::text::crlf;
 use crate::uart::Uart;
 
@@ -61,6 +62,12 @@ impl Console {
         Self { uarts: [Uart::init(Port::Uart0, divisor), Uart::init(Port::Uart1, divisor)] }
     }
 
+    /// Writes the line and a line feed. Unlike [`Console::line`], it does not bring the code of `core::fmt` into the
+    /// program.
+    pub fn write_line(&mut self, line: &mut LineBuf) {
+        self.write_bytes(line.finish_line());
+    }
+
     /// Writes the text and a line feed.
     pub fn line(&mut self, text: fmt::Arguments<'_>) {
         // `write_str` below always succeeds, so only a `Display` could fail, and there is nobody to tell.
@@ -83,17 +90,22 @@ impl Console {
             }
         }
     }
+
+    fn write_bytes(&mut self, text: &[u8]) {
+        let uarts = &mut self.uarts;
+        crlf(text, &mut |byte| {
+            for uart in &mut *uarts {
+                uart.write_byte(byte);
+            }
+        });
+        // After the UARTs: they have the text even when the sink fails.
+        copy_to_sink(text);
+    }
 }
 
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in crlf(text) {
-            for uart in &mut self.uarts {
-                uart.write_byte(byte);
-            }
-        }
-        // After the UARTs: they have the text even when the sink fails.
-        copy_to_sink(text.as_bytes());
+        self.write_bytes(text.as_bytes());
         Ok(())
     }
 }

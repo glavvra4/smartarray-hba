@@ -55,7 +55,7 @@ pub struct BootCfg<'a> {
     pub pcie: PcieConfig,
     /// The depths of the GSM queues by their numbers; 0 is a queue that is off.
     pub gsm_queue_depths: [u16; 128],
-    /// The slots the ILA checks: AAP1, AAP2, IOP. [`crate::verify_boot_cfg_slots`] compares them with the known ones.
+    /// The slots the ILA checks: AAP1, AAP2, IOP. [`crate::SlotLayout`] checks them against the image.
     pub slots: [BootCfgSlot; 3],
     /// The initial values of the registers.
     pub initstring: Result<Initstring<'a>, InitstringDefect>,

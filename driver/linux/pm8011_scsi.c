@@ -12,6 +12,7 @@
  */
 #include <linux/bitops.h>
 #include <linux/blk-mq.h>
+#include <linux/blk-mq-pci.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
@@ -21,6 +22,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 
 #include <scsi/scsi.h>
@@ -40,6 +42,8 @@
 #define PM8011_LINK_SCAN_MS		1000
 /* How long the commands of a SATA disk may take to make way for IDENTIFY DEVICE */
 #define PM8011_IDLE_WAIT_MS		5000
+/* Maximum time PM8011_ATA_WANT_UNQUEUED holds off new NCQ tags if the waiting unqueued command never returns */
+#define PM8011_WANT_UNQUEUED_EXPIRE_MS	200
 
 #define PM8011_SECTOR_SHIFT		9
 
@@ -109,9 +113,9 @@ static enum pm8011_target_kind pm8011_phy_kind(const struct pm8011_hba *hba, con
  * A SATA disk takes no other command while it has queued ones, and the other way round. The claim of a command is a
  * tag or PM8011_ATA_UNQUEUED. Returns 0 when the command has to wait.
  *
- * PM8011_ATA_WANT_UNQUEUED holds a tag back only while the disk has queued commands. When the disk is idle, whoever
- * comes first goes: the command that has set the bit may stand in the list of blk-mq behind this one, and blk-mq does
- * not look past the first command that is refused.
+ * PM8011_ATA_WANT_UNQUEUED holds back new queued tags until the waiting unqueued command claims the disk, avoiding
+ * starvation under heavy NCQ load. If the waiting unqueued command was canceled and does not return within
+ * PM8011_WANT_UNQUEUED_EXPIRE_MS, the bit is cleared automatically so NCQ never degrades permanently to QD=1.
  */
 static u64 pm8011_claim_tag(struct pm8011_phy_state *phy)
 {
@@ -121,8 +125,16 @@ static u64 pm8011_claim_tag(struct pm8011_phy_state *phy)
 	do {
 		if (busy & (PM8011_ATA_UNQUEUED | PM8011_ATA_DRAIN_MASK))
 			return 0;
-		if ((busy & PM8011_ATA_WANT_UNQUEUED) && (busy & PM8011_ATA_TAGS_MASK))
-			return 0;
+		if (busy & PM8011_ATA_WANT_UNQUEUED) {
+			unsigned long set_at = READ_ONCE(phy->want_unqueued_at);
+
+			if (!time_after(jiffies, set_at + msecs_to_jiffies(PM8011_WANT_UNQUEUED_EXPIRE_MS)))
+				return 0;
+			/* Stale WANT_UNQUEUED: clear it and continue claiming a tag. */
+			if (!atomic64_try_cmpxchg(&phy->ata_busy, &busy, busy & ~PM8011_ATA_WANT_UNQUEUED))
+				continue;
+			busy &= ~PM8011_ATA_WANT_UNQUEUED;
+		}
 		position = ffs(~(u32)busy);
 		if (!position || position > phy->ident.queue_depth)
 			return 0;
@@ -177,6 +189,18 @@ static void pm8011_reset_end(struct pm8011_phy_state *phy)
 	atomic_inc(&phy->resets);
 	/* Who sees no reset in progress sees that one has ended. */
 	atomic_dec_return_release(&phy->resetting);
+}
+
+void pm8011_scsi_reset_begin(struct pm8011_hba *hba, u16 phy_id)
+{
+	if (phy_id < PM8011_MAX_PHYS)
+		pm8011_reset_begin(&hba->phys[phy_id]);
+}
+
+void pm8011_scsi_reset_end(struct pm8011_hba *hba, u16 phy_id)
+{
+	if (phy_id < PM8011_MAX_PHYS)
+		pm8011_reset_end(&hba->phys[phy_id]);
 }
 
 /* Runs IDENTIFY DEVICE with the buffers at @buf_dma and leaves the status to the caller */
@@ -317,7 +341,15 @@ static unsigned long pm8011_wait_disks(struct pm8011_hba *hba, unsigned long mas
 	table = kmalloc(sizeof(*table), GFP_NOIO);
 	if (!table)
 		return mask;
-	while (mask && !pm8011_read_phy_info(hba, table)) {
+	while (mask) {
+		int err = pm8011_read_phy_info(hba, table);
+
+		if (err) {
+			if (!pm8011_is_live(hba) || time_after(jiffies, deadline))
+				break;
+			msleep(PM8011_LINK_POLL_MS);
+			continue;
+		}
 		for_each_set_bit(id, &mask, PM8011_MAX_PHYS) {
 			int same;
 
@@ -418,6 +450,7 @@ static void pm8011_unmap_data(struct scsi_cmnd *scmd)
 static int pm8011_map_data(struct scsi_cmnd *scmd, struct pm8011_cmd_slot *slot, struct pm8011_sqe *sqe)
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
+	unsigned int max_sgl = scmd->device->host->sg_tablesize;
 	u32 left = priv->data_len;
 	struct scatterlist *sg;
 	int count, i;
@@ -427,8 +460,19 @@ static int pm8011_map_data(struct scsi_cmnd *scmd, struct pm8011_cmd_slot *slot,
 		return -ENOMEM;
 	priv->scsi_mapped = true;
 	/* The block layer keeps to sg_tablesize, and the IOMMU to the limit of a segment; the list has no room for more. */
-	if (count > PM8011_MAX_SGL_ENTRIES)
+	if (count > (int)max_sgl || count > PM8011_MAX_SGL_ENTRIES)
 		goto unmap;
+
+	/* Single-segment transfer: use direct buffer address and avoid an indirect SGL BDMA read per I/O. */
+	if (count == 1) {
+		sg = scsi_sglist(scmd);
+		if (sg_dma_len(sg) < left || left > PM8011_SGL_MAX_LEN)
+			goto unmap;
+		sqe->sgl_count = 0;
+		sqe->data_len = cpu_to_le32(priv->data_len);
+		sqe->sgl_addr = cpu_to_le64(sg_dma_address(sg));
+		return 0;
+	}
 
 	scsi_for_each_sg(scmd, sg, count, i) {
 		struct pm8011_sgl_entry *entry = &slot->dma->sgl[i];
@@ -467,14 +511,21 @@ static int pm8011_send(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, str
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
 	struct pm8011_phy_state *phy = priv->phy;
+	u16 handle = READ_ONCE(phy->handle);
 	int ret;
 
+	/*
+	 * Address the disk by its ITCT handle (>= PM8011_MAX_PHYS), never by bare PHY number: if a drive is swapped
+	 * before a rescan, the firmware rejects the stale handle with LINK_DOWN instead of writing to the new disk.
+	 */
+	if (handle < PM8011_MAX_PHYS)
+		return -ENODEV;
 	if (priv->data_len) {
 		ret = pm8011_map_data(scmd, slot, sqe);
 		if (ret)
 			return ret;
 	}
-	sqe->target_id = cpu_to_le16(scmd_id(scmd));
+	sqe->target_id = cpu_to_le16(handle);
 	sqe->aux_addr = cpu_to_le64(slot->dma_addr + offsetof(struct pm8011_slot_dma, aux));
 
 	slot->scmd = scmd;
@@ -628,6 +679,7 @@ static int pm8011_queue_sata(struct pm8011_queue *q, struct scsi_cmnd *scmd)
 	if (!claim) {
 		claim = pm8011_claim_unqueued(phy);
 		if (!claim) {
+			WRITE_ONCE(phy->want_unqueued_at, jiffies);
 			atomic64_or(PM8011_ATA_WANT_UNQUEUED, &phy->ata_busy);
 			pm8011_slot_put(q, slot);
 			return SCSI_MLQUEUE_DEVICE_BUSY;
@@ -809,6 +861,7 @@ static void pm8011_abort_task(struct pm8011_hba *hba, struct scsi_cmnd *scmd)
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
 	u16 hwq = blk_mq_unique_tag_to_hwq(blk_mq_unique_tag(scsi_cmd_to_rq(scmd)));
+	u16 handle = READ_ONCE(hba->phys[scmd_id(scmd)].handle);
 	struct pm8011_ssp_tmf_cmd cmd = {
 		.function = PM8011_TMF_ABORT_TASK,
 		.managed_tag = cpu_to_le32(priv->tag),
@@ -816,7 +869,7 @@ static void pm8011_abort_task(struct pm8011_hba *hba, struct scsi_cmnd *scmd)
 	struct pm8011_sqe sqe = {
 		.opcode = cpu_to_le16(PM8011_OP_SSP_TMF),
 		.flags = cpu_to_le16(PM8011_SQE_DIR_NONE),
-		.target_id = cpu_to_le16(scmd_id(scmd)),
+		.target_id = cpu_to_le16(handle >= PM8011_MAX_PHYS ? handle : scmd_id(scmd)),
 	};
 	struct scsi_lun lun;
 	struct pm8011_cqe cqe;
@@ -915,7 +968,19 @@ static int pm8011_eh_host_reset(struct scsi_cmnd *scmd)
 
 /* The host */
 
+static void pm8011_map_queues(struct Scsi_Host *shost)
+{
+	struct pm8011_hba *hba = pm8011_shost_hba(shost);
+
+	if (hba->pdev->msix_enabled && hba->num_queues > 1)
+		blk_mq_pci_map_queues(&shost->tag_set.map[HCTX_TYPE_DEFAULT], hba->pdev, 0);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+static int pm8011_sdev_configure(struct scsi_device *sdev, struct queue_limits *lim)
+#else
 static int pm8011_slave_configure(struct scsi_device *sdev)
+#endif
 {
 	const struct pm8011_phy_state *phy = &pm8011_shost_hba(sdev->host)->phys[sdev_id(sdev)];
 
@@ -935,7 +1000,12 @@ static const struct scsi_host_template pm8011_sht = {
 	.eh_abort_handler = pm8011_eh_abort,
 	.eh_device_reset_handler = pm8011_eh_device_reset,
 	.eh_host_reset_handler = pm8011_eh_host_reset,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+	.sdev_configure = pm8011_sdev_configure,
+#else
 	.slave_configure = pm8011_slave_configure,
+#endif
+	.map_queues = pm8011_map_queues,
 	.this_id = -1,
 	.sg_tablesize = PM8011_MAX_SGL_ENTRIES,
 	.cmd_per_lun = 32,
@@ -1081,6 +1151,7 @@ int pm8011_scsi_probe_disk(struct pm8011_hba *hba, u16 phy_id, enum pm8011_phy_p
 {
 	bool is_sata = protocol == PM8011_PHY_PROTO_SATA;
 	u32 len = is_sata ? PM8011_ATA_IDENT_SIZE : PM8011_INQUIRY_LEN;
+	enum pm8011_target_kind kind = smp_load_acquire(&hba->phys[phy_id].kind);
 	struct device *dev = &hba->pdev->dev;
 	struct pm8011_identify_dma *buf;
 	dma_addr_t buf_dma;
@@ -1088,6 +1159,8 @@ int pm8011_scsi_probe_disk(struct pm8011_hba *hba, u16 phy_id, enum pm8011_phy_p
 	int ret;
 
 	*resp_len = 0;
+	if ((is_sata && kind == PM8011_TARGET_SAS) || (!is_sata && kind == PM8011_TARGET_SATA))
+		return -EINVAL;
 	buf = dma_alloc_coherent(dev, sizeof(*buf), &buf_dma, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
@@ -1274,9 +1347,11 @@ void pm8011_scsi_remove(struct pm8011_hba *hba)
 	WRITE_ONCE(hba->scsi_ready, false);
 	/* The work adds disks to the host. */
 	cancel_delayed_work_sync(&hba->link_work);
+	cancel_work_sync(&hba->aen_work);
 	scsi_remove_host(hba->shost);
 	/* The error handling may have started the work again before it saw the flag. */
 	cancel_delayed_work_sync(&hba->link_work);
+	cancel_work_sync(&hba->aen_work);
 	scsi_host_put(hba->shost);
 	hba->shost = NULL;
 	dma_free_coherent(&hba->pdev->dev, sizeof(*hba->phy_info), hba->phy_info, hba->phy_info_dma);

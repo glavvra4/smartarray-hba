@@ -4,6 +4,7 @@ use core::panic::PanicInfo;
 
 use pm8011_boot::arch::payload::EntryContext;
 use pm8011_boot::console::Console;
+use pm8011_boot::line::LineBuf;
 use pm8011_boot::post::{self, PostCode};
 use pm8011_boot::{exception, mbic};
 use pm8011_hba::hw;
@@ -23,8 +24,10 @@ extern "C" fn rust_payload_main(entry: &EntryContext) -> ! {
 
     let mut console = Console::init(BAUD_57600_DIV);
     post::show(PostCode::Uart);
-    console.line(format_args!("\n=== pm8011-hba ==="));
-    console.line(format_args!("Entry   : ra {:#010x}, Status {:#010x}", entry.ra, entry.status));
+    console.write_line(LineBuf::new().put_str("\n=== pm8011-hba ==="));
+    let mut line = LineBuf::new();
+    line.put_str("Entry   : ra 0x").put_hex_u32(entry.ra).put_str(", Status 0x").put_hex_u32(entry.status);
+    console.write_line(&mut line);
     post::show(PostCode::Running);
     hw::run(&mut console)
 }

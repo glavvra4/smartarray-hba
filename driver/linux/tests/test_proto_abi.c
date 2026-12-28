@@ -381,26 +381,32 @@ static void test_extract_log(void)
 {
 	static const struct {
 		u32 write_pos;
+		u32 flags;
 		size_t out_len;
 		const char *data;
 		const char *text;
 	} cases[] = {
-		{ 0, 8, "........", "" },
-		{ 3, 8, "abc.....", "abc" },
-		{ 8, 8, "abcdefgh", "abcdefgh" },
-		{ 11, 8, "ijkdefgh", "defghijk" },
-		{ 16, 8, "ijklmnop", "ijklmnop" },
-		{ 11, 4, "ijkdefgh", "hijk" },
-		{ 3, 2, "abc.....", "bc" },
+		{ 0, 0, 8, "........", "" },
+		{ 3, 0, 8, "abc.....", "abc" },
+		{ 8, 0, 8, "abcdefgh", "abcdefgh" },
+		{ 11, 0, 8, "ijkdefgh", "defghijk" },
+		{ 16, 0, 8, "ijklmnop", "ijklmnop" },
+		{ 11, 0, 4, "ijkdefgh", "hijk" },
+		{ 3, 0, 2, "abc.....", "bc" },
+		/* Wrapped past 2^32: write_pos < capacity, but LOG_FLAG_WRAPPED keeps all 8 bytes. */
+		{ 3, PM8011_LOG_FLAG_WRAPPED, 8, "ijkdefgh", "defghijk" },
+		{ 0, PM8011_LOG_FLAG_WRAPPED, 8, "abcdefgh", "abcdefgh" },
+		{ 0xffffffffu, PM8011_LOG_FLAG_WRAPPED, 8, "abcdefgh", "habcdefg" },
 	};
 	u8 out[8];
 	size_t i, len;
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		len = pm8011_extract_log(8, cases[i].write_pos, (const u8 *)cases[i].data, out, cases[i].out_len);
+		len = pm8011_extract_log(8, cases[i].write_pos, cases[i].flags, (const u8 *)cases[i].data, out,
+					 cases[i].out_len);
 		CHECK(len == strlen(cases[i].text) && memcmp(out, cases[i].text, len) == 0);
 	}
-	CHECK(pm8011_extract_log(0, 5, (const u8 *)"", out, sizeof(out)) == 0);
+	CHECK(pm8011_extract_log(0, 5, 0, (const u8 *)"", out, sizeof(out)) == 0);
 }
 
 static void test_flash_info_image(void)
@@ -494,10 +500,14 @@ static void test_emergency_switch(void)
 }
 
 /* The values are those of the enums and the constants in driver/protocol/src/{cfg,flash,queue,sas}.rs. */
-static void test_codes_of_version_1_1(void)
+static void test_codes_of_version_1_2(void)
 {
-	CHECK(PM8011_PROTO_MAJOR == 1 && PM8011_PROTO_MINOR == 1);
+	CHECK(PM8011_PROTO_MAJOR == 1 && PM8011_PROTO_MINOR == 2);
 	CHECK(PM8011_CAP_LOG_RING == 0x80 && PM8011_CAP_LOAD_WCS == 0x100 && PM8011_CAP_FLASH_OPS == 0x200);
+	CHECK(PM8011_CAP_AEN == 0x800 && PM8011_OP_ASYNC_EVENT == 0x05);
+	CHECK(PM8011_LOG_FLAG_WRAPPED == 0x04);
+	CHECK(PM8011_AEN_EVENT_PHY_CHANGE == 0x01 && PM8011_AEN_EVENT_BROADCAST == 0x02);
+	CHECK(pm8011_aen_phy_mask(0x000300a5u) == 0x00a5u && pm8011_aen_event_flags(0x000300a5u) == 0x03u);
 	CHECK(PM8011_OP_LOAD_WCS == 0x04 && PM8011_OP_FLASH_INFO == 0x30 && PM8011_OP_FLASH_READ == 0x31);
 	CHECK(PM8011_OP_FLASH_WRITE_SECTOR == 0x32 && PM8011_OP_FLASH_SWITCH_BANK == 0x33);
 	CHECK(PM8011_WCS_REVISION == 1 && PM8011_WCS_LENGTH == 2 && PM8011_WCS_EMPTY == 3);
@@ -527,6 +537,53 @@ static void test_codes_of_version_1_1(void)
 	CHECK(PM8011_IOC_PHY_INFO == 0x82085009 && PM8011_IOC_PHY_CONTROL == 0xc018500a);
 	CHECK(PM8011_IOC_LOAD_WCS == 0xc020500b && PM8011_IOC_PHY_PROBE_DISK == 0xc218500c);
 	CHECK(PM8011_IOC_EMERGENCY_SWITCH_BANK == 0xc010500d);
+
+	/* Complete size and field-offset checks for all 9 UAPI v2 structs */
+	CHECK(sizeof(struct pm8011_ioc_info) == 288);
+	CHECK(offsetof(struct pm8011_ioc_info, uapi_version) == 0 && offsetof(struct pm8011_ioc_info, state) == 4);
+	CHECK(offsetof(struct pm8011_ioc_info, flags) == 8 && offsetof(struct pm8011_ioc_info, dma_mask_bits) == 12);
+	CHECK(offsetof(struct pm8011_ioc_info, scratchpad) == 16 && offsetof(struct pm8011_ioc_info, pci_domain) == 20);
+	CHECK(offsetof(struct pm8011_ioc_info, pci_bus) == 24 && offsetof(struct pm8011_ioc_info, pci_dev) == 25);
+	CHECK(offsetof(struct pm8011_ioc_info, pci_fn) == 26 && offsetof(struct pm8011_ioc_info, reserved) == 28);
+	CHECK(offsetof(struct pm8011_ioc_info, cfg_table) == 32);
+
+	CHECK(sizeof(struct pm8011_ioc_log) == 40);
+	CHECK(offsetof(struct pm8011_ioc_log, buf_ptr) == 0 && offsetof(struct pm8011_ioc_log, buf_len) == 8);
+	CHECK(offsetof(struct pm8011_ioc_log, flags) == 16 && offsetof(struct pm8011_ioc_log, capacity) == 20);
+	CHECK(offsetof(struct pm8011_ioc_log, write_pos) == 24 && offsetof(struct pm8011_ioc_log, text_len) == 28);
+	CHECK(offsetof(struct pm8011_ioc_log, overwritten) == 32);
+
+	CHECK(sizeof(struct pm8011_ioc_identify) == 264);
+	CHECK(offsetof(struct pm8011_ioc_identify, fw_status) == 0 && offsetof(struct pm8011_ioc_identify, fw_detail) == 4);
+	CHECK(offsetof(struct pm8011_ioc_identify, data) == 8);
+
+	CHECK(sizeof(struct pm8011_ioc_echo) == 24);
+	CHECK(offsetof(struct pm8011_ioc_echo, len) == 0 && offsetof(struct pm8011_ioc_echo, seed) == 4);
+	CHECK(offsetof(struct pm8011_ioc_echo, fw_status) == 8 && offsetof(struct pm8011_ioc_echo, fw_detail) == 12);
+	CHECK(offsetof(struct pm8011_ioc_echo, crc32) == 16);
+
+	CHECK(sizeof(struct pm8011_ioc_phy_info) == 520);
+	CHECK(offsetof(struct pm8011_ioc_phy_info, fw_status) == 0 && offsetof(struct pm8011_ioc_phy_info, fw_detail) == 4);
+	CHECK(offsetof(struct pm8011_ioc_phy_info, table) == 8);
+
+	CHECK(sizeof(struct pm8011_ioc_phy_control) == 24);
+	CHECK(offsetof(struct pm8011_ioc_phy_control, phy_id) == 0 && offsetof(struct pm8011_ioc_phy_control, action) == 4);
+	CHECK(offsetof(struct pm8011_ioc_phy_control, rate_mask) == 8 && offsetof(struct pm8011_ioc_phy_control, fw_status) == 12);
+	CHECK(offsetof(struct pm8011_ioc_phy_control, fw_detail) == 16);
+
+	CHECK(sizeof(struct pm8011_ioc_load_wcs) == 32);
+	CHECK(offsetof(struct pm8011_ioc_load_wcs, buf_ptr) == 0 && offsetof(struct pm8011_ioc_load_wcs, buf_len) == 8);
+	CHECK(offsetof(struct pm8011_ioc_load_wcs, fw_status) == 12 && offsetof(struct pm8011_ioc_load_wcs, fw_detail) == 16);
+	CHECK(offsetof(struct pm8011_ioc_load_wcs, crc32) == 20 && offsetof(struct pm8011_ioc_load_wcs, capabilities) == 24);
+
+	CHECK(sizeof(struct pm8011_ioc_phy_probe) == 536);
+	CHECK(offsetof(struct pm8011_ioc_phy_probe, phy_id) == 0 && offsetof(struct pm8011_ioc_phy_probe, protocol) == 4);
+	CHECK(offsetof(struct pm8011_ioc_phy_probe, fw_status) == 8 && offsetof(struct pm8011_ioc_phy_probe, fw_detail) == 12);
+	CHECK(offsetof(struct pm8011_ioc_phy_probe, resp_len) == 16 && offsetof(struct pm8011_ioc_phy_probe, data) == 24);
+
+	CHECK(sizeof(struct pm8011_ioc_emergency_switch) == 16);
+	CHECK(offsetof(struct pm8011_ioc_emergency_switch, bank) == 0 && offsetof(struct pm8011_ioc_emergency_switch, magic) == 1);
+	CHECK(offsetof(struct pm8011_ioc_emergency_switch, last_error) == 4 && offsetof(struct pm8011_ioc_emergency_switch, fw_state) == 8);
 }
 
 /* The values are those of driver/protocol/src/sas.rs, where a test pins each of them. */
@@ -642,7 +699,7 @@ int main(void)
 	test_flash_params_images();
 	test_flash_ioctls();
 	test_emergency_switch();
-	test_codes_of_version_1_1();
+	test_codes_of_version_1_2();
 	test_sas_codes();
 	test_detail();
 	test_doorbell_word();

@@ -23,7 +23,7 @@ const ILA_BASE: u32 = 0x9fc0_0000;
 pub(crate) const SANDMAN: [usize; 2] = [0x1_0000, 0x3f_0000];
 /// The length of a `SANDMAN` header with the copyright after the versions.
 pub(crate) const SANDMAN_SIZE: usize = 0x100;
-const BOOT_CFG: usize = 0x28_0000;
+pub(crate) const BOOT_CFG: usize = 0x28_0000;
 const OPTION_ROM: usize = 0x34_0000;
 /// The end of the flash window of the Option ROM.
 const OPTION_ROM_END: usize = 0x38_0000;

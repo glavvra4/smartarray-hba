@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use pm8011_proto::flash::FlashBank;
+use pm8011_proto::sas::{PhyAction, PhyControlCmd};
 
-use crate::bmic::IlaPolicy;
+use crate::bmic::{EmbeddedPolicy, IlaPolicy};
 use crate::client::{FlashRange, PhyId};
 
 /// The text about the usage, printed after an error of the command line.
@@ -16,7 +17,7 @@ Usage: pm8011-vfio bar0 <PCI address> <probe | read-log | emergency-switch-bank 
        pm8011-vfio drv </dev/pm8011_hbaN> <command>
        pm8011-vfio <group> <PCI address> <command> [--allow-bus-reset]
        pm8011-vfio bmic-dump <sg device> <8 MiB dump>
-       pm8011-vfio bmic-flash <sg device> <4 MiB image> [--allow-ila-change]
+       pm8011-vfio bmic-flash <sg device> <4 MiB image> [--allow-ila-change] [--allow-embedded]
 
 Flash access on a card running stock firmware, via the hpsa driver:
   bmic-dump            read the entire flash into a new file
@@ -24,6 +25,7 @@ Flash access on a card running stock firmware, via the hpsa driver:
                        the flash, otherwise nothing is written
   --allow-ila-change   allow a different ILA bootblock: there is no backup copy, and a failed
                        write requires an external programmer to recover the card
+  --allow-embedded     allow flashing an embedded controller (such as P410i)
 
 Card running PM8011-HBA firmware without vfio-pci, directly via sysfs resource0:
   bar0                 non-DMA commands only: probe, read-log and emergency-switch-bank; the card
@@ -39,7 +41,9 @@ Commands for a card running PM8011-HBA firmware via vfio-pci:
   identify             IDENTIFY_CONTROLLER
   echo-dma [bytes]     ECHO_DMA with CRC-32 and data verification (default: 4096)
   phy-info             PHY link states and error counters
-  phy-reset <phy>      HARD_RESET device on PHY
+  phy-reset <phy>      HARD_RESET device on PHY (alias for phy-control <phy> hard-reset)
+  phy-control <phy> <enable|disable|link-reset|hard-reset|clear-counters> [--rate 1.5g|3g|6g]
+                       control PHY action and optional comma-separated rate mask
   sat-identify <phy>   ATA IDENTIFY DEVICE to a SATA disk
   scsi-inquiry <phy>   SCSI INQUIRY to a SAS disk
   read-log             read-only: firmware log ring, including after a halt/fault
@@ -58,6 +62,7 @@ Commands for a card running PM8011-HBA firmware via vfio-pci:
 
 Examples: pm8011-vfio bar0 0000:01:00.0 probe
           pm8011-vfio drv /dev/pm8011_hba0 flash-info
+          pm8011-vfio drv /dev/pm8011_hba0 phy-control 0 enable --rate 3g,6g
           pm8011-vfio 17 0000:01:00.0 identify
           pm8011-vfio 17 0000:01:00.0 flash-read 0x400000 0x10000 selector.bin
           pm8011-vfio bmic-dump /dev/sg0 dump-a.bin";
@@ -129,6 +134,8 @@ pub(crate) enum Action {
     PhyInfo,
     /// `PHY_CONTROL` with a hard reset.
     PhyReset(PhyId),
+    /// `PHY_CONTROL` with any action and optional rate mask.
+    PhyControl { phy: PhyId, action: PhyAction, rate_mask: u8 },
     /// `STP_EXEC` with IDENTIFY DEVICE.
     SatIdentify(PhyId),
     /// `SSP_EXEC` with INQUIRY.
@@ -207,6 +214,8 @@ pub(crate) enum KernelCardCommand {
     PhyInfo,
     /// Resets a PHY.
     PhyReset(PhyId),
+    /// Controls a PHY with any action and optional rate mask.
+    PhyControl { phy: PhyId, action: PhyAction, rate_mask: u8 },
     /// Asks a SATA disk who it is.
     SatIdentify(PhyId),
     /// Asks a SAS disk who it is.
@@ -227,6 +236,14 @@ impl KernelCardCommand {
             "echo-dma" => Self::EchoDma(parse_echo_len(args.next())?),
             "phy-info" => Self::PhyInfo,
             "phy-reset" => Self::PhyReset(parse_phy(args.next())?),
+            "phy-control" => {
+                let mut peek = args.peekable();
+                let (phy, action, rate_mask) = parse_phy_control(&mut peek)?;
+                if let Some(extra) = peek.next() {
+                    return Err(ArgsError::Extra(extra.to_string_lossy().into_owned()));
+                }
+                Self::PhyControl { phy, action, rate_mask }
+            }
             "sat-identify" => Self::SatIdentify(parse_phy(args.next())?),
             "scsi-inquiry" => Self::ScsiInquiry(parse_phy(args.next())?),
             "load-wcs" => Self::LoadWcs(parse_path("microcode file", args.next())?),
@@ -250,7 +267,7 @@ pub(crate) enum Invocation {
     /// The read of the flash through a file of SCSI generic.
     BmicDump { device: PathBuf, output: PathBuf },
     /// The write of an image through a file of SCSI generic.
-    BmicFlash { device: PathBuf, image: PathBuf, ila: IlaPolicy },
+    BmicFlash { device: PathBuf, image: PathBuf, ila: IlaPolicy, embedded: EmbeddedPolicy },
 }
 
 impl Invocation {
@@ -309,15 +326,18 @@ impl Invocation {
             Some("bmic-flash") => {
                 let device = parse_path(DEVICE, args.next())?;
                 let image = parse_path(IMAGE_FILE, args.next())?;
-                let flag = args.next();
-                let ila = if flag.as_deref() == Some(OsStr::new("--allow-ila-change")) {
-                    IlaPolicy::AllowChange
-                } else {
-                    refuse_extra(flag)?;
-                    IlaPolicy::Keep
-                };
-                refuse_extra(args.next())?;
-                Ok(Self::BmicFlash { device, image, ila })
+                let mut ila = IlaPolicy::Keep;
+                let mut embedded = EmbeddedPolicy::Refuse;
+                for flag in args {
+                    match flag.as_os_str().to_str() {
+                        Some("--allow-ila-change") if ila == IlaPolicy::Keep => ila = IlaPolicy::AllowChange,
+                        Some("--allow-embedded") if embedded == EmbeddedPolicy::Refuse => {
+                            embedded = EmbeddedPolicy::Allow;
+                        }
+                        _ => return Err(ArgsError::Extra(flag.to_string_lossy().into_owned())),
+                    }
+                }
+                Ok(Self::BmicFlash { device, image, ila, embedded })
             }
             _ => Args::parse(first.into_iter().chain(args)).map(Self::Card),
         }
@@ -383,6 +403,10 @@ impl Args {
             }
             "phy-info" => Command::Run(Action::PhyInfo),
             "phy-reset" => Command::Run(Action::PhyReset(parse_phy(args.next())?)),
+            "phy-control" => {
+                let (phy, action, rate_mask) = parse_phy_control(&mut args)?;
+                Command::Run(Action::PhyControl { phy, action, rate_mask })
+            }
             "sat-identify" => Command::Run(Action::SatIdentify(parse_phy(args.next())?)),
             "scsi-inquiry" => Command::Run(Action::ScsiInquiry(parse_phy(args.next())?)),
             "load-wcs" => Command::LoadWcs(parse_path("microcode file", args.next())?),
@@ -435,12 +459,51 @@ fn parse_number<T: FromStr>(name: &'static str, arg: Option<OsString>) -> Result
     number.ok_or(ArgsError::Invalid(name, text))
 }
 
-/// Parses a decimal number, or a hexadecimal one after `0x`.
+/// Parses a decimal number, or a hexadecimal one after `0x` or `0X`.
 fn parse_flash_number(name: &'static str, arg: Option<OsString>) -> Result<u32, ArgsError> {
     let text = parse_text(name, arg)?;
-    let (digits, radix) = text.strip_prefix("0x").map_or((text.as_str(), 10), |digits| (digits, 16));
+    let (digits, radix) =
+        text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).map_or((text.as_str(), 10), |digits| (digits, 16));
     let number = if digits.starts_with('+') { None } else { u32::from_str_radix(digits, radix).ok() };
     number.ok_or(ArgsError::Invalid(name, text))
+}
+
+fn parse_phy_action(arg: Option<OsString>) -> Result<PhyAction, ArgsError> {
+    const NAME: &str = "PHY action";
+    let text = parse_text(NAME, arg)?;
+    match text.as_str() {
+        "enable" => Ok(PhyAction::Enable),
+        "disable" => Ok(PhyAction::Disable),
+        "link-reset" => Ok(PhyAction::LinkReset),
+        "hard-reset" => Ok(PhyAction::HardReset),
+        "clear-counters" => Ok(PhyAction::ClearCounters),
+        _ => Err(ArgsError::Invalid(NAME, text)),
+    }
+}
+
+fn parse_rate_mask(arg: Option<OsString>) -> Result<u8, ArgsError> {
+    const NAME: &str = "PHY rate (1.5g, 3g, 6g)";
+    let text = parse_text(NAME, arg)?;
+    let mut mask = 0_u8;
+    for part in text.split(',') {
+        mask |= match part.to_ascii_lowercase().as_str() {
+            "1.5g" | "gen1" => PhyControlCmd::RATE_GEN1,
+            "3g" | "3.0g" | "gen2" => PhyControlCmd::RATE_GEN2,
+            "6g" | "6.0g" | "gen3" => PhyControlCmd::RATE_GEN3,
+            _ => return Err(ArgsError::Invalid(NAME, text)),
+        };
+    }
+    Ok(mask)
+}
+
+fn parse_phy_control(
+    args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+) -> Result<(PhyId, PhyAction, u8), ArgsError> {
+    let phy = parse_phy(args.next())?;
+    let action = parse_phy_action(args.next())?;
+    let rate_mask =
+        if args.next_if(|arg| arg.as_os_str() == "--rate").is_some() { parse_rate_mask(args.next())? } else { 0 };
+    Ok((phy, action, rate_mask))
 }
 
 fn parse_flash_range(offset: Option<OsString>, len: Option<OsString>) -> Result<FlashRange, ArgsError> {
@@ -481,8 +544,9 @@ mod tests {
         Action, Args, ArgsError, Bar0Command, BusResetPolicy, Command, Invocation, KernelCardCommand,
         KernelFlashCommand, PciAddress,
     };
-    use crate::bmic::IlaPolicy;
+    use crate::bmic::{EmbeddedPolicy, IlaPolicy};
     use crate::client::{FlashRange, PhyId};
+    use pm8011_proto::sas::{PhyAction, PhyControlCmd};
 
     fn parse(line: &str) -> Result<Args, ArgsError> {
         Args::parse(line.split_whitespace().map(Into::into))
@@ -495,16 +559,45 @@ mod tests {
     #[test]
     fn the_first_word_tells_the_flash_from_a_card_of_vfio() {
         let (device, image) = (|| "/dev/sg0".into(), || "a.bin".into());
-        let flash = |ila| Invocation::BmicFlash { device: device(), image: image(), ila };
+        let flash = |ila, embedded| Invocation::BmicFlash { device: device(), image: image(), ila, embedded };
         let cases = [
             ("bmic-dump /dev/sg0 a.bin", Invocation::BmicDump { device: device(), output: image() }),
-            ("bmic-flash /dev/sg0 a.bin", flash(IlaPolicy::Keep)),
-            ("bmic-flash /dev/sg0 a.bin --allow-ila-change", flash(IlaPolicy::AllowChange)),
+            ("bmic-flash /dev/sg0 a.bin", flash(IlaPolicy::Keep, EmbeddedPolicy::Refuse)),
+            ("bmic-flash /dev/sg0 a.bin --allow-ila-change", flash(IlaPolicy::AllowChange, EmbeddedPolicy::Refuse)),
+            ("bmic-flash /dev/sg0 a.bin --allow-embedded", flash(IlaPolicy::Keep, EmbeddedPolicy::Allow)),
+            (
+                "bmic-flash /dev/sg0 a.bin --allow-embedded --allow-ila-change",
+                flash(IlaPolicy::AllowChange, EmbeddedPolicy::Allow),
+            ),
             ("1 0000:01:00.0 probe", Invocation::Card(parse("1 0000:01:00.0 probe").unwrap())),
         ];
         for (line, expected) in cases {
             assert_eq!(invocation(line), Ok(expected), "{line}");
         }
+    }
+
+    #[test]
+    fn phy_control_parses_action_and_rates_and_uppercase_hex_flash_numbers() {
+        let phy = PhyId::new(2).unwrap();
+        assert_eq!(
+            invocation("drv /dev/pm8011_hba0 phy-control 2 enable --rate 3g,6g"),
+            Ok(Invocation::KernelCard {
+                device: "/dev/pm8011_hba0".into(),
+                command: KernelCardCommand::PhyControl {
+                    phy,
+                    action: PhyAction::Enable,
+                    rate_mask: PhyControlCmd::RATE_GEN2 | PhyControlCmd::RATE_GEN3,
+                },
+            })
+        );
+        assert_eq!(
+            parse("1 0000:01:00.0 phy-control 2 clear-counters --allow-bus-reset").unwrap().command,
+            Command::Run(Action::PhyControl { phy, action: PhyAction::ClearCounters, rate_mask: 0 })
+        );
+        assert_eq!(
+            parse("1 0000:01:00.0 flash-read 0X400000 0X10000 a.bin").unwrap().command,
+            Command::FlashRead { range: FlashRange::new(0x40_0000, 0x1_0000).unwrap(), output: "a.bin".into() }
+        );
     }
 
     #[test]

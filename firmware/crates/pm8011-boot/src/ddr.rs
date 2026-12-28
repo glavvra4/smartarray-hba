@@ -1,6 +1,6 @@
 //! The bring-up of the DDR2.
 //!
-//! The sequence is that of the ILA (`0xbfc07fd0`), described in `docs/architecture.md`. The register values
+//! The sequence is that of the ILA (`0xbfc07fd0`), described in `docs/firmware-architecture.md`. The register values
 //! come from [`crate::dmc`] and [`crate::ddr_phy`]. Success is claimed only for memory that passed the self-test of the
 //! controller, was filled by the DMA engine and returned the pattern to the CPU.
 
@@ -18,7 +18,7 @@ use pm8011_pac::{addr, periph};
 
 use crate::ddr_phy::DdrPhyConfig;
 use crate::dmc::{DmcConfig, DmcError};
-use crate::overrides::{INITSTRING_MAGIC, KEY_DDR, TABLE_OFFSET, register_writes};
+use crate::overrides::{INITSTRING_MAGIC, KEY_DDR, TABLE_OFFSET, for_each_register_write};
 use crate::spd::{DdrTimingPlan, SPD_SIZE, SpdDdr2};
 use crate::transfer::Device;
 use crate::twi::{self, TwiError};
@@ -188,11 +188,11 @@ fn correct_for_board() {
     }
     let mut table = [0; CORRECTIONS_SIZE];
     flash::read(flash::BOOT_CFG + TABLE_OFFSET, &mut table);
-    for write in register_writes(&table, KEY_DDR) {
+    for_each_register_write(&table, KEY_DDR, &mut |write| {
         if let Some(register) = periph::ddr_parameter(write.address) {
             register.write(write.value);
         }
-    }
+    });
 }
 
 /// Runs the self-test of the controller (`0xbfc0838c`) and returns whether the memory passed; its data is lost.

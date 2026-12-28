@@ -30,7 +30,7 @@ typedef uint64_t __le64;
 #endif
 
 #define PM8011_PROTO_MAJOR		1
-#define PM8011_PROTO_MINOR		1
+#define PM8011_PROTO_MINOR		2
 
 #define PM8011_MAX_QUEUES		16
 #define PM8011_MIN_QUEUE_DEPTH		16
@@ -57,7 +57,7 @@ typedef uint64_t __le64;
 
 #define PM8011_DB_CFG_COMMIT		0x01u
 #define PM8011_DB_SOFT_RESET		0x04u
-/* Selects the bank of pm8011_cfg_table.emergency_bank in every state and without DMA. This driver never sets it. */
+/* Selects the bank of pm8011_cfg_table.emergency_bank in every state and without DMA. */
 #define PM8011_DB_EMERGENCY_SWITCH_BANK	0x08u
 
 #define PM8011_INTR_UNMASK		0x00u
@@ -92,6 +92,7 @@ typedef uint64_t __le64;
 #define PM8011_CAP_LOAD_WCS		(1ULL << 8)
 #define PM8011_CAP_FLASH_OPS		(1ULL << 9)
 #define PM8011_CAP_EMERGENCY_BANK_SWITCH	(1ULL << 10)
+#define PM8011_CAP_AEN			(1ULL << 11)
 
 /* pm8011_cfg_table.host_features; neither bit: one vector, MSI or INTx */
 #define PM8011_FEAT_MSIX		(1ULL << 0)
@@ -204,9 +205,10 @@ struct pm8011_cfg_table {
 /* pm8011_log_ring_header.magic, the bytes "LOG1" */
 #define PM8011_LOG_MAGIC		0x31474f4cu
 
-/* pm8011_log_ring_header.flags: the firmware stopped on a panic or on an exception of the CPU */
+/* pm8011_log_ring_header.flags: panic, CPU exception, or ring wrapped past capacity */
 #define PM8011_LOG_FLAG_PANIC		(1u << 0)
 #define PM8011_LOG_FLAG_EXCEPTION	(1u << 1)
+#define PM8011_LOG_FLAG_WRAPPED		(1u << 2)
 
 /* The start of the log ring; the text follows it. The host reads both by aligned 32-bit words only. */
 struct pm8011_log_ring_header {
@@ -247,6 +249,7 @@ enum pm8011_opcode {
 	PM8011_OP_IDENTIFY_CONTROLLER	= 0x0002,
 	PM8011_OP_ECHO_DMA		= 0x0003,
 	PM8011_OP_LOAD_WCS		= 0x0004,
+	PM8011_OP_ASYNC_EVENT		= 0x0005,
 	PM8011_OP_PHY_INFO		= 0x0010,
 	PM8011_OP_PHY_CONTROL		= 0x0011,
 	PM8011_OP_STP_EXEC		= 0x0020,
@@ -835,6 +838,20 @@ static inline u8 pm8011_tmf_response(u32 detail)
 	return detail & 0xff;
 }
 
+/* pm8011_cqe.detail of PM8011_OP_ASYNC_EVENT: bits 15:0 are the PHY mask, bits 23:16 are these flags */
+#define PM8011_AEN_EVENT_PHY_CHANGE	(1u << 0)
+#define PM8011_AEN_EVENT_BROADCAST	(1u << 1)
+
+static inline u16 pm8011_aen_phy_mask(u32 detail)
+{
+	return (u16)(detail & 0xffffu);
+}
+
+static inline u8 pm8011_aen_event_flags(u32 detail)
+{
+	return (u8)((detail >> 16) & 0xffu);
+}
+
 /* The slot after @index; @depth is a power of two here and below */
 static inline u16 pm8011_ring_next(u16 index, u16 depth)
 {
@@ -856,23 +873,28 @@ static inline bool pm8011_ring_head_valid(u16 head, u16 tail, u16 new_head, u16 
 /**
  * pm8011_extract_log() - copy the text of the log ring from the oldest byte to the newest one
  * @capacity: the size of @data, the field of the header
- * @write_pos: the number of bytes ever written, the field of the header
+ * @write_pos: the number of bytes ever written, modulo 2^32, the field of the header
+ * @flags: pm8011_log_ring_header.flags; PM8011_LOG_FLAG_WRAPPED keeps the ring full after a 32-bit wrap
  * @data: what follows the header
  * @out: the buffer of the text; a short one gets the newest bytes
  * @out_len: the size of @out
  *
  * Return: the length of the text.
  */
-static inline size_t pm8011_extract_log(u32 capacity, u32 write_pos, const u8 *data, u8 *out, size_t out_len)
+static inline size_t pm8011_extract_log(u32 capacity, u32 write_pos, u32 flags, const u8 *data, u8 *out, size_t out_len)
 {
-	size_t len = write_pos < capacity ? write_pos : capacity;
-	size_t start, until_end;
+	bool is_full;
+	size_t len, start, until_end;
 
+	if (!capacity)
+		return 0;
+	is_full = (flags & PM8011_LOG_FLAG_WRAPPED) || write_pos >= capacity;
+	len = is_full ? capacity : write_pos;
 	if (len > out_len)
 		len = out_len;
 	if (!len)
 		return 0;
-	start = (write_pos - len) % capacity;
+	start = ((size_t)(write_pos % capacity) + capacity - len) % capacity;
 	until_end = len < capacity - start ? len : capacity - start;
 	memcpy(out, data + start, until_end);
 	memcpy(out + until_end, data, len - until_end);

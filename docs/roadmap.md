@@ -19,13 +19,13 @@ Firmware supports two boot modes:
 | `ila-boot` | Replaces stock ILA bootblock at `0xbfc00000` | Bench cards recoverable with an external TSOP-48 programmer |
 | `ila-payload` / `pm8011-hba` | Launched from DDR2 by stock HPE ILA (or JTAG) | Soldered P410i and daily-driver P212: stock HPE bootloader stays untouched |
 
-## Project Progress Summary
+## Project Progress Summary (as of 2026-12-29)
 
-- **Stage 0 (Reverse Engineering & Tooling):** Static analysis of HPE 6.64 firmware, register maps, `pm8011-image` / `pm8011-fwtool`, P212 parallel NOR flash identification (`MX29LV640EB`), and full verified 8 MiB dual-bank BMIC dump are **complete**. Physical UART/JTAG pad mapping and P410i flash backup remain open.
-- **Stage 1 (Bare-Metal Rust Bootloader):** `pm8011-pac` and `pm8011-boot` (`ila-boot` and `ila-payload`) are **implemented** with host unit tests and MIPS cross-builds; hardware bringup over UART is pending UART pad mapping.
-- **Stage 2 (PCIe Endpoint, DMA & Host Driver):** The [PM8011-HBA v1 protocol](protocol.md), `pm8011-hba` firmware, Linux kernel module `pm8011_hba.ko`, and `pm8011-vfio` CLI are **implemented and verified on live P212 hardware** — including dual-bank boot via stock ILA, BDMA self-test, 4 queues, 4 MSI-X vectors, `ECHO_DMA` up to 1 MiB, runtime `LOAD_WCS`, universal NOR CFI flashing, and bidirectional bank switching.
-- **Stage 3 (SAS/SATA PHY & Disk I/O):** The firmware SAS/SATA transport (`PHY_INFO`, `PHY_CONTROL`, `STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) and Linux SCSI/SATL host driver are **implemented**; 8-PHY initialization with WCS microcode is verified on P212, while live SAS/SATA disk I/O and 6 Gbit/s DFE adaptation remain to be tested on real drives.
-- **Stage 4 (Verification & Production Hardening):** [Testing plan](testing.md) and [Flashing & Recovery runbook](flashing-and-recovery.md) are written; multi-hour `fio`/`badblocks` integrity soak runs, fault injection, and P410i bringup remain ahead.
+- **Stage 0 (Reverse Engineering & Tooling):** **Complete for P212.** Verified 8 MiB dual-bank flash dump (`bmic-dump`, two matching reads), static analysis of HPE 6.64, PCIe/DMA, SAS/SATA, and NOR CFI, plus `pm8011-image` and `pm8011-fwtool` are all working. UART and JTAG pads are unpopulated on P212, but diagnostics, flashing, and rollback all work purely in software over BAR0 / `/dev/pm8011_hba0` / ZMR. Acquiring a dedicated flash backup of P410i remains ahead.
+- **Stage 1 (Bare-Metal Rust Bootloader):** **Complete in code** (`pm8011-pac`, `pm8011-boot` in `ila-boot` and `ila-payload` modes, board profiles). The `ila-payload` / `pm8011-hba` boot path runs on live P212 hardware from both flash banks under stock ILA `02.31`.
+- **Stage 2 (PCIe Endpoint, DMA, Host Driver & DKMS Release `0.1.0`):** **Complete and verified on live P212.** Covers the [PM8011-HBA v1.2 protocol](protocol.md) (`pm8011-proto`), bare-metal `pm8011-hba 0.1.0` (`50,829 / 65,007 B` compressed in `aap1.mem`), Linux driver `pm8011_hba.ko` packaged via DKMS (`softdep hpsa pre: pm8011_hba`, `initramfs-tools` hook with `wcs_rev2.bin`, 4 queues depth 256, `PCI_IRQ_AFFINITY`, `AEN`, `fw_dma_mask_bits=64`, `controller_reset`), `pm8011-vfio` (`drv`/`bar0`/`bmic-*`), dual-bank NOR CFI flashing, and `emergency-switch-bank`. Remaining: physical IOVA > 4 GiB test with `iommu.forcedac=1`.
+- **Stage 3 (SAS/SATA PHY & Disk I/O):** The SAS/SATA stack (`SasTransport`, STP/SSP/NCQ/SMP, SATL, Linux SCSI host, `LOAD_WCS`, `PHY_CONTROL`, `AEN`) is **implemented** and mock-tested; `LOAD_WCS`, 8-PHY bringup, `PHY_CONTROL`, and `AEN` delivery are verified on live P212. Next: live SAS/SATA disk I/O and 6 Gbit/s DFE receiver adaptation.
+- **Stage 4 (Verification & Production Hardening):** [Testing plan](testing.md), [Flashing & Recovery runbook](flashing-and-recovery.md), [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh), and `fio` profiles are ready. Multi-hour data-integrity soak runs await attaching test drives on P212, followed by P410i bring-up.
 
 ## Stage 0: Hardware Baseline and Reverse Engineering
 
@@ -52,10 +52,10 @@ Firmware supports two boot modes:
 
 1. **Firmware PCIe/BDMA/GSM/Flash engine** *(Verified on P212)*
    - BAR0 (2 MiB) `CfgTable` + GSM log ring, `INBOUND_POST_Q` via GSM queue #9, BDMA FIFOs `0x4b`/`0x45`, MSI-X signaling, and universal NOR CFI driver with dual-bank write protection.
-2. **Protocol & Linux kernel driver** *(Verified on P212)*
-   - [PM8011-HBA v1.1 protocol](protocol.md) shared across `pm8011-proto` (Rust `no_std`) and `driver/linux/pm8011_proto.h` (C).
-   - Native Linux module `pm8011_hba.ko` for all `103c:323a` boards: read-only stock-card protection, handshake, self-test (`NOP`, `IDENTIFY_CONTROLLER`, `ECHO_DMA`), sysfs diagnostics, and `/dev/pm8011_hba<N>` flash/control char device.
-   - Remaining: verify `Cold` PCIe/GSM init, 64-bit DMA (`CAP_DMA_64BIT`), legacy INTx/MSI fallback, and P410i hardware.
+2. **Protocol & Linux kernel driver** *(Verified on P212, release `0.1.0`)*
+   - [PM8011-HBA v1.2 protocol](protocol.md) shared across `pm8011-proto` (Rust `no_std`) and `driver/linux/pm8011_proto.h` (C), including `CAP_DMA_64BIT` and `CAP_AEN`.
+   - Native Linux module `pm8011_hba.ko` and DKMS packaging ([`packaging/README.md`](../packaging/README.md)) for all `103c:323a` boards: read-only stock-card protection, `softdep hpsa pre: pm8011_hba`, `initramfs-tools` WCS hook, handshake, self-test (`NOP`, `IDENTIFY_CONTROLLER`, `ECHO_DMA`), sysfs diagnostics (`aen_events`, `missed_irqs`, `controller_reset`), and `/dev/pm8011_hba<N>` flash/control char device.
+   - Remaining: verify `Cold` PCIe/GSM init, physical >4 GiB IOVA with `iommu.forcedac=1`, legacy INTx/MSI fallback, and P410i hardware.
 
 ## Stage 3: SAS/SATA PHY, Link Layer, and Direct Disk Access
 

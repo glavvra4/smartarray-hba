@@ -276,6 +276,27 @@ fn an_emergency_switch_stops_the_queues_first() {
 }
 
 #[test]
+fn an_emergency_switch_whose_reset_fails_selects_the_bank_and_leaves_the_fault() {
+    let mut rig = running(Some(FlashBank::Second), 2);
+    rig.bus().quiesce_result = Err(DmaError::Timeout);
+    emergency_switch(&mut rig, EMERGENCY_MAGIC, 1);
+    assert_eq!(rig.bus().states(), (Some(QUIESCE_FAULT), QUIESCE_FAULT, 0x13));
+    assert_eq!((rig.bus().doorbell, chip(&mut rig).flash[0x40_0000]), (0, 1));
+}
+
+#[test]
+fn the_heart_beats_while_the_chip_is_busy() {
+    let mut rig = running(None, 1);
+    chip(&mut rig).breakdown = Some((0x41_0000, Breakdown::Hang));
+    rig.bus().take_log();
+    rig.bus().clock_step_ms = 1;
+    // The driver looks 50000 times at an erase that hangs, and the clock moves by 1 ms with each look.
+    assert_eq!(result(&rig.execute(&write(0x41_0000))), (StatusCode::DeviceError, 0x0141_0000));
+    let is_beat = |event: &&Event| matches!(event, Event::Table(TableWord::Heartbeat, _));
+    assert_eq!(rig.bus().log.iter().filter(is_beat).count(), 100);
+}
+
+#[test]
 fn a_wrong_emergency_request_changes_nothing() {
     for (magic, bank, code) in [(0, 1, 0x20), (EMERGENCY_MAGIC, 3, 0x21)] {
         let mut rig = running(Some(FlashBank::Second), 2);

@@ -1,27 +1,33 @@
 //! The stock 6.64 image of HPE. It is proprietary and stays out of the repository: without it the tests have nothing
-//! to check and pass.
+//! to check and pass. Set `PM8011_STOCK_FW` to the path of a 4 MiB image to run them.
 
 #![allow(clippy::unwrap_used, reason = "clippy exempts the test functions, but not their helpers")]
 
-use std::path::PathBuf;
-use std::{env, fs};
+use std::fs;
 
 use pm8011_image::checksum::ila_image_checksum8;
 use pm8011_image::{
     CodeType, ContainerName, CpqLzhContainer, Error, FIRMWARE_SLOTS, FirmwareImage, InboundAtuWindow, OptionRomImage,
-    OutboundAtuWindow, PcieConfig, SlotCrcReport, build_hba_image, build_mips_park_elf, replace_container, sha256,
-    verify_checksums, verify_slot_crc,
+    OutboundAtuWindow, PcieConfig, SlotCrcReport, SlotLayout, build_hba_image, build_mips_park_elf, replace_container,
+    sha256, verify_checksums, verify_slot_crc,
 };
+
+#[path = "common/stock.rs"]
+mod stock;
 
 fn hex(digest: [u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Loads the optional stock 6.64 firmware image from `PM8011_STOCK_FW`.
-/// Returns `None` when the variable is unset or the file does not exist, skipping the stock-image tests cleanly.
 fn stock_image() -> Option<Vec<u8>> {
-    let path = PathBuf::from(env::var_os("PM8011_STOCK_FW")?);
-    path.exists().then(|| fs::read(path).unwrap())
+    stock::path().map(|path| fs::read(path).unwrap())
+}
+
+#[test]
+fn the_records_of_the_stock_image_give_the_known_slots() {
+    let Some(bytes) = stock_image() else { return };
+    let layout = SlotLayout::of_image(&bytes);
+    assert_eq!((layout.slots(), layout.verify_boot_cfg()), (FIRMWARE_SLOTS.as_slice(), Ok(())));
 }
 
 #[test]
@@ -86,7 +92,7 @@ fn the_crc_of_every_slot_of_the_stock_image_matches_its_trailer() {
 fn the_stock_image_with_another_aap1_passes_every_checksum() {
     let Some(bytes) = stock_image() else { return };
     let payload = b"\x7fELF payload ".repeat(1000);
-    let image = replace_container(&bytes, "aap1.mem", &payload, None).unwrap();
+    let image = replace_container(&bytes, "aap1.mem", &payload, None).unwrap().image;
     assert_eq!(ila_image_checksum8(&image), 0);
     for slot in &FIRMWARE_SLOTS {
         let crc = verify_slot_crc(&image, slot).unwrap();
@@ -101,7 +107,7 @@ fn the_stock_image_with_another_aap1_passes_every_checksum() {
 fn an_hba_image_over_the_stock_one_keeps_the_ila_and_passes_every_checksum() {
     let Some(bytes) = stock_image() else { return };
     let elf = build_mips_park_elf(0x8018_0000);
-    let image = build_hba_image(&bytes, &elf).unwrap();
+    let image = build_hba_image(&bytes, &elf).unwrap().image;
     assert_eq!(verify_checksums(&image), Ok(()));
     assert!(image[..0x1_0000] == bytes[..0x1_0000]);
     let parsed = FirmwareImage::parse(&image).unwrap();

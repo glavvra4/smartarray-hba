@@ -41,6 +41,8 @@ impl Capabilities {
     pub const FLASH_OPS: Self = Self(1 << 9);
     /// The doorbell bit [`crate::regs::DB_EMERGENCY_SWITCH_BANK`].
     pub const EMERGENCY_BANK_SWITCH: Self = Self(1 << 10);
+    /// The command `ASYNC_EVENT`, which reports what happens at the PHYs.
+    pub const AEN: Self = Self(1 << 11);
 
     /// Returns the capabilities of the field.
     pub const fn from_raw(raw: u64) -> Self {

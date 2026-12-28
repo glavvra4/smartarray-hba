@@ -16,6 +16,7 @@ use pm8011_boot::arch::mips;
 use pm8011_boot::board::BoardProfile;
 use pm8011_boot::console::Console;
 use pm8011_boot::handoff::Handoff;
+use pm8011_boot::line::LineBuf;
 use pm8011_boot::overrides::INITSTRING_MAGIC;
 use pm8011_boot::{dmc, flash};
 use pm8011_pac::periph;
@@ -61,37 +62,53 @@ pub fn run(console: &mut Console) -> ! {
     match pcie::bring_up(boot_cfg_offset) {
         Ok(start) => {
             let link = pcie::link();
-            console.line(format_args!("PCIe    : {start:?} start, speed {}, x{}", link.speed, link.width));
+            let mut line = LineBuf::new();
+            line.put_str("PCIe    : ").put_str(start.name()).put_str(" start, speed ");
+            line.put_u32_dec(link.speed).put_str(", x").put_u32_dec(link.width);
+            console.write_line(&mut line);
         }
-        Err(error) => console.line(format_args!("PCIe    : {error}")),
+        Err(error) => print_error(console, "PCIe    : ", |line| error.describe(line)),
     }
     periph::pcie_wrapper().scratchpad.write(FwState::Booting.to_raw());
 
     let identity = identity(handoff.as_ref(), sas_wwn);
     let (vendor, device) = (identity.subsys_vendor, identity.subsys_device);
-    console.line(format_args!("Subsys  : {vendor:04x}:{device:04x}, DDR2 {} MiB", identity.ddr_size_mib));
+    let mut line = LineBuf::new();
+    line.put_str("Subsys  : ").put_hex_u16(vendor).put_byte(b':').put_hex_u16(device);
+    line.put_str(", DDR2 ").put_u32_dec(identity.ddr_size_mib).put_str(" MiB");
+    console.write_line(&mut line);
+    let mut line = LineBuf::new();
     match sas_wwn {
-        Some(wwn) => console.line(format_args!("WWN     : {wwn:016x} (handoff)")),
-        None => console.line(format_args!("WWN     : none")),
-    }
+        Some(wwn) => line.put_str("WWN     : ").put_hex_u64(wwn).put_str(" (handoff)"),
+        None => line.put_str("WWN     : none"),
+    };
+    console.write_line(&mut line);
 
     let Some((DmaMemory { staging, bounce, msi_word, sas }, commands)) = memory::take() else {
-        console.line(format_args!("HBA     : started twice"));
+        console.write_line(LineBuf::new().put_str("HBA     : started twice"));
         mips::halt()
     };
     let flash = BankedFlash::new(Pm8011NorBus::new(), handoff.as_ref().and_then(nor::booted_bank));
     print_flash(console, &flash);
     let plan = queue_plan(console, boot_cfg_offset);
     match &plan {
-        Ok(plan) => console.line(format_args!("GSM     : {:?} start, the queues are set up", gsm::init_queues(plan))),
-        Err(error) => console.line(format_args!("GSM     : {error}")),
+        Ok(plan) => {
+            let start = gsm::init_queues(plan).name();
+            let mut line = LineBuf::new();
+            line.put_str("GSM     : ").put_str(start).put_str(" start, the queues are set up");
+            console.write_line(&mut line);
+        }
+        Err(error) => print_error(console, "GSM     : ", |line| error.describe(line)),
     }
     let mut bdma = Bdma::new(bounce, msi_word, &sas.lists);
     match bdma.quiesce().and_then(|()| bdma.self_test()) {
-        Ok(()) => console.line(format_args!("BDMA    : DDR2 to DDR2 ok")),
+        Ok(()) => console.write_line(LineBuf::new().put_str("BDMA    : DDR2 to DDR2 ok")),
         Err(error) => {
             let (control, state) = bdma.diagnostics();
-            console.line(format_args!("BDMA    : self-test: {error} (ctrl {control:#010x}, state {state:#010x})"));
+            print_error(console, "BDMA    : self-test: ", |line| {
+                error.describe(line);
+                line.put_str(" (ctrl 0x").put_hex_u32(control).put_str(", state 0x").put_hex_u32(state).put_byte(b')');
+            });
         }
     }
     let transport = match plan {
@@ -104,8 +121,16 @@ pub fn run(console: &mut Console) -> ! {
         // The queues of the GSM carry the frames.
         Err(_) => DeferredTransport::Missing,
     };
-    console.line(format_args!("HBA     : the host interface is open"));
+    console.write_line(LineBuf::new().put_str("HBA     : the host interface is open"));
     run_hba_loop(PmBus::new(bdma), transport, flash, identity, &mut staging.0)
+}
+
+/// Prints a line of a text and what `describe` appends to it.
+fn print_error(console: &mut Console, text: &str, describe: impl FnOnce(&mut LineBuf)) {
+    let mut line = LineBuf::new();
+    line.put_str(text);
+    describe(&mut line);
+    console.write_line(&mut line);
 }
 
 /// Returns the offset in the flash of the `boot_cfg` and prints it: the one that the ILA has used, or that of the first
@@ -120,24 +145,28 @@ fn find_boot_cfg(console: &mut Console, handoff: Option<&Handoff>) -> u32 {
         Some(offset) => (offset, "handoff"),
         None => (flash::BOOT_CFG, "default"),
     };
-    console.line(format_args!("BootCfg : flash {offset:#08x} ({source})"));
+    let mut line = LineBuf::new();
+    line.put_str("BootCfg : flash 0x").put_hex_u32(offset).put_str(" (").put_str(source).put_byte(b')');
+    console.write_line(&mut line);
     offset
 }
 
 /// Prints what the flash is and, when it cannot be written, why.
 fn print_flash(console: &mut Console, flash: &BankedFlash<Pm8011NorBus>) {
     let (manuf, device) = flash.chip_id();
+    let mut line = LineBuf::new();
+    line.put_str("Flash   : id ").put_hex_u16(manuf).put_byte(b':').put_hex_u16(device);
     match flash.cfi() {
         Some(cfi) => {
-            let (cmdset, kib, regions) = (cfi.cmdset(), cfi.size_bytes() / 1024, cfi.regions().len());
-            console.line(format_args!(
-                "Flash   : id {manuf:04x}:{device:04x}, CFI cmdset {cmdset:#06x}, {kib} KiB, {regions} erase regions"
-            ));
+            line.put_str(", CFI cmdset 0x").put_hex_u16(cfi.cmdset()).put_str(", ");
+            line.put_u32_dec(cfi.size_bytes() / 1024).put_str(" KiB, ");
+            line.put_u32_dec(cfi.regions().len() as u32).put_str(" erase regions")
         }
-        None => console.line(format_args!("Flash   : id {manuf:04x}:{device:04x}, no CFI")),
-    }
+        None => line.put_str(", no CFI"),
+    };
+    console.write_line(&mut line);
     if let Err(error) = flash.writable_geometry() {
-        console.line(format_args!("Flash   : read only, {error}"));
+        print_error(console, "Flash   : read only, ", |line| error.describe(line));
     }
 }
 
@@ -147,7 +176,7 @@ fn queue_plan(console: &mut Console, boot_cfg_offset: u32) -> Result<QueuePlan, 
     let mut boot_cfg = [0; gsm_queues::BOOT_CFG_SIZE];
     flash::read(boot_cfg_offset, &mut boot_cfg);
     QueuePlan::from_boot_cfg(&boot_cfg).or_else(|error| {
-        console.line(format_args!("GSM     : the stock depths instead of the boot_cfg: {error}"));
+        print_error(console, "GSM     : stock depths, not the boot_cfg: ", |line| error.describe(line));
         QueuePlan::stock()
     })
 }
@@ -170,11 +199,15 @@ impl SasSetup for SasParts {
     /// Prints the result as well: the log is where the owner of the board looks for the reason.
     fn set_up(&mut self, wcs: &WcsImage) -> Result<(), SasHwError> {
         let mut console = Console::attach();
-        console.line(format_args!("SAS     : microcode with CRC-32 {:08x}", wcs.crc32()));
+        console.write_line(LineBuf::new().put_str("SAS     : microcode with CRC-32 ").put_hex_u32(wcs.crc32()));
         let result = Pm8011SasHw::set_up(self.buffers, wcs, self.address, self.boot_cfg_offset);
         match result {
-            Ok(()) => console.line(format_args!("SAS     : address {:016x}, the PHYs start", self.address)),
-            Err(error) => console.line(format_args!("SAS     : off, no disks: {error}")),
+            Ok(()) => {
+                let mut line = LineBuf::new();
+                line.put_str("SAS     : address ").put_hex_u64(self.address).put_str(", the PHYs start");
+                console.write_line(&mut line);
+            }
+            Err(error) => print_error(&mut console, "SAS     : off, no disks: ", |line| error.describe(line)),
         }
         result
     }
@@ -188,12 +221,12 @@ impl SasSetup for SasParts {
 /// itself, and it can load the microcode later.
 fn start_sas(console: &mut Console, parts: SasParts, asic_rev: u32) -> DeferredTransport<SasParts> {
     let mut transport = DeferredTransport::Waiting(parts);
-    match WcsImage::parse(&sas::supplied_wcs(), AsicRevision::from_register(asic_rev)) {
+    match sas::supplied_wcs(AsicRevision::from_register(asic_rev)) {
         Ok(wcs) => {
             // The setup has printed an error, and the host can try again.
             let _ = transport.load_wcs(&wcs);
         }
-        Err(error) => console.line(format_args!("SAS     : waits for LOAD_WCS, no disks: {error}")),
+        Err(error) => print_error(console, "SAS     : waits for LOAD_WCS, no disks: ", |line| error.describe(line)),
     }
     transport
 }
@@ -220,8 +253,9 @@ fn identity(handoff: Option<&Handoff>, sas_wwn: Option<u64>) -> Identity {
         subsys_device,
         phy_present_mask: phys.filter(|count| *count != 0).map_or(ALL_PHYS, |count| (1 << count) - 1),
         sas_wwn: sas_wwn.unwrap_or(0),
-        // `DMA_64BIT` is missing until a transfer above 4 GiB has worked on a board (`docs/protocol.md`, 11).
-        capabilities: Capabilities::MSIX
+        capabilities: Capabilities::DMA_64BIT
+            .union(Capabilities::MSIX)
+            .union(Capabilities::AEN)
             .union(Capabilities::ECHO_DMA)
             .union(Capabilities::LOG_RING)
             .union(Capabilities::FLASH_OPS)

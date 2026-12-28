@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# initramfs-tools hook: the module pm8011_hba, its softdep and, when the owner of the card has put it on this host, the
+# microcode of the SAS block.
+#
+# mkinitramfs checks hooks with `sh -n` and silently skips one that fails, so the syntax here stays POSIX.
+set -euo pipefail
+
+PREREQ=""
+
+prereqs() {
+    echo "$PREREQ"
+}
+
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+# shellcheck source=/dev/null
+. /usr/share/initramfs-tools/hook-functions
+# The functions of initramfs-tools are not written for `set -u`.
+set +u
+
+# Copies a file of the host if it exists. copy_file returns 1 for a file that is already in the image: manual_add_modules
+# takes the firmware the module declares, and mkinitramfs may have copied /etc/modprobe.d.
+copy_if_present() {
+    [ -f "$2" ] || return 0
+    copy_status=0
+    copy_file "$1" "$2" || copy_status=$?
+    if [ "$copy_status" -gt 1 ]; then
+        echo "pm8011-hba: cannot copy $2 to the initramfs" >&2
+        return "$copy_status"
+    fi
+}
+
+# An image for a kernel the module is not built for is still a valid image.
+if modinfo -k "${version:-$(uname -r)}" pm8011_hba >/dev/null 2>&1; then
+    manual_add_modules pm8011_hba || echo "pm8011-hba: manual_add_modules pm8011_hba failed" >&2
+else
+    echo "pm8011-hba: no module pm8011_hba for the kernel ${version:-$(uname -r)}, skipped" >&2
+fi
+
+copy_if_present firmware /lib/firmware/pm8011/wcs_rev1.bin
+copy_if_present firmware /lib/firmware/pm8011/wcs_rev2.bin
+copy_if_present config /etc/modprobe.d/pm8011-hba.conf

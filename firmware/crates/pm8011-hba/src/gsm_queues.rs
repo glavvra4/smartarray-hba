@@ -7,6 +7,7 @@
 use core::fmt;
 use core::ops::Range;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_boot::overrides::INITSTRING_MAGIC;
 use pm8011_pac::addr;
 use pm8011_pac::gsm::{QUEUES, RING_CELLS, RingDescriptor};
@@ -62,15 +63,31 @@ pub enum PlanError {
     Misaligned(u32),
 }
 
+impl PlanError {
+    /// Appends the text of the error to a line.
+    pub fn describe(&self, line: &mut LineBuf) {
+        match *self {
+            Self::NoBootCfg => line.put_str("no boot_cfg in the flash"),
+            Self::Depth(queue) => line.put_str("the queue 0x").put_hex_u8(queue).put_str(" has a wrong depth"),
+            Self::Capacity(cells) => {
+                line.put_str("the queues need 0x").put_hex(cells).put_str(" cells, there are 0x");
+                line.put_hex(u32::from(RING_CELLS))
+            }
+            Self::Elements(end) => {
+                line.put_str("the SAS elements end at 0x").put_hex(end).put_str(", above 0x").put_hex(SAS_ELEMENTS_END)
+            }
+            Self::Misaligned(offset) => {
+                line.put_str("the SAS buffers at 0x").put_hex(offset).put_str(" are not aligned")
+            }
+        };
+    }
+}
+
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoBootCfg => f.write_str("no boot_cfg in the flash"),
-            Self::Depth(queue) => write!(f, "the queue {queue:#04x} has a wrong depth"),
-            Self::Capacity(cells) => write!(f, "the queues need {cells:#x} cells, there are {RING_CELLS:#x}"),
-            Self::Elements(end) => write!(f, "the SAS elements end at {end:#x}, above {SAS_ELEMENTS_END:#x}"),
-            Self::Misaligned(offset) => write!(f, "the SAS buffers at {offset:#x} are not aligned"),
-        }
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 
@@ -156,13 +173,21 @@ fn check_depths(depths: &[u16; QUEUES]) -> Result<(), PlanError> {
     if depths[usize::from(host)] < MIN_HOST_DEPTH {
         return Err(PlanError::Depth(host));
     }
-    let queues = |ranges: &'static [(u8, u8)]| ranges.iter().flat_map(|(first, last)| *first..=*last);
-    let wrong = queues(&FIXED_QUEUES).find(|queue| depths[usize::from(*queue)] != stock[usize::from(*queue)]);
-    let missing = || queues(&NEEDED_QUEUES).find(|queue| depths[usize::from(*queue)] == 0);
-    match wrong.or_else(missing) {
-        Some(queue) => Err(PlanError::Depth(queue)),
-        None => Ok(()),
+    for (first, last) in FIXED_QUEUES {
+        for queue in first..=last {
+            if depths[usize::from(queue)] != stock[usize::from(queue)] {
+                return Err(PlanError::Depth(queue));
+            }
+        }
     }
+    for (first, last) in NEEDED_QUEUES {
+        for queue in first..=last {
+            if depths[usize::from(queue)] == 0 {
+                return Err(PlanError::Depth(queue));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks the memory of the free elements that the rings of a plan get.
@@ -232,36 +257,59 @@ const SAS_ELEMENTS_END: u32 = 0xf_e380;
 
 /// The free elements of a SAS ring: one after another from an offset in the GSM.
 #[derive(Debug, Clone, Copy)]
-struct ElementPool {
-    queue: QueueId,
+pub struct ElementPool {
+    /// The ring.
+    pub queue: QueueId,
+    /// The number of the elements: the depth of the ring.
+    pub depth: u32,
     start: u32,
     size: u32,
-    depth: u32,
     format: ElementFormat,
 }
 
-/// Returns the elements of the SAS rings, ring by ring.
-fn sas_pools(plan: &QueuePlan) -> impl Iterator<Item = ElementPool> {
-    let mut next = SAS_ELEMENTS;
-    let queues = SAS_POOLS.iter().flat_map(|(first, last, size, format)| {
-        (*first..=*last).filter_map(QueueId::new).map(move |queue| (queue, *size, *format))
-    });
-    queues.map(move |(queue, size, format)| {
-        let depth = u32::from(plan.descriptor(queue).depth());
-        let pool = ElementPool { queue, start: next, size, depth, format };
-        next += depth * size;
-        pool
-    })
+impl ElementPool {
+    /// Returns the element of a slot below [`ElementPool::depth`].
+    pub const fn element(&self, slot: u32) -> u32 {
+        self.format.element(self.start + slot * self.size)
+    }
 }
 
-/// Returns the free elements of the SAS rings, as many for each as it is deep. No two share memory.
-pub fn sas_elements(plan: &QueuePlan) -> impl Iterator<Item = (QueueId, u32)> {
-    sas_pools(plan).flat_map(|ElementPool { queue, start, size, depth, format }| {
-        (0..depth).map(move |slot| (queue, format.element(start + slot * size)))
-    })
+/// The free elements of the SAS rings, see [`sas_pools`].
+#[derive(Debug)]
+pub struct ElementPools<'a> {
+    plan: &'a QueuePlan,
+    /// The place in [`SAS_POOLS`] and the number of the queue in its range.
+    kind: usize,
+    place: u8,
+    /// The offset in the GSM of the next pool.
+    start: u32,
 }
 
-/// Returns the offset in the GSM of the memory behind an element, `None` for one that [`sas_elements`] has not given to
+impl Iterator for ElementPools<'_> {
+    type Item = ElementPool;
+
+    fn next(&mut self) -> Option<ElementPool> {
+        let (first, last, size, format) = *SAS_POOLS.get(self.kind)?;
+        let number = first + self.place;
+        if number == last {
+            (self.kind, self.place) = (self.kind + 1, 0);
+        } else {
+            self.place += 1;
+        }
+        let queue = QueueId::new(number)?;
+        let depth = u32::from(self.plan.descriptor(queue).depth());
+        let pool = ElementPool { queue, depth, start: self.start, size, format };
+        self.start += depth * size;
+        Some(pool)
+    }
+}
+
+/// Returns the free elements of the SAS rings, ring by ring, as many for each as it is deep. No two share memory.
+pub const fn sas_pools(plan: &QueuePlan) -> ElementPools<'_> {
+    ElementPools { plan, kind: 0, place: 0, start: SAS_ELEMENTS }
+}
+
+/// Returns the offset in the GSM of the memory behind an element, `None` for one that [`sas_pools`] has not given to
 /// the queue. The time does not depend on the depths of the rings.
 pub fn sas_element_offset(plan: &QueuePlan, queue: QueueId, element: u32) -> Option<u32> {
     let pool = sas_pools(plan).find(|pool| pool.queue == queue)?;
@@ -281,10 +329,15 @@ mod tests {
     use pm8011_pac::gsm::RingDescriptor;
     use pm8011_pac::pcie::QueueId;
 
-    use super::{PlanError, QueuePlan, read_descriptor_queue, sas_element_offset, sas_elements, stock_depths};
+    use super::{PlanError, QueuePlan, read_descriptor_queue, sas_element_offset, sas_pools, stock_depths};
 
     fn queue(number: u8) -> QueueId {
         QueueId::new(number).unwrap()
+    }
+
+    /// Returns the free elements of all rings with their queues.
+    fn sas_elements(plan: &QueuePlan) -> impl Iterator<Item = (QueueId, u32)> {
+        sas_pools(plan).flat_map(|pool| (0..pool.depth).map(move |slot| (pool.queue, pool.element(slot))))
     }
 
     /// Returns the start of the `boot_cfg` of the P212 with other depths for some queues.

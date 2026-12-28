@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::{error, fmt};
 
 use pm8011_image::checksum::ila_image_checksum8;
-use pm8011_image::{BankSelector, BankState, FlashDump, sha256};
+use pm8011_image::{BankSelector, BankState, FirmwareImage, FlashDump, sha256, verify_checksums};
 
-use crate::bmic::{self, BmicError, BmicTransport, IlaPolicy, SgBmicDevice};
+use crate::bmic::{self, BmicError, BmicTransport, EmbeddedPolicy, IlaPolicy, SgBmicDevice};
 
 /// Why a command fails. The cause is part of the text, so [`error::Error::source`] does not repeat it.
 #[derive(Debug)]
@@ -83,14 +83,49 @@ pub(crate) fn dump<T: BmicTransport>(
     print(out, &lines.join("\n"))
 }
 
-/// Writes the image to the bank the firmware does not run from. The plan is printed before the first write.
+/// Validates the image file first, opens `/dev/sg*` only afterwards, and writes to the inactive bank.
+pub(crate) fn flash_path(
+    device_path: &Path,
+    image: &Path,
+    ila: IlaPolicy,
+    embedded: EmbeddedPolicy,
+    out: &mut impl Write,
+) -> Result<(), FlashCommandError> {
+    let bytes = read_and_validate_image(image)?;
+    let mut device = open(device_path)?;
+    flash_bytes(&mut device, image, &bytes, ila, embedded, out)
+}
+
+fn read_and_validate_image(image: &Path) -> Result<Vec<u8>, FlashCommandError> {
+    let bytes = fs::read(image).map_err(|source| FlashCommandError::Read { path: image.to_owned(), source })?;
+    FirmwareImage::parse(&bytes)
+        .and_then(|_| verify_checksums(&bytes))
+        .map_err(|err| FlashCommandError::Bmic(BmicError::Image(err)))?;
+    Ok(bytes)
+}
+
+/// Writes the image to the bank the firmware does not run from. The image is validated before touching the device.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flash<T: BmicTransport>(
     transport: &mut T,
     image: &Path,
     ila: IlaPolicy,
+    embedded: EmbeddedPolicy,
     out: &mut impl Write,
 ) -> Result<(), FlashCommandError> {
-    let bytes = fs::read(image).map_err(|source| FlashCommandError::Read { path: image.to_owned(), source })?;
+    let bytes = read_and_validate_image(image)?;
+    flash_bytes(transport, image, &bytes, ila, embedded, out)
+}
+
+fn flash_bytes<T: BmicTransport>(
+    transport: &mut T,
+    image: &Path,
+    bytes: &[u8],
+    ila: IlaPolicy,
+    embedded: EmbeddedPolicy,
+    out: &mut impl Write,
+) -> Result<(), FlashCommandError> {
+    bmic::verify_controller(transport, embedded)?;
     let running = bmic::detect_active_bank(transport)?;
     let (target, range) = (running.other(), running.other().written_range());
     let last = range.end - 1;
@@ -98,7 +133,7 @@ pub(crate) fn flash<T: BmicTransport>(
         IlaPolicy::Keep => "preserved, mismatching bootblock will be rejected",
         IlaPolicy::AllowChange => "MAY BE OVERWRITTEN, no backup copy exists",
     };
-    let digest = hex(&sha256(&bytes));
+    let digest = hex(&sha256(bytes));
     let plan = [
         format!("Image:         {image:?}, {} B, SHA-256 {digest}", bytes.len()),
         format!("Running bank:  {running}"),
@@ -108,7 +143,7 @@ pub(crate) fn flash<T: BmicTransport>(
     ];
     print(out, &plan.join("\n"))?;
 
-    let report = bmic::flash_inactive_bank(transport, &bytes, ila)?;
+    let report = bmic::flash_inactive_bank(transport, bytes, ila)?;
     let (before, after) = (report.active_bank_before, report.active_bank_after);
     print(
         out,
@@ -165,7 +200,7 @@ mod tests {
 
     use super::{FlashCommandError, dump, flash};
     use crate::bmic::mock::{MockBmicDevice, image};
-    use crate::bmic::{Bank, BmicError, IlaPolicy};
+    use crate::bmic::{Bank, BmicError, ControllerInquiry, EmbeddedPolicy, IlaPolicy};
 
     /// A directory of one test, removed with it.
     struct Workdir(PathBuf);
@@ -241,10 +276,10 @@ mod tests {
         fs::write(&path, image()).unwrap();
         let mut device = MockBmicDevice::new(Bank::Second);
         let mut out = Vec::new();
-        flash(&mut device, &path, IlaPolicy::Keep, &mut out).unwrap();
+        flash(&mut device, &path, IlaPolicy::Keep, EmbeddedPolicy::Refuse, &mut out).unwrap();
+        let digest = super::hex(&pm8011_image::sha256(&image()));
         let expected = format!(
-            "Image:         {path:?}, 4194304 B, SHA-256 \
-             a2f53747f16d7508e99ce95d310c0cd3115d28b0714bb34aba94cd0278f70352\n\
+            "Image:         {path:?}, 4194304 B, SHA-256 {digest}\n\
              Running bank:  2\nWriting:       bank 1, 0x010000..0x38ffff\n\
              ILA bootblock: preserved, mismatching bootblock will be rejected\n\
              Do not interrupt or power off until complete (up to 3 minutes)\n\
@@ -254,10 +289,53 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_image_gets_no_command() {
+    fn an_absent_or_invalid_image_gets_no_command() {
         let mut device = MockBmicDevice::new(Bank::First);
-        let error = flash(&mut device, Path::new("/nonexistent"), IlaPolicy::Keep, &mut Vec::new()).unwrap_err();
+        let error =
+            flash(&mut device, Path::new("/nonexistent"), IlaPolicy::Keep, EmbeddedPolicy::Refuse, &mut Vec::new())
+                .unwrap_err();
         assert!(matches!(error, FlashCommandError::Read { .. }), "{error}");
         assert!(device.commands.is_empty());
+
+        let dir = Workdir::new("invalid-image");
+        let bad = dir.0.join("bad.bin");
+        fs::write(&bad, b"not a firmware image").unwrap();
+        let mut out = Vec::new();
+        let error = flash(&mut device, &bad, IlaPolicy::Keep, EmbeddedPolicy::Refuse, &mut out).unwrap_err();
+        assert!(matches!(error, FlashCommandError::Bmic(BmicError::Image(_))), "{error}");
+        assert!(device.commands.is_empty() && out.is_empty());
+    }
+
+    #[test]
+    fn embedded_p410i_and_foreign_sg_devices_are_refused_before_writes() {
+        let dir = Workdir::new("embedded");
+        let path = dir.0.join("image.bin");
+        fs::write(&path, image()).unwrap();
+
+        let mut foreign = MockBmicDevice::new(Bank::First);
+        foreign.inquiry = Some(ControllerInquiry { vendor: "DELL".to_owned(), product: "PERC H710".to_owned() });
+        let err = flash(&mut foreign, &path, IlaPolicy::Keep, EmbeddedPolicy::Refuse, &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, FlashCommandError::Bmic(BmicError::NotSmartArray { .. })), "{err}");
+        assert!(foreign.commands.is_empty());
+
+        let mut p410i = MockBmicDevice::new(Bank::First);
+        p410i.inquiry = Some(ControllerInquiry { vendor: "HP".to_owned(), product: "P410i".to_owned() });
+        let err = flash(&mut p410i, &path, IlaPolicy::Keep, EmbeddedPolicy::Refuse, &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, FlashCommandError::Bmic(BmicError::EmbeddedController { .. })), "{err}");
+        assert!(p410i.commands.is_empty());
+
+        flash(&mut p410i, &path, IlaPolicy::Keep, EmbeddedPolicy::Allow, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn bmic_dump_accepts_factory_unset_selector_ff_or_00() {
+        for sel in [0x00_u8, 0xff_u8] {
+            let dir = Workdir::new(&format!("dump-unset-{sel}"));
+            let path = dir.0.join("dump.bin");
+            let mut device = MockBmicDevice::new(Bank::First);
+            device.flash[0x40_0000] = sel;
+            dump(&mut device, &path, &mut Vec::new()).unwrap();
+            assert_eq!(fs::read(&path).unwrap().len(), 8 * 1024 * 1024);
+        }
     }
 }

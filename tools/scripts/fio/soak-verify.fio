@@ -1,0 +1,33 @@
+# Long check of data integrity under a mixed load. DESTROYS THE DATA on FILENAME.
+# Run it with tools/scripts/verify-disk.sh, which checks the disk first and sets:
+#   FILENAME  the disk
+#   RUNTIME   seconds, 1800 by default
+#   SEED      another number for every run, see quick-verify.fio
+# verify_backlog reads every 1024 written blocks back during the run. The reads of the mix are load only: fio does not
+# compare them. The two jobs run together, each in its half of the disk.
+
+[global]
+filename=${FILENAME}
+ioengine=libaio
+direct=1
+rw=randrw
+iodepth=32
+verify=crc32c
+verify_backlog=1024
+verify_fatal=1
+verify_dump=1
+verify_state_save=0
+randseed=${SEED}
+exitall_on_error=1
+time_based
+runtime=${RUNTIME}
+
+[soak-4k]
+bs=4k
+offset=0%
+size=50%
+
+[soak-128k]
+bs=128k
+offset=50%
+size=50%

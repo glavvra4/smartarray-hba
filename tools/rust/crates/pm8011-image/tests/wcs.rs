@@ -1,6 +1,6 @@
 //! The extraction of the WCS, on a synthetic ELF file: the words of the vendor stay out of the repository.
 
-use pm8011_image::{AsicRevision, ElfDefect, Error, extract_wcs_from_aap2_elf};
+use pm8011_image::{AsicRevision, ElfDefect, Error, WcsDefect, extract_wcs_from_aap2_elf};
 
 #[path = "common/aap2.rs"]
 mod aap2;
@@ -46,6 +46,27 @@ fn a_file_that_is_no_elf32_le_for_mips_is_refused() {
         // Only the error here and below: a failure would print all the words.
         assert_eq!(extract_wcs_from_aap2_elf(&elf).err(), Some(Error::BadElf { defect }), "{case}");
     }
+}
+
+#[test]
+fn words_that_are_no_program_are_refused() {
+    let with = |words: &dyn Fn(u32) -> u32| {
+        let mut elf = aap2::elf();
+        for (index, word) in elf[0xa00..0x1200].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *word = words(index as u32).to_le_bytes();
+        }
+        extract_wcs_from_aap2_elf(&elf).err()
+    };
+    let refused = |defect| Some(Error::BadWcsContents { revision: AsicRevision::RevC, vma: 0x9c87_1800, defect });
+    assert_eq!(with(&|_| 0), refused(WcsDefect::Filler { word: 0 }));
+    assert_eq!(with(&|_| u32::MAX), refused(WcsDefect::Filler { word: u32::MAX }));
+    assert_eq!(with(&|index| 1 + index % 7), refused(WcsDefect::FewWords { distinct: 7 }));
+    assert_eq!(with(&|index| 1 + index % 8), None);
+    // 0 + 1 + … + 510 is 130305; the last word takes it off.
+    assert_eq!(
+        with(&|index| if index == 511 { 130_305_u32.wrapping_neg() } else { index }),
+        refused(WcsDefect::ZeroSum)
+    );
 }
 
 #[test]

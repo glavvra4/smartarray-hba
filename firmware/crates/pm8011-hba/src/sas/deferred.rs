@@ -85,10 +85,17 @@ impl<S: SasSetup> Transport for DeferredTransport<S> {
         }
     }
 
-    fn reset(&mut self) -> Result<(), DmaError> {
+    fn take_phy_events(&mut self) -> u16 {
+        match self {
+            Self::Missing | Self::Waiting(_) => 0,
+            Self::Running(transport) => transport.take_phy_events(),
+        }
+    }
+
+    fn reset(&mut self, now_ms: u64) -> Result<(), DmaError> {
         match self {
             Self::Missing | Self::Waiting(_) => Ok(()),
-            Self::Running(transport) => transport.reset(),
+            Self::Running(transport) => transport.reset(now_ms),
         }
     }
 }

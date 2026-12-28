@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use pm8011_image::{
-    BankState, BootCfg, ByteOrder, CldKind, CpqLzhContainer, Error, FIRMWARE_SLOTS, FirmwareImage, PcieConfig,
-    SandmanHeader, SecondBankImage, verify_boot_cfg_slots, verify_slot_crc,
+    BankState, BootCfg, ByteOrder, CldKind, CpqLzhContainer, Error, FirmwareImage, PcieConfig, SandmanHeader,
+    SecondBankImage, SlotLayout, verify_slot_crc,
 };
 
 /// The GSM queue the host puts its commands into.
@@ -20,6 +20,7 @@ pub(crate) struct Summary<'i, 'a> {
     pub(crate) header: &'i SandmanHeader,
     pub(crate) tail_header: Option<&'i SandmanHeader>,
     pub(crate) boot_cfg: &'i BootCfg<'a>,
+    pub(crate) layout: SlotLayout,
     pub(crate) option_rom: &'a [u8],
     pub(crate) containers: &'i [CpqLzhContainer<'a>],
 }
@@ -33,6 +34,7 @@ impl<'i, 'a> Summary<'i, 'a> {
             header,
             tail_header: Some(tail_header),
             boot_cfg: image.boot_cfg(),
+            layout: SlotLayout::of_image(bytes),
             option_rom: image.option_rom_bytes(),
             containers: image.containers(),
         }
@@ -45,6 +47,7 @@ impl<'i, 'a> Summary<'i, 'a> {
             header: bank.header(),
             tail_header: bank.tail_header(),
             boot_cfg: bank.boot_cfg(),
+            layout: SlotLayout::of_image(bytes),
             option_rom: bank.option_rom_bytes(),
             containers: bank.containers(),
         }
@@ -63,14 +66,14 @@ impl<'i, 'a> Summary<'i, 'a> {
     /// Returns the text about the CRC-32 of all slots.
     pub(crate) fn slot_crcs(&self) -> Result<String, Error> {
         let mut damaged = Vec::new();
-        for slot in &FIRMWARE_SLOTS {
+        for slot in self.layout.slots() {
             let crc = verify_slot_crc(self.bytes, slot)?;
             if crc.stored != crc.actual {
                 damaged.push(slot.name);
             }
         }
         if damaged.is_empty() {
-            Ok(format!("valid for all slots ({})", FIRMWARE_SLOTS.len()))
+            Ok(format!("valid for all slots ({})", self.layout.slots().len()))
         } else {
             Ok(format!("MISMATCH: {}", damaged.join(", ")))
         }
@@ -92,10 +95,11 @@ pub(crate) fn subsystem(pcie: &PcieConfig) -> String {
 }
 
 /// Returns a line about each table of `boot_cfg` apart from the PCIe one.
-pub(crate) fn boot_cfg_tables(boot_cfg: &BootCfg<'_>) -> [String; 4] {
+pub(crate) fn boot_cfg_tables(summary: &Summary<'_, '_>) -> [String; 4] {
+    let boot_cfg = summary.boot_cfg;
     [
         format!("  GSM        {}", gsm(boot_cfg)),
-        format!("  ILA slots  {}", slots(boot_cfg)),
+        format!("  ILA slots  {}", slots(summary)),
         format!("  initstring {}", initstring(boot_cfg)),
         format!("  CLD        {}", cld(boot_cfg)),
     ]
@@ -107,9 +111,9 @@ pub(crate) fn gsm(boot_cfg: &BootCfg<'_>) -> String {
     format!("queue {HOST_QUEUE}: depth {:#x}, {active} of {} rings active", depths[HOST_QUEUE], depths.len())
 }
 
-pub(crate) fn slots(boot_cfg: &BootCfg<'_>) -> String {
-    let records = boot_cfg.slots.map(|slot| format!("{:#010x}+{:#x}", slot.flash_addr, slot.size)).join(", ");
-    match verify_boot_cfg_slots(&boot_cfg.slots) {
+pub(crate) fn slots(summary: &Summary<'_, '_>) -> String {
+    let records = summary.boot_cfg.slots.map(|slot| format!("{:#010x}+{:#x}", slot.flash_addr, slot.size)).join(", ");
+    match summary.layout.verify_boot_cfg() {
         Ok(()) => format!("{records} (aap1.mem, aap2.mem, firmware.stp)"),
         Err(error) => format!("{records} — MISMATCH: {error}"),
     }

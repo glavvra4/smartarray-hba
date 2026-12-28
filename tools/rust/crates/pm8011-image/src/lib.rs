@@ -26,16 +26,16 @@ pub use boot_cfg::{
     BootCfg, BootCfgSlot, ByteOrder, CldKind, CldTable, InboundAtuWindow, Initstring, InitstringDefect,
     OutboundAtuWindow, PcieConfig,
 };
-pub use builder::{build_hba_image, patch_ila_bootblock, replace_container};
+pub use builder::{HbaImage, ReplacedContainer, SlotUsage, build_hba_image, patch_ila_bootblock, replace_container};
 pub use cpq::{ContainerName, CpqLzhContainer};
 pub use dump::{Bank, BankSelector, BankState, ExtractedImage, FLASH_DUMP_SIZE, FlashDump};
 pub use elf::{IlaCore, IlaElfReport, ProgramSegment, build_mips_park_elf, validate_ila_elf};
-pub use error::{ElfDefect, Error, SegmentDefect};
+pub use error::{ElfDefect, Error, SegmentDefect, WcsDefect};
 pub use image::{BOOTBLOCK_SIZE, CinfoEncoding, CinfoEntry, FirmwareImage, IMAGE_SIZE, SandmanHeader, SecondBankImage};
 pub use option_rom::{CodeType, OptionRomImage};
 pub use sha256::sha256;
 pub use slots::{
-    FIRMWARE_SLOTS, SlotCrcReport, SlotSpec, update_slot_crc, verify_boot_cfg_slots, verify_checksums, verify_slot_crc,
+    FIRMWARE_SLOTS, SlotCrcReport, SlotLayout, SlotSpec, update_slot_crc, verify_checksums, verify_slot_crc,
 };
 pub use wcs::{AsicRevision, WCS_BYTES, WCS_WORDS, WcsSet, WcsTable, extract_wcs_from_aap2_elf};
 

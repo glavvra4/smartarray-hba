@@ -1,10 +1,12 @@
 //! The commands: the check of a submission entry and what the controller does for it.
 
+use core::mem;
+
 use pm8011_pac::spc::AsicRevision;
 use pm8011_proto::cfg::IdentifyData;
 use pm8011_proto::crc32::crc32_update;
 use pm8011_proto::flash::{FLASH_SIZE, FlashBank, FlashInfoData, FlashRwParams, FlashSwitchParams, SWITCH_MAGIC};
-use pm8011_proto::queue::{Direction, EchoParams, Opcode, Sqe, SqeFlags, StatusCode};
+use pm8011_proto::queue::{AsyncEventDetail, Direction, EchoParams, Opcode, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::sas::WCS_SIZE;
 
 use crate::bus::{HostBus, TableWord};
@@ -21,28 +23,93 @@ pub type Staging = Sector;
 
 const _: () = assert!(size_of::<Staging>() == STAGING_SIZE);
 
+/// The time between two steps of the heartbeat; the host expects at least one in a second.
+const HEARTBEAT_MS: u64 = 500;
+/// The queue pair that takes `ASYNC_EVENT`.
+pub(crate) const EVENT_QUEUE: u8 = 0;
+
+/// The heartbeat of the table.
+#[derive(Debug, Default)]
+pub(crate) struct Pulse {
+    count: u32,
+    last_ms: u64,
+}
+
+impl Pulse {
+    /// Shows the host that the firmware runs, and returns the time.
+    pub(crate) fn beat(&mut self, bus: &mut impl HostBus) -> u64 {
+        let now = bus.now_ms();
+        if now.saturating_sub(self.last_ms) >= HEARTBEAT_MS {
+            self.last_ms = now;
+            self.count = self.count.wrapping_add(1);
+            bus.write_table_word(TableWord::Heartbeat, self.count);
+        }
+        now
+    }
+}
+
+/// What has happened at the PHYs and the command `ASYNC_EVENT` that waits for it.
+#[derive(Debug, Default)]
+pub(crate) struct AsyncEvents {
+    /// The tag of the command; its queue is [`EVENT_QUEUE`].
+    waiting: Option<u32>,
+    /// The PHYs that have changed since the last completion, one bit for each.
+    phys: u16,
+}
+
+impl AsyncEvents {
+    /// Adds the PHYs to the ones that have changed.
+    pub(crate) const fn add(&mut self, phys: u16) {
+        self.phys |= phys;
+    }
+
+    /// Forgets the command that waits, and keeps the changes for the next one.
+    pub(crate) const fn cancel(&mut self) {
+        self.waiting = None;
+    }
+
+    /// Returns the tag of the command that waits and its result once something has happened.
+    pub(crate) fn finish(&mut self) -> Option<(u32, TransportOutcome)> {
+        let tag = self.waiting?;
+        let outcome = self.take()?;
+        self.waiting = None;
+        Some((tag, outcome))
+    }
+
+    /// Returns the result with everything that has happened and forgets it, `None` when there is nothing.
+    fn take(&mut self) -> Option<TransportOutcome> {
+        let phy_mask = mem::take(&mut self.phys);
+        let detail = AsyncEventDetail { phy_mask, event_flags: AsyncEventDetail::EVENT_PHY_CHANGE };
+        (phy_mask != 0).then_some(TransportOutcome { status: StatusCode::Ok, residual: 0, detail: detail.to_raw() })
+    }
+}
+
 /// What executes the commands: the hardware, the transport, the flash and the memory for the data.
 pub(crate) struct Controller<'a, H, T, F> {
     pub(crate) bus: H,
     pub(crate) identity: Identity,
     pub(crate) transport: T,
     pub(crate) flash: BankedFlash<F>,
+    pub(crate) pulse: Pulse,
+    pub(crate) events: AsyncEvents,
     staging: &'a mut Staging,
 }
 
 impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         bus: H,
         transport: T,
         flash: BankedFlash<F>,
         identity: Identity,
         staging: &'a mut Staging,
     ) -> Self {
-        Self { bus, identity, transport, flash, staging }
+        let (pulse, events) = (Pulse::default(), AsyncEvents::default());
+        Self { bus, identity, transport, flash, pulse, events, staging }
     }
 
     /// Executes a command of the controller to its end or starts one of the transport; `timeout_ms` is its limit of
-    /// time, 0 for none. Returns `None` for a command that the transport will report.
+    /// time, 0 for none. Returns `None` for a command that the transport will report and for an `ASYNC_EVENT` that
+    /// waits, which has no limit of time.
     pub(crate) fn execute(&mut self, queue: u8, sqe: &Sqe, timeout_ms: u32) -> Option<TransportOutcome> {
         let Some(opcode) = Opcode::from_raw(sqe.opcode) else {
             return Some(TransportOutcome::from_status(StatusCode::InvalidOpcode));
@@ -55,6 +122,7 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
             Opcode::IdentifyController => self.identify(sqe),
             Opcode::EchoDma => self.echo(sqe, timeout_ms),
             Opcode::LoadWcs => self.load_wcs(sqe),
+            Opcode::AsyncEvent => return self.await_event(queue, sqe),
             Opcode::FlashInfo => self.flash_info(sqe),
             Opcode::FlashRead => self.flash_read(sqe),
             Opcode::FlashWriteSector => self.flash_write_sector(sqe),
@@ -135,6 +203,21 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
         Ok(wcs.crc32())
     }
 
+    /// Reports what has happened at the PHYs, or keeps the command until something happens. Only one can wait.
+    fn await_event(&mut self, queue: u8, sqe: &Sqe) -> Option<TransportOutcome> {
+        if queue != EVENT_QUEUE || *sqe != bare(sqe, Direction::None) {
+            return Some(INVALID_PARAM);
+        }
+        if self.events.waiting.is_some() {
+            return Some(TransportOutcome::from_status(StatusCode::Busy));
+        }
+        let outcome = self.events.take();
+        if outcome.is_none() {
+            self.events.waiting = Some(sqe.tag);
+        }
+        outcome
+    }
+
     /// Writes the [`FlashInfoData`] to the host.
     fn flash_info(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
         self.check_direct(sqe, Direction::FromDevice, FlashInfoData::SIZE as u32, [0; 32])?;
@@ -161,7 +244,10 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
         let offset = FlashRwParams::from_bytes(&sqe.cmd).offset;
         self.check_direct(sqe, Direction::ToDevice, STAGING_SIZE as u32, rw_params(offset))?;
         self.bus.dma_read_host(sqe.sgl_addr, self.staging)?;
-        self.flash.write_sector(offset, self.staging)?;
+        let Self { bus, flash, pulse, staging, .. } = self;
+        flash.write_sector(offset, staging, &mut || {
+            pulse.beat(bus);
+        })?;
         Ok(0)
     }
 
@@ -177,7 +263,10 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
 
     /// Writes the selector when the bank has a valid image. It moves no data to or from the host.
     pub(crate) fn select_bank(&mut self, target: FlashBank) -> Result<(), FlashError> {
-        self.flash.switch_bank(target, self.staging)
+        let Self { bus, flash, pulse, staging, .. } = self;
+        flash.switch_bank(target, staging, &mut || {
+            pulse.beat(bus);
+        })
     }
 
     /// Checks a command with one direct buffer of `length` bytes and the parameters `cmd`: every other field is 0.

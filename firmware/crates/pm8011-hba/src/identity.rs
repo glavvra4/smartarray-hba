@@ -1,5 +1,6 @@
 //! What the controller tells the host about itself: the firmware half of the `CfgTable` and the `IDENTIFY` data.
 
+use pm8011_pac::pcie::MSI_WINDOW;
 use pm8011_proto::board::{BoardId, PCI_DEVICE, PCI_VENDOR};
 use pm8011_proto::cfg::{Capabilities, CfgTable, FwVersion, IdentifyData, SIGNATURE};
 use pm8011_proto::log::{DEFAULT_LOG_OFFSET, DEFAULT_LOG_SIZE};
@@ -21,19 +22,34 @@ const MAX_PHYS: u16 = 8;
 
 const _: () = assert!(MAX_QUEUE_PAIRS as u32 * (MAX_DEPTH as u32 - 1) <= 1024);
 
+/// The ranges of the address space of the DMA engine, start and end, that are not memory of the host: the outbound
+/// windows of the PCIe core and the window whose writes become interrupts.
+const RESERVED_WINDOWS: [(u64, u64); 4] = [
+    (0x100_0000_0000, 0x104_0000_0000),
+    (0x140_0000_0000, 0x144_0000_0000),
+    (0x180_0000_0000, 0x184_0000_0000),
+    (MSI_WINDOW, MSI_WINDOW + 0x1_0000),
+];
+
 /// The end of the memory of the host that the controller can reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressLimit(u64);
 
 impl AddressLimit {
-    /// All addresses.
-    pub const NONE: Self = Self(u64::MAX);
+    /// The addresses of 64 bits.
+    pub const HOST_64_BIT: Self = Self(u64::MAX);
     /// The addresses of 32 bits.
     pub const BELOW_4_GIB: Self = Self(1 << 32);
 
-    /// Returns whether a range ends below the limit.
+    /// Returns whether a range ends below the limit and touches no window of the controller itself.
     pub fn reaches(self, host_addr: u64, length: u64) -> bool {
-        host_addr.checked_add(length).is_some_and(|end| end <= self.0)
+        let Some(end) = host_addr.checked_add(length) else { return false };
+        for (window_start, window_end) in RESERVED_WINDOWS {
+            if host_addr < window_end && window_start < end {
+                return false;
+            }
+        }
+        end <= self.0
     }
 }
 
@@ -117,7 +133,7 @@ impl Identity {
     /// Without [`Capabilities::DMA_64BIT`] the host has promised to stay below 4 GiB.
     pub const fn address_limit(&self) -> AddressLimit {
         let is_64_bit = self.capabilities.contains(Capabilities::DMA_64BIT);
-        if is_64_bit { AddressLimit::NONE } else { AddressLimit::BELOW_4_GIB }
+        if is_64_bit { AddressLimit::HOST_64_BIT } else { AddressLimit::BELOW_4_GIB }
     }
 
     /// Returns whether the controller can reach a range in the memory of the host.
@@ -141,4 +157,40 @@ fn padded(text: &str) -> [u8; 32] {
         *byte = value;
     }
     field
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AddressLimit;
+
+    #[test]
+    fn the_memory_of_the_host_is_all_that_no_window_takes() {
+        for (host_addr, length, is_reached) in [
+            (0x1_0000_0000, 0x1000, true),
+            (0x7f_ffff_0000, 0x1_0000, true),
+            // Up to the first byte of a window and from the first byte behind it.
+            (0x1bf_ffff_f000, 0x1000, true),
+            (0x1bf_ffff_f000, 0x1001, false),
+            (0x1c0_0000_ffff, 1, false),
+            (0x1c0_0001_0000, 0x1000, true),
+            (0xff_ffff_f000, 0x1000, true),
+            (0xff_ffff_f000, 0x2000, false),
+            (0x103_ffff_ffff, 1, false),
+            (0x104_0000_0000, 0x1000, true),
+            (0x140_0000_0000, 0x1000, false),
+            (0x180_0000_0000, 0x1000, false),
+            // A range around a whole window.
+            (0x1b0_0000_0000, 0x20_0000_0000, false),
+            // The end does not fit into 64 bits.
+            (u64::MAX - 0xfff, 0x1000, false),
+        ] {
+            assert_eq!(AddressLimit::HOST_64_BIT.reaches(host_addr, length), is_reached, "{host_addr:#x} {length:#x}");
+        }
+    }
+
+    #[test]
+    fn a_host_without_64_bits_stays_below_4_gib() {
+        assert!(AddressLimit::BELOW_4_GIB.reaches(0xffff_f000, 0x1000));
+        assert!(!AddressLimit::BELOW_4_GIB.reaches(0xffff_f000, 0x1001));
+    }
 }

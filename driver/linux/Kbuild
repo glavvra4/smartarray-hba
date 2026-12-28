@@ -5,4 +5,8 @@ obj-m := pm8011_hba.o
 pm8011_hba-y := pm8011_main.o pm8011_cdev.o pm8011_scsi.o pm8011_satl.o
 
 # The inline functions of the kernel headers have unused parameters, so -Wextra needs the exception.
-ccflags-y := -Wall -Wextra -Werror -Wno-unused-parameter
+# Strict -Werror is opt-in (make WERROR=1 modules) so DKMS builds stay resilient on newer kernels.
+ccflags-y := -Wall -Wextra -Wno-unused-parameter
+ifeq ($(WERROR),1)
+ccflags-y += -Werror
+endif

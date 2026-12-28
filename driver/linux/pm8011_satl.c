@@ -1071,10 +1071,16 @@ static u32 emulate_request_sense(const u8 *cdb, u8 *resp)
 	return min_len(none.sense_len, cdb[4]);
 }
 
-static u32 emulate_read_capacity_10(const struct pm8011_ata_ident *ident, u8 *resp)
+static u32 emulate_read_capacity_10(const struct pm8011_ata_ident *ident, const u8 *cdb, u8 *resp,
+				    struct pm8011_satl_reply *reply)
 {
 	u64 last = ident->sectors - 1;
 
+	/* Reserved bits in byte 1 and 8 (other than PMI), or nonzero LBA when PMI=0, are invalid per SBC. */
+	if (cdb[1] || (cdb[8] & ~0x01) || (!(cdb[8] & 0x01) && get_be32_at(&cdb[2]))) {
+		refuse(reply, ASC_INVALID_FIELD_IN_CDB);
+		return 0;
+	}
 	/* All ones send the host to READ CAPACITY(16). */
 	put_be32_at(&resp[0], last > 0xffffffff ? 0xffffffff : (u32)last);
 	put_be32_at(&resp[4], ident->sector_size);
@@ -1183,7 +1189,7 @@ u32 pm8011_satl_emulate(const struct pm8011_ata_ident *ident, const struct pm801
 	case SCSI_MODE_SENSE_10:
 		return emulate_mode_sense(ident, cdb, resp, reply);
 	case SCSI_READ_CAPACITY_10:
-		return emulate_read_capacity_10(ident, resp);
+		return emulate_read_capacity_10(ident, cdb, resp, reply);
 	case SCSI_SERVICE_ACTION_IN_16:
 		return emulate_read_capacity_16(ident, cdb, resp, reply);
 	case SCSI_REPORT_LUNS:

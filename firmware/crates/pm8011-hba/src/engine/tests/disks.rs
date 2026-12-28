@@ -2,7 +2,6 @@
 
 extern crate std;
 
-use core::fmt;
 use std::boxed::Box;
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, VecDeque};
@@ -11,6 +10,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_pac::sas::PhyId;
 use pm8011_pac::spc::AsicRevision;
 use pm8011_proto::crc32::crc32;
@@ -18,7 +18,7 @@ use pm8011_proto::queue::{Cqe, Direction, SglEntry, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::regs::FwState;
 use pm8011_proto::sas::{LinkRate, SmpExecCmd, SspExecCmd, SspTmfCmd, StpExecCmd, WCS_SIZE};
 
-use super::{DESTINATION, Event, READY, Rig, SOURCE, cq_addr, echo, identify, identity, nop};
+use super::{DESTINATION, Event, READY, Rig, SOURCE, async_event, cq_addr, echo, identify, identity, nop};
 use crate::bus::TableWord;
 use crate::identity::Identity;
 use crate::sas::deferred::{DeferredTransport, SasSetup};
@@ -239,8 +239,8 @@ impl SasHw for MockSasHw {
         (self.chip().commands[&index][1] & 0x3) as u8
     }
 
-    fn log_event(&mut self, line: fmt::Arguments<'_>) {
-        self.chip().lines.push(std::format!("{line}"));
+    fn log_event(&mut self, line: &mut LineBuf) {
+        self.chip().lines.push(String::from(line.as_str()));
     }
 }
 
@@ -554,9 +554,8 @@ fn an_aborted_task_is_completed_before_the_function() {
     assert_eq!(disks.last_sent().1[..8], expected);
     disks.chip.borrow_mut().transfers.clear();
     disks.answer(1, 2, 2, &ssp_response(1, 0, [0, 0, 0, 0]));
-    // The entries are taken back while the PHY moves no data; the first one belongs to the answer.
-    let expected =
-        [Transfers::Take(2), Transfers::Pause(1), Transfers::Take(1), Transfers::Take(2), Transfers::Resume(1)];
+    // The entry of the aborted task is taken back while the PHY moves no data; the first one belongs to the answer.
+    let expected = [Transfers::Take(2), Transfers::Pause(1), Transfers::Take(1), Transfers::Resume(1)];
     assert_eq!(disks.chip.borrow().transfers, expected);
     assert_eq!(disks.result(), (2, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x22, StatusCode::Ok, 0, 0));
@@ -671,6 +670,44 @@ fn the_log_of_the_disk_tells_which_queued_command_has_failed() {
     assert_eq!(disks.chip.borrow().recovery, [true, false]);
     disks.submit(&read_queued(6, 0));
     assert_eq!(disks.last_sent().1[1], 0x0003_0008);
+}
+
+/// Returns a SATA disk with two queued commands, whose error names the second one, and with the log about it.
+fn recovering() -> Disks {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 2));
+    disks.submit(&read_queued(5, 2));
+    disks.chip.borrow_mut().transfers.clear();
+    disks.chip.borrow_mut().transferred = 0x200;
+    disks.answer(0, 1, 0x100, &DEVICE_BITS);
+    disks.chip.borrow_mut().log[..4].copy_from_slice(&[5, 0, 0x41, 0x40]);
+    disks.chip.borrow_mut().log[511] = 0x7a;
+    // A second look at the entry of the failed command would find another count.
+    disks.chip.borrow_mut().transferred = 0;
+    disks
+}
+
+#[test]
+fn the_entry_of_the_failed_command_is_taken_back_once() {
+    let mut disks = recovering();
+    disks.answer(0, 2, 0x200, &[]);
+    let expected =
+        [Transfers::Take(1), Transfers::Take(2), Transfers::Pause(0), Transfers::Take(0), Transfers::Resume(0)];
+    assert_eq!(disks.chip.borrow().transfers, expected);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xe00, 0x0014_4041));
+}
+
+#[test]
+fn a_recovery_whose_data_does_not_stop_is_logged_as_failed() {
+    let mut disks = recovering();
+    disks.chip.borrow_mut().pause_result = false;
+    disks.answer(0, 2, 0x200, &[]);
+    let expected =
+        ["IMQ: AtaError phy=0 detail=0x100", "NCQ recovery phy=0 start", "NCQ recovery phy=0 fail", "PHY 0: reset"];
+    assert_eq!(disks.chip.borrow().lines[4..], expected);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xe00, 0x0014_4041));
 }
 
 #[test]
@@ -972,6 +1009,96 @@ fn a_reset_drops_the_commands_and_waits_for_their_transfers() {
     disks.answer(0, 0, 0x200, &[]);
     // The first completion after the reset is the one of the next command.
     assert_eq!(disks.rig.execute(&nop(7)), Cqe { tag: 7, sq_head: 1, status: 0x0001, residual: 0, detail: 0 });
+}
+
+#[test]
+fn a_reset_drops_the_disks_that_no_command_uses() {
+    let mut disks = Disks::attached();
+    // The host leaves without a look at the log of an error.
+    disks.submit(&read_queued(3, 0));
+    disks.answer(0, 0, 0x100, &DEVICE_BITS);
+    assert_eq!(disks.result().1, StatusCode::DeviceError);
+    let starts = disks.chip.borrow().starts.len();
+    {
+        let mut chip = disks.chip.borrow_mut();
+        chip.frames.insert(0x47_8000, (false, DEVICE_BITS.to_vec()));
+        chip.events.push_back([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
+        chip.slots.insert(SLOT, StuckSlot { space: 2, iost: IostTag::from_raw(0) });
+        chip.events.push_back([6 << 1, SLOT, 1, 0]);
+    }
+    disks.rig.soft_reset();
+    {
+        let chip = disks.chip.borrow();
+        assert!(chip.devices.is_empty() && chip.events.is_empty() && chip.frames.is_empty());
+        assert_eq!((&chip.starts[starts..], &chip.freed[..]), (&[(0, 3), (1, 3)][..], &[(SLOT, 2)][..]));
+    }
+
+    disks.rig.configure();
+    assert_eq!(disks.phy_info(0)[1], 1);
+    disks.attach_sata();
+    let mut read_log = identify_device();
+    (read_log.cmd[2], read_log.cmd[4]) = (0x2f, 0x10);
+    disks.submit(&read_log);
+    assert_eq!(disks.last_sent().1[0], 0xb002_0200, "the error of the last host is over");
+}
+
+#[test]
+fn a_reset_asks_again_for_a_first_frame_that_it_drops() {
+    let mut disks = Disks::with_limit(0);
+    disks.chip.borrow_mut().links[0] = Some(LinkRate::Gen2);
+    disks.chip.borrow_mut().frames.insert(0x47_8000, (false, SIGNATURE.to_vec()));
+    disks.chip.borrow_mut().events.push_back([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
+    disks.rig.soft_reset();
+    assert_eq!(disks.chip.borrow().starts[8..], [(0, 3)]);
+}
+
+#[test]
+fn the_time_for_a_link_after_a_reset_starts_with_the_reset() {
+    let mut disks = Disks::attached();
+    let starts = |disks: &Disks| disks.chip.borrow().starts.iter().filter(|(phy, _)| *phy == 0).count();
+    // No round of the engine has seen this time before the reset.
+    disks.rig.bus().now_ms += 5000;
+    disks.rig.soft_reset();
+    assert_eq!(starts(&disks), 2);
+    disks.rig.configure();
+    disks.pass(1999);
+    assert_eq!(starts(&disks), 2);
+    disks.pass(1);
+    assert_eq!(starts(&disks), 3);
+}
+
+#[test]
+fn the_host_is_told_of_every_change_of_a_phy() {
+    let mut disks = Disks::with_limit(0);
+    disks.submit(&async_event(1));
+    disks.attach_sata();
+    assert_eq!(disks.result(), (1, StatusCode::Ok, 0, 0x0001_0001));
+
+    disks.submit(&async_event(2));
+    disks.chip.borrow_mut().links[3] = Some(LinkRate::Gen2);
+    disks.pass(1);
+    assert_eq!(disks.result(), (2, StatusCode::Ok, 0, 0x0001_0008));
+
+    disks.submit(&async_event(3));
+    disks.chip.borrow_mut().links[0] = None;
+    disks.chip.borrow_mut().lost[0] = true;
+    disks.pass(1);
+    assert_eq!(disks.result(), (3, StatusCode::Ok, 0, 0x0001_0001));
+
+    disks.submit(&async_event(4));
+    assert_eq!(disks.status_after_poll(&phy_control(1, 3)), StatusCode::Ok);
+    assert_eq!(disks.result(), (4, StatusCode::Ok, 0, 0x0001_0002));
+}
+
+#[test]
+fn a_new_try_for_a_link_is_no_event() {
+    let mut disks = Disks::with_limit(0);
+    disks.submit(&async_event(1));
+    disks.pass(1);
+    disks.rig.bus().take_log();
+    disks.pass(2000);
+    assert_eq!(disks.chip.borrow().starts.len(), 16);
+    assert_eq!(disks.rig.bus().log, [Event::Table(TableWord::Heartbeat, 1)]);
 }
 
 #[test]

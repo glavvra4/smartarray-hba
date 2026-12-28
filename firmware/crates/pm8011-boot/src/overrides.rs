@@ -4,8 +4,6 @@
 //! stride of the repeats as a big-endian `u16`, two unused bytes, then pairs of a big-endian address and value. The ILA
 //! applies the records of one key at a time (`0xbfc0c26c`).
 
-use core::iter;
-
 /// The first bytes of an `initstring`.
 pub const INITSTRING_MAGIC: [u8; 5] = [0x00, 0xa5, 0x5a, 0x96, 0x69];
 /// The offset of the table in the `initstring`.
@@ -31,44 +29,44 @@ pub struct RegisterWrite {
     pub value: u32,
 }
 
-/// Returns the writes of the records with a key, in the order of the table.
+/// Gives the writes of the records with a key to `apply`, in the order of the table.
 ///
 /// A table without the mark has none, and a record that is cut off ends the table.
-pub fn register_writes(table: &[u8], key: u8) -> impl Iterator<Item = RegisterWrite> {
-    records(table).filter(move |record| record[1] == key).flat_map(|record| {
-        let stride = word(&record[4..6]);
-        (0..=u32::from(record[2])).flat_map(move |repeat| {
-            record[RECORD_HEADER..].as_chunks::<8>().0.iter().map(move |pair| {
-                let address = word(&pair[..4]).wrapping_add(stride * repeat);
-                RegisterWrite { address, value: word(&pair[4..]) }
-            })
-        })
-    })
-}
-
-/// Returns the records, each with its header.
-fn records(table: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub fn for_each_register_write(table: &[u8], key: u8, apply: &mut dyn FnMut(RegisterWrite)) {
     let (place, mark) = MARK;
     let mut rest = if table.get(place) == Some(&mark) { table } else { &[] };
-    iter::from_fn(move || {
-        let length = usize::from(*rest.first()?) * 4;
-        if length < RECORD_HEADER {
-            return None;
-        }
-        let (record, tail) = rest.split_at_checked(length)?;
+    while let Some(length) = rest.first().map(|words| usize::from(*words) * 4)
+        && length >= RECORD_HEADER
+        && let Some((record, tail)) = rest.split_at_checked(length)
+        && let Some((header, pairs)) = record.split_first_chunk::<RECORD_HEADER>()
+    {
         rest = tail;
-        Some(record)
-    })
-}
-
-/// Reads a big-endian number of up to four bytes.
-fn word(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0, |word, byte| (word << 8) | u32::from(*byte))
+        if header[1] != key {
+            continue;
+        }
+        let stride = u32::from(u16::from_be_bytes([header[4], header[5]]));
+        for repeat in 0..=u32::from(header[2]) {
+            for [a0, a1, a2, a3, v0, v1, v2, v3] in pairs.as_chunks::<8>().0 {
+                let address = u32::from_be_bytes([*a0, *a1, *a2, *a3]).wrapping_add(stride * repeat);
+                apply(RegisterWrite { address, value: u32::from_be_bytes([*v0, *v1, *v2, *v3]) });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{KEY_DDR, RegisterWrite, register_writes};
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::{KEY_DDR, RegisterWrite, for_each_register_write};
+
+    fn register_writes(table: &[u8], key: u8) -> Vec<RegisterWrite> {
+        let mut writes = Vec::new();
+        for_each_register_write(table, key, &mut |write| writes.push(write));
+        writes
+    }
 
     /// The first and the last record of the stock flash and the end of the table.
     #[rustfmt::skip]
@@ -86,28 +84,29 @@ mod tests {
             RegisterWrite { address: 0xbf80_00c0, value: 0x0000_6e81 },
             RegisterWrite { address: 0xbf80_00cc, value: 0x0000_ee81 },
         ];
-        assert!(register_writes(&STOCK, KEY_DDR).eq(expected));
-        assert_eq!(register_writes(&STOCK, 0x01).count(), 0);
+        assert_eq!(register_writes(&STOCK, KEY_DDR), expected);
+        assert_eq!(register_writes(&STOCK, 0x01), []);
     }
 
     #[test]
     fn a_table_without_the_mark_has_no_writes() {
         let mut table = STOCK;
         table[3] = 0xff;
-        assert_eq!(register_writes(&table, KEY_DDR).count(), 0);
-        assert_eq!(register_writes(&[], KEY_DDR).count(), 0);
+        assert_eq!(register_writes(&table, KEY_DDR), []);
+        assert_eq!(register_writes(&[], KEY_DDR), []);
     }
 
     #[test]
     fn a_record_that_is_cut_off_is_not_applied() {
-        assert_eq!(register_writes(&STOCK[..31], KEY_DDR).count(), 0);
+        assert_eq!(register_writes(&STOCK[..31], KEY_DDR), []);
     }
 
     #[test]
     fn a_repeated_record_moves_by_its_stride() {
         // Three repeats, 0x100 apart.
         let table = [4, 7, 2, 0xa5, 0x01, 0x00, 0, 0, 0xbf, 0x81, 0x20, 0xb4, 0, 0, 0, 9];
-        let addresses = register_writes(&table, 7).map(|write| write.address);
-        assert!(addresses.eq([0xbf81_20b4, 0xbf81_21b4, 0xbf81_22b4]));
+        let expected =
+            [0xbf81_20b4, 0xbf81_21b4, 0xbf81_22b4].map(|address| RegisterWrite { address, value: 0x0000_0009 });
+        assert_eq!(register_writes(&table, 7), expected);
     }
 }

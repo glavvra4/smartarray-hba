@@ -48,14 +48,15 @@ enum pm8011_slot_state {
 
 /*
  * A command. The slot belongs to who has taken it with pm8011_slot_get(). While it is in flight, it belongs to the
- * lock of the queue, and then to the waiting caller, or to the completion of @scmd.
+ * lock of the queue, and then to the waiting caller, to the AEN worker, or to the completion of @scmd.
  */
 struct pm8011_cmd_slot {
 	u32 tag;			/* PM8011_TAG_NONE while the slot is free */
 	enum pm8011_slot_state state;	/* written under the lock of the queue */
+	bool is_aen;			/* asynchronous event request: completed on hba->aen_work */
 	int error;			/* the command has ended without the controller, @cqe is not valid */
 	struct pm8011_cqe cqe;
-	struct scsi_cmnd *scmd;		/* NULL: a caller waits for @completion */
+	struct scsi_cmnd *scmd;		/* NULL: a caller waits for @completion (or @is_aen is set) */
 	struct completion completion;
 	struct list_head done_node;
 	struct pm8011_slot_dma *dma;
@@ -122,6 +123,7 @@ struct pm8011_phy_state {
 	u64 sas_addr;
 	struct pm8011_ata_ident ident;	/* SATA */
 	atomic64_t ata_busy;		/* a SATA disk takes either queued commands or a single other one */
+	unsigned long want_unqueued_at;	/* jiffies when PM8011_ATA_WANT_UNQUEUED was set, to avoid stale lock */
 	atomic_t inflight;		/* SCSI commands the controller has */
 	atomic_t resetting;		/* resets that wait for the disk to come back: a rescan leaves the PHY alone */
 	atomic_t resets;		/* resets that have ended: a table of the PHYs from before one is out of date */
@@ -154,6 +156,7 @@ struct pm8011_hba {
 	int id;				/* the number in the names of the device and of the interrupts */
 	u32 dma_mask_bits;
 	struct pm8011_cfg_table table;	/* what the firmware offered at probe; LOAD_WCS changes the capabilities */
+	atomic64_t capabilities;	/* host-endian snapshot of table.capabilities, updated atomically on LOAD_WCS */
 	struct pm8011_queue_desc *queue_descs;
 	dma_addr_t queue_descs_dma;
 	struct dma_pool *slot_pool;
@@ -165,6 +168,12 @@ struct pm8011_hba {
 	atomic_t missed_irqs;		/* completions found by a timeout and not by an interrupt */
 	struct mutex admin_lock;	/* serializes the commands of the administrator */
 	struct pm8011_cdev *cdev;	/* pm8011_cdev.c */
+
+	/* Asynchronous Event Notification (protocol v1.2+, CAP_AEN) */
+	struct mutex aen_lock;		/* serializes arming and handling @aen_slot */
+	struct pm8011_cmd_slot *aen_slot;
+	struct work_struct aen_work;
+	atomic_t aen_events;		/* completed AEN notifications */
 
 	/* pm8011_scsi.c; NULL and zeros when the firmware has no SAS */
 	struct Scsi_Host *shost;
@@ -181,7 +190,7 @@ struct pm8011_hba {
 /* Whether the firmware has one of the capabilities */
 static inline bool pm8011_has_cap(const struct pm8011_hba *hba, u64 caps)
 {
-	return le64_to_cpu(hba->table.capabilities) & caps;
+	return (u64)atomic64_read(&hba->capabilities) & caps;
 }
 
 static inline bool pm8011_has_disks(const struct pm8011_hba *hba)
@@ -285,6 +294,9 @@ int pm8011_cmd_load_wcs(struct pm8011_hba *hba, const u8 *microcode, struct pm80
 /* Registers the SCSI host and waits for the links in the background; reports a failure. May sleep. */
 int pm8011_start_disks(struct pm8011_hba *hba);
 
+/* Arms a pending OP_ASYNC_EVENT on queue 0 when the firmware supports CAP_AEN. May sleep. */
+void pm8011_aen_arm(struct pm8011_hba *hba);
+
 /**
  * pm8011_reset_controller() - ends every command with -ECANCELED and starts the queues again
  * @hba: the controller, LIVE or FAULTED
@@ -359,6 +371,10 @@ void pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot);
 
 /* Compares the disks with what the PHYs report now, removes the lost ones and adds the new ones. May sleep. */
 int pm8011_scsi_rescan(struct pm8011_hba *hba);
+
+/* Synchronizes a PHY hard reset issued outside pm8011_scsi.c with rescan_phy(). */
+void pm8011_scsi_reset_begin(struct pm8011_hba *hba, u16 phy_id);
+void pm8011_scsi_reset_end(struct pm8011_hba *hba, u16 phy_id);
 
 /* Prints the table of the PHYs to a page of sysfs. May sleep. */
 ssize_t pm8011_scsi_show_phys(struct pm8011_hba *hba, char *buf);

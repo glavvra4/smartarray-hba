@@ -353,6 +353,7 @@ impl BarTransport for SysfsBarDevice {
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
+        fence(Ordering::SeqCst);
         self.bar.write32(offset as usize, value);
     }
 

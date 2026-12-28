@@ -5,7 +5,7 @@
 use std::io;
 use std::time::Duration;
 
-use super::{Bank, BmicTransport, Cdb, CommandFailure};
+use super::{Bank, BmicTransport, Cdb, CommandFailure, ControllerInquiry};
 use crate::sys::SgDirection;
 
 #[path = "../../../../tools/rust/crates/pm8011-image/tests/common/mod.rs"]
@@ -34,6 +34,7 @@ pub(crate) struct MockBmicDevice {
     /// Every command with the length of its data and the timeout in seconds.
     pub(crate) commands: Vec<(Cdb, usize, u64)>,
     pub(crate) is_paused: bool,
+    pub(crate) inquiry: Option<ControllerInquiry>,
     collected: Vec<u8>,
 }
 
@@ -54,6 +55,7 @@ impl MockBmicDevice {
             io_failing: Vec::new(),
             commands: Vec::new(),
             is_paused: false,
+            inquiry: None,
             collected: Vec::new(),
         }
     }
@@ -120,5 +122,9 @@ impl BmicTransport for MockBmicDevice {
             (opcode, data) => panic!("the command {opcode:#04x} with {data:?}"),
         }
         Ok(())
+    }
+
+    fn inquiry(&mut self) -> Result<Option<ControllerInquiry>, CommandFailure> {
+        Ok(self.inquiry.clone())
     }
 }

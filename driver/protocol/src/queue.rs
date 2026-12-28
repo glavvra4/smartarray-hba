@@ -24,6 +24,8 @@ pub enum Opcode {
     EchoDma = 0x0003,
     /// Loads the microcode of the SAS block and starts the PHYs.
     LoadWcs = 0x0004,
+    /// Hangs until something happens at a PHY and completes with an [`AsyncEventDetail`].
+    AsyncEvent = 0x0005,
     /// Reports the state and the error counters of a PHY (stage 3).
     PhyInfo = 0x0010,
     /// Enables, disables or resets a PHY (stage 3).
@@ -54,6 +56,7 @@ impl Opcode {
             0x0002 => Some(Self::IdentifyController),
             0x0003 => Some(Self::EchoDma),
             0x0004 => Some(Self::LoadWcs),
+            0x0005 => Some(Self::AsyncEvent),
             0x0010 => Some(Self::PhyInfo),
             0x0011 => Some(Self::PhyControl),
             0x0020 => Some(Self::StpExec),
@@ -282,7 +285,7 @@ wire_struct! {
         0x06 => status: u16,
         /// The number of bytes that were not transferred; for `ECHO_DMA` and `LOAD_WCS`, the CRC-32 of the data.
         0x08 => residual: u32,
-        /// The status of the device or the code of the hardware error.
+        /// The status of the device, the code of the hardware error or an [`AsyncEventDetail`].
         0x0c => detail: u32,
     }
 }
@@ -301,6 +304,32 @@ impl Cqe {
     /// Returns the result, `None` for a code the protocol does not have.
     pub const fn code(&self) -> Option<StatusCode> {
         StatusCode::from_raw(self.status >> 1)
+    }
+}
+
+/// What has happened, [`Cqe::detail`] of a completed [`Opcode::AsyncEvent`]. Bits 31:24 are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncEventDetail {
+    /// The PHYs it has happened at, a bit for each; bits 15:0.
+    pub phy_mask: u16,
+    /// [`AsyncEventDetail::EVENT_PHY_CHANGE`] and [`AsyncEventDetail::EVENT_BROADCAST`]; bits 23:16.
+    pub event_flags: u8,
+}
+
+impl AsyncEventDetail {
+    /// The bit of [`AsyncEventDetail::event_flags`]: `link_state` or `itct_handle` of the PHYs has changed.
+    pub const EVENT_PHY_CHANGE: u8 = 1 << 0;
+    /// The bit of [`AsyncEventDetail::event_flags`]: an expander behind the PHYs has sent BROADCAST.
+    pub const EVENT_BROADCAST: u8 = 1 << 1;
+
+    /// Returns the value of [`Cqe::detail`].
+    pub const fn to_raw(self) -> u32 {
+        self.phy_mask as u32 | ((self.event_flags as u32) << 16)
+    }
+
+    /// Splits the value of [`Cqe::detail`].
+    pub const fn from_raw(raw: u32) -> Self {
+        Self { phy_mask: raw as u16, event_flags: (raw >> 16) as u8 }
     }
 }
 
@@ -482,8 +511,8 @@ impl CqCursor {
 #[cfg(test)]
 mod tests {
     use super::{
-        CqCursor, Cqe, Direction, EchoParams, Opcode, PhaseBit, QueueDepth, RingError, RingState, SglEntry, Sqe,
-        SqeFlags, StatusCode,
+        AsyncEventDetail, CqCursor, Cqe, Direction, EchoParams, Opcode, PhaseBit, QueueDepth, RingError, RingState,
+        SglEntry, Sqe, SqeFlags, StatusCode,
     };
     use crate::wire::image;
 
@@ -555,8 +584,16 @@ mod tests {
     #[test]
     fn each_code_of_a_command_is_known_and_no_other() {
         let known = (0..=u16::MAX).filter(|raw| Opcode::from_raw(*raw).is_some_and(|opcode| opcode as u16 == *raw));
-        assert!(known.eq([1, 2, 3, 4, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0x33]));
-        assert_eq!((0..=u16::MAX).filter(|raw| Opcode::from_raw(*raw).is_some()).count(), 14);
+        assert!(known.eq([1, 2, 3, 4, 5, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0x33]));
+        assert_eq!((0..=u16::MAX).filter(|raw| Opcode::from_raw(*raw).is_some()).count(), 15);
+    }
+
+    #[test]
+    fn the_detail_of_an_event_has_the_phys_below_the_flags() {
+        let change = AsyncEventDetail { phy_mask: 0x8001, event_flags: AsyncEventDetail::EVENT_PHY_CHANGE };
+        assert_eq!((change.to_raw(), AsyncEventDetail::from_raw(0xff01_8001)), (0x0001_8001, change));
+        let broadcast = AsyncEventDetail { phy_mask: 0x0004, event_flags: AsyncEventDetail::EVENT_BROADCAST };
+        assert_eq!((broadcast.to_raw(), AsyncEventDetail::from_raw(0x0002_0004)), (0x0002_0004, broadcast));
     }
 
     #[test]

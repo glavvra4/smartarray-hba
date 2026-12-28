@@ -1,7 +1,7 @@
 //! The comparison of two images, or of the two banks of a dump, part by part.
 
 use pm8011_image::checksum::{ILA_REGION, crc32_bzip2};
-use pm8011_image::{BOOTBLOCK_SIZE, CpqLzhContainer, Error, FIRMWARE_SLOTS, sha256, verify_slot_crc};
+use pm8011_image::{BOOTBLOCK_SIZE, CpqLzhContainer, Error, sha256, verify_slot_crc};
 
 use crate::inspect::hex;
 use crate::summary::{self, Summary};
@@ -53,14 +53,15 @@ pub(crate) fn compare(a: &Summary<'_, '_>, b: &Summary<'_, '_>) -> Result<String
         cfg_a.pcie == cfg_b.pcie,
     );
     comparison.add("boot_cfg GSM", configs.map(summary::gsm), cfg_a.gsm_queue_depths == cfg_b.gsm_queue_depths);
-    comparison.add("boot_cfg ILA slots", configs.map(summary::slots), cfg_a.slots == cfg_b.slots);
+    comparison.add("boot_cfg ILA slots", sides.map(summary::slots), cfg_a.slots == cfg_b.slots);
     comparison.add("boot_cfg initstring", configs.map(summary::initstring), cfg_a.initstring == cfg_b.initstring);
     comparison.add("CLD", configs.map(summary::cld), cfg_a.cld == cfg_b.cld);
     comparison.add("Option ROM", sides.map(|side| data(side.option_rom)), a.option_rom == b.option_rom);
 
-    for slot in &FIRMWARE_SLOTS {
-        let crcs = [verify_slot_crc(a.bytes, slot)?.actual, verify_slot_crc(b.bytes, slot)?.actual];
-        comparison.add_text(&format!("slot {}", slot.name), crcs.map(|crc| format!("CRC-32 {crc:#010x}")));
+    let slots_a = a.layout.slots();
+    let only_b = b.layout.slots().iter().filter(|slot| !slots_a.iter().any(|other| other.name == slot.name));
+    for slot in slots_a.iter().chain(only_b) {
+        comparison.add_text(&format!("slot {}", slot.name), [slot_crc(a, slot.name)?, slot_crc(b, slot.name)?]);
     }
     let only_b = b.containers.iter().filter(|container| find(a, container).is_none());
     for container in a.containers.iter().chain(only_b) {
@@ -78,6 +79,14 @@ pub(crate) fn compare(a: &Summary<'_, '_>, b: &Summary<'_, '_>) -> Result<String
     comparison.add(&format!("tail {:#08x}..0x3fffff", ILA_REGION.end), sides.map(tail), tails[0] == tails[1]);
     let Comparison { lines, differences } = comparison;
     Ok(format!("{}\n\nDifferences: {differences}", lines.join("\n")))
+}
+
+/// Returns the text about the slot of the side with the name; the two sides may have it at different places.
+fn slot_crc(side: &Summary<'_, '_>, name: &str) -> Result<String, Error> {
+    match side.layout.slots().iter().find(|slot| slot.name == name) {
+        Some(slot) => Ok(format!("CRC-32 {:#010x}", verify_slot_crc(side.bytes, slot)?.actual)),
+        None => Ok("none".to_owned()),
+    }
 }
 
 /// Returns the container of the side with the name of the given one.

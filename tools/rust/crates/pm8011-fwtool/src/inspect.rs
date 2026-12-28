@@ -15,7 +15,10 @@ pub(crate) fn describe_dump(bytes: &[u8]) -> Result<String, Error> {
     let selector = match dump.selector() {
         BankSelector::First => "0x01 (bank 1)".to_owned(),
         BankSelector::Second => "0x02 (bank 2)".to_owned(),
-        BankSelector::Other(byte) => format!("{byte:#04x} (neither 1 nor 2)"),
+        selector @ BankSelector::Other(byte) => {
+            let status = if selector.is_unset() { "unset" } else { "neither 1 nor 2" };
+            format!("{byte:#04x} ({status}, ILA boots bank 1)")
+        }
     };
     let [first_state, second_state] = dump.banks();
     let lines = [
@@ -56,7 +59,7 @@ fn bank_with_image(summary: &Summary<'_, '_>) -> Result<String, Error> {
         lines.push(format!("  SANDMAN    {tail} (tail @ 0x7f0000)"));
     }
     lines.push(subsystem(&summary.boot_cfg.pcie));
-    lines.extend(summary::boot_cfg_tables(summary.boot_cfg));
+    lines.extend(summary::boot_cfg_tables(summary));
     lines.push(format!("  CPQ_LZH containers: {}", summary.containers.len()));
     Ok(lines.join("\n"))
 }
@@ -67,7 +70,7 @@ fn subsystem(pcie: &PcieConfig) -> String {
 }
 
 /// Returns the text about the image.
-pub(crate) fn describe(bytes: &[u8], image: &FirmwareImage<'_>) -> String {
+pub(crate) fn describe<'a>(bytes: &'a [u8], image: &FirmwareImage<'a>) -> String {
     let mut lines = vec![
         format!("Size:         {} B", bytes.len()),
         format!("SHA-256:      {}", hex(&sha256(bytes))),
@@ -105,7 +108,7 @@ pub(crate) fn describe(bytes: &[u8], image: &FirmwareImage<'_>) -> String {
     lines.push(format!("  ExpROM      {}", inbound(&pcie.exp_rom_atu)));
 
     lines.push("\nboot_cfg: tables".to_owned());
-    lines.extend(summary::boot_cfg_tables(image.boot_cfg()));
+    lines.extend(summary::boot_cfg_tables(&Summary::of_image(bytes, image)));
 
     lines.push("\nOption ROM".to_owned());
     for rom in image.option_rom() {

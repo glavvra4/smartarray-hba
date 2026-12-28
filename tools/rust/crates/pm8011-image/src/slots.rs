@@ -3,11 +3,15 @@
 //! The layout comes from `re/firmware-layout/stock-6.64-layout.md`, 3.2 and 3.3: all six stored values of the stock
 //! 6.64 match. The code of the ILA that calculates the value is not in the image, so that it does it this way is a
 //! conclusion.
+//!
+//! The slots of the three programs come from the records of `boot_cfg`, as for the ILA. A record that differs from the
+//! P212 counts only when the image proves it: the named container is there, and the CRC-32 of the trailer matches.
 
 use std::ops::Range;
 
-use crate::checksum::{crc32_bzip2, ila_image_checksum8};
-use crate::{BootCfgSlot, Error, IMAGE_SIZE};
+use crate::checksum::{ILA_BALANCE, ILA_REGION, crc32_bzip2, ila_image_checksum8};
+use crate::image::BOOT_CFG;
+use crate::{BootCfg, BootCfgSlot, CpqLzhContainer, Error, IMAGE_SIZE};
 
 /// The distance from the balance byte of a slot, the first byte the contents may not take, to the end of the slot.
 const BALANCE: usize = 0x211;
@@ -18,7 +22,8 @@ const STORED_CRC: usize = 0x208;
 
 /// A slot of the image that ends with a trailer.
 ///
-/// Only [`FIRMWARE_SLOTS`] has values of the type: each lies inside the image and is longer than its trailer.
+/// Only [`FIRMWARE_SLOTS`] and [`SlotLayout`] have values of the type: each lies inside the image and is longer than its
+/// trailer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SlotSpec {
@@ -30,7 +35,7 @@ pub struct SlotSpec {
     pub end: usize,
 }
 
-/// The slots with a trailer, in the order of their offsets.
+/// The slots with a trailer of the P212 with the firmware 6.64, in the order of their offsets.
 pub static FIRMWARE_SLOTS: [SlotSpec; 6] = [
     SlotSpec { name: "firmware.stp", start: 0x01_0100, end: 0x0b_0000 },
     SlotSpec { name: "uncompressed IOP", start: 0x0b_0000, end: 0x1c_0000 },
@@ -43,28 +48,85 @@ pub static FIRMWARE_SLOTS: [SlotSpec; 6] = [
 /// The slots of the records of `boot_cfg` in their order: AAP1, AAP2, IOP.
 static BOOT_CFG_SLOTS: [&SlotSpec; 3] = [&FIRMWARE_SLOTS[4], &FIRMWARE_SLOTS[2], &FIRMWARE_SLOTS[0]];
 
-/// Checks that the records of `boot_cfg` describe the slots `aap1.mem`, `aap2.mem` and `firmware.stp`.
-///
-/// # Errors
-///
-/// [`Error::SlotTable`] with the first record that has another address or length.
-pub fn verify_boot_cfg_slots(records: &[BootCfgSlot; 3]) -> Result<(), Error> {
-    let matches = |record: &BootCfgSlot, slot: &SlotSpec| {
-        let start = record.offset().and_then(|offset| usize::try_from(offset).ok());
-        start == Some(slot.start) && usize::try_from(record.size) == Ok(slot.end - slot.start)
-    };
-    match records.iter().zip(BOOT_CFG_SLOTS).find(|(record, slot)| !matches(record, slot)) {
-        Some((BootCfgSlot { flash_addr, size, .. }, slot)) => {
-            Err(Error::SlotTable { slot: slot.name, flash_addr: *flash_addr, size: *size })
+/// The slots with a trailer of one image or bank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotLayout {
+    slots: Vec<SlotSpec>,
+    table: Result<(), Error>,
+}
+
+impl SlotLayout {
+    /// Returns the slots the `boot_cfg` of the image describes, or [`FIRMWARE_SLOTS`] when its records are not valid.
+    ///
+    /// `boot_cfg` has no records of the uncompressed IOP image and of the programs of the ZMR mode. They are where the
+    /// P212 has them, unless a slot of a record takes the place.
+    pub fn of_image(image: &[u8]) -> Self {
+        let recorded = BootCfg::parse(image, BOOT_CFG).and_then(|boot_cfg| recorded_slots(image, &boot_cfg.slots));
+        let (mut slots, table) = match recorded {
+            Ok(slots) => (slots, Ok(())),
+            Err(error) => (BOOT_CFG_SLOTS.map(SlotSpec::clone).to_vec(), Err(error)),
+        };
+        for known in &FIRMWARE_SLOTS {
+            if !slots.iter().any(|slot| slot.name == known.name || slot.overlaps(known)) {
+                slots.push(known.clone());
+            }
         }
-        None => Ok(()),
+        slots.sort_by_key(|slot| slot.start);
+        Self { slots, table }
+    }
+
+    /// Returns the slots in the order of their offsets.
+    pub fn slots(&self) -> &[SlotSpec] {
+        &self.slots
+    }
+
+    /// Returns the slot the offset lies in, `None` where no slot has a trailer.
+    pub fn containing(&self, offset: usize) -> Option<&SlotSpec> {
+        self.slots.iter().find(|slot| (slot.start..slot.end).contains(&offset))
+    }
+
+    /// Checks that the slots come from the records of `boot_cfg`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BadBootCfg`] when the image has no `boot_cfg`;
+    /// - [`Error::SlotTable`] with the first record that describes no slot of the image.
+    pub fn verify_boot_cfg(&self) -> Result<(), Error> {
+        self.table.clone()
     }
 }
 
+/// Returns the slots of all records: `aap1.mem`, `aap2.mem` and `firmware.stp`.
+fn recorded_slots(image: &[u8], records: &[BootCfgSlot; 3]) -> Result<Vec<SlotSpec>, Error> {
+    let mut slots: Vec<SlotSpec> = Vec::new();
+    for (record, known) in records.iter().zip(BOOT_CFG_SLOTS) {
+        let slot = recorded_slot(image, record, known).filter(|slot| !slots.iter().any(|other| other.overlaps(slot)));
+        let BootCfgSlot { flash_addr, size, .. } = *record;
+        slots.push(slot.ok_or(Error::SlotTable { slot: known.name, flash_addr, size })?);
+    }
+    Ok(slots)
+}
+
+/// Returns the slot of the record when it is the known one or the image has such a slot.
+fn recorded_slot(image: &[u8], record: &BootCfgSlot, known: &SlotSpec) -> Option<SlotSpec> {
+    let start = usize::try_from(record.offset()?).ok()?;
+    let size = usize::try_from(record.size).ok()?;
+    let slot = SlotSpec { name: known.name, start, end: start.checked_add(size)? };
+    // The known slot may be damaged: that is a matter of its CRC, not of the table.
+    if slot == *known {
+        return Some(slot);
+    }
+    if size <= BALANCE || start < ILA_REGION.start || slot.end > ILA_BALANCE {
+        return None;
+    }
+    let container = CpqLzhContainer::parse(image, start).ok()?;
+    let crc = verify_slot_crc(image, &slot).ok()?;
+    (container.name().as_str() == slot.name && crc.stored == crc.actual).then_some(slot)
+}
+
 impl SlotSpec {
-    /// Returns the slot the offset lies in, `None` where no slot has a trailer.
-    pub fn containing(offset: usize) -> Option<&'static Self> {
-        FIRMWARE_SLOTS.iter().find(|slot| (slot.start..slot.end).contains(&offset))
+    fn overlaps(&self, other: &Self) -> bool {
+        self.start < other.end && other.start < self.end
     }
 
     /// Returns the offset the contents of the slot end before.
@@ -118,7 +180,8 @@ pub fn update_slot_crc(image: &mut [u8], slot: &SlotSpec) -> Result<u32, Error> 
     Ok(crc)
 }
 
-/// Checks both kinds of sums the ILA may check: the 8-bit one of the image and the CRC-32 of every slot.
+/// Checks both kinds of sums the ILA may check: the 8-bit one of the image and the CRC-32 of every slot of its
+/// [`SlotLayout`].
 ///
 /// # Errors
 ///
@@ -133,7 +196,7 @@ pub fn verify_checksums(image: &[u8]) -> Result<(), Error> {
     if sum != 0 {
         return Err(Error::ImageChecksum { actual: sum });
     }
-    for slot in &FIRMWARE_SLOTS {
+    for slot in SlotLayout::of_image(image).slots() {
         let SlotCrcReport { stored, actual } = verify_slot_crc(image, slot)?;
         if stored != actual {
             return Err(Error::SlotChecksum { slot: slot.name, stored, actual });
@@ -144,29 +207,90 @@ pub fn verify_checksums(image: &[u8]) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FIRMWARE_SLOTS, SlotSpec, update_slot_crc, verify_boot_cfg_slots, verify_checksums, verify_slot_crc};
+    use super::{FIRMWARE_SLOTS, SlotLayout, SlotSpec, update_slot_crc, verify_checksums, verify_slot_crc};
     use crate::checksum::recalculate_checksum8;
-    use crate::{BootCfgSlot, Error, IMAGE_SIZE};
+    use crate::{CpqLzhContainer, Error, IMAGE_SIZE};
+
+    /// The records of the P212 (`re/firmware-layout/stock-6.64-layout.md`, 3.2).
+    const RECORDS: [(u32, u32); 3] = [(0xb829_0000, 0x1_0000), (0xb820_0000, 0x4_0000), (0xb801_0100, 0x9_ff00)];
+
+    /// Returns an erased image with a `boot_cfg` of the records.
+    fn image_with(records: [(u32, u32); 3]) -> Vec<u8> {
+        let mut image = vec![0xff; IMAGE_SIZE];
+        image[0x28_0000..0x28_0005].copy_from_slice(b"\x00\xa5\x5a\x96\x69");
+        for (index, (flash_addr, size)) in records.into_iter().enumerate() {
+            let record = 0x28_1010 + index * 0x18;
+            image[record..record + 4].copy_from_slice(&flash_addr.to_be_bytes());
+            image[record + 4..record + 8].copy_from_slice(&size.to_be_bytes());
+        }
+        image
+    }
+
+    /// Puts a container and the CRC-32 of a slot into the image.
+    fn put_slot(image: &mut [u8], container: &str, start: usize, end: usize) {
+        let container = CpqLzhContainer::encode(container, [0; 5], b"program").unwrap();
+        image[start..start + container.len()].copy_from_slice(&container);
+        update_slot_crc(image, &SlotSpec { name: "", start, end }).unwrap();
+    }
+
+    fn names_and_ranges(layout: &SlotLayout) -> Vec<(&'static str, usize, usize)> {
+        layout.slots().iter().map(|slot| (slot.name, slot.start, slot.end)).collect()
+    }
 
     #[test]
-    fn a_record_of_boot_cfg_has_the_address_and_the_length_of_its_slot() {
-        let record = |flash_addr, size| BootCfgSlot { flash_addr, size, checksum_addr: 0, extra_word: 0 };
-        // The records of the P212 (`re/firmware-layout/stock-6.64-layout.md`, 3.2).
-        let good = [record(0xb829_0000, 0x1_0000), record(0xb820_0000, 0x4_0000), record(0xb801_0100, 0x9_ff00)];
-        assert_eq!(verify_boot_cfg_slots(&good), Ok(()));
+    fn the_records_of_the_p212_give_its_slots_even_when_they_are_damaged() {
+        let layout = SlotLayout::of_image(&image_with(RECORDS));
+        assert_eq!((layout.slots(), layout.verify_boot_cfg()), (FIRMWARE_SLOTS.as_slice(), Ok(())));
+    }
 
+    #[test]
+    fn a_slot_of_another_board_is_taken_from_its_record() {
+        let mut image = image_with([(0xb825_0000, 0x3_0000), RECORDS[1], RECORDS[2]]);
+        put_slot(&mut image, "aap1.mem", 0x25_0000, 0x28_0000);
+        let layout = SlotLayout::of_image(&image);
+        assert_eq!(layout.verify_boot_cfg(), Ok(()));
+        // The new slot takes the place of `aap2_zmr.mem`.
+        let expected = [
+            ("firmware.stp", 0x01_0100, 0x0b_0000),
+            ("uncompressed IOP", 0x0b_0000, 0x1c_0000),
+            ("aap2.mem", 0x20_0000, 0x24_0000),
+            ("aap1.mem", 0x25_0000, 0x28_0000),
+            ("aap1_zmr.mem", 0x2a_0000, 0x2b_0000),
+        ];
+        assert_eq!(names_and_ranges(&layout), expected);
+    }
+
+    #[test]
+    fn a_record_the_image_does_not_prove_leaves_the_known_slots() {
         let cases = [
-            ("another address", 0, "aap1.mem", 0xb82a_0000, 0x1_0000),
-            ("another length", 1, "aap2.mem", 0xb820_0000, 0x4_0001),
+            ("no container there", 0, "aap1.mem", 0xb82c_0000, 0x1_0000),
+            ("the container of another program", 0, "aap1.mem", 0xb82a_0000, 0x1_0000),
+            ("a wrong CRC", 1, "aap2.mem", 0xb822_0000, 0x1_0001),
+            ("a slot over the one before", 1, "aap2.mem", 0xb829_8000, 0x4000),
+            ("nothing but a trailer", 1, "aap2.mem", 0xb822_0000, 0x211),
             ("an address in the second bank", 2, "firmware.stp", 0xb841_0100, 0x9_ff00),
             ("an address below the flash", 2, "firmware.stp", 0x0001_0100, 0x9_ff00),
+            ("an address in the boot block", 2, "firmware.stp", 0xb800_0100, 0x1000),
+            ("an end at the balance byte of the image", 2, "firmware.stp", 0xb838_0000, 0x1_0000),
+            ("an end past any address", 2, "firmware.stp", 0xb801_0100, u32::MAX),
         ];
         for (case, index, slot, flash_addr, size) in cases {
-            let mut records = good;
-            records[index] = record(flash_addr, size);
-            let error = Error::SlotTable { slot, flash_addr, size };
-            assert_eq!(verify_boot_cfg_slots(&records), Err(error), "{case}");
+            let mut records = RECORDS;
+            records[index] = (flash_addr, size);
+            let mut image = image_with(records);
+            // Slots that would pass but for the reason of the case.
+            put_slot(&mut image, "aap1_zmr.mem", 0x2a_0000, 0x2b_0000);
+            put_slot(&mut image, "aap2.mem", 0x22_0000, 0x23_0000);
+            put_slot(&mut image, "aap2.mem", 0x29_8000, 0x29_c000);
+            put_slot(&mut image, "firmware.stp", 0x00_0100, 0x00_1100);
+            put_slot(&mut image, "firmware.stp", 0x38_0000, 0x39_0000);
+            let layout = SlotLayout::of_image(&image);
+            assert_eq!(layout.verify_boot_cfg(), Err(Error::SlotTable { slot, flash_addr, size }), "{case}");
+            assert_eq!(layout.slots(), FIRMWARE_SLOTS, "{case}");
         }
+        let layout = SlotLayout::of_image(&vec![0xff; IMAGE_SIZE]);
+        assert_eq!(layout.verify_boot_cfg(), Err(Error::BadBootCfg { offset: 0x28_0000 }));
+        assert_eq!(layout.slots(), FIRMWARE_SLOTS);
     }
 
     #[test]
@@ -223,8 +347,9 @@ mod tests {
             (0x0b_0000, Some("uncompressed IOP")),
             (0x1c_0000, None),
         ];
+        let layout = SlotLayout::of_image(&image_with(RECORDS));
         for (offset, name) in cases {
-            assert_eq!(SlotSpec::containing(offset).map(|slot| slot.name), name, "{offset:#x}");
+            assert_eq!(layout.containing(offset).map(|slot| slot.name), name, "{offset:#x}");
         }
     }
 

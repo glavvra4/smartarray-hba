@@ -34,6 +34,7 @@ pub mod exception;
 pub mod flash;
 pub mod handoff;
 pub mod hexdump;
+pub mod line;
 #[cfg(target_arch = "mips")]
 pub mod mbic;
 pub mod overrides;

@@ -251,16 +251,18 @@ impl BitWriter {
     }
 
     fn symbol(&mut self, tree: &mut Tree, symbol: usize) {
-        let mut path = Vec::new();
+        // A code fits any `usize`: it is at most 21 bits long. The brother of a parent weighs no less than the child,
+        // so the frequencies on the way up grow at least as the Fibonacci numbers 1, 2, 3, 5, …, and the root, at most
+        // `MAX_FREQ`, is below the one after 21 steps, 46368.
+        let (mut code, mut length) = (0, 0);
         let mut node = tree.parent[symbol + T];
         while node != R {
-            path.push(node);
+            // Siblings differ in the lowest bit of the index. The bit next to the root goes out first.
+            code |= (node & 1) << length;
+            length += 1;
             node = tree.parent[node];
         }
-        for node in path.into_iter().rev() {
-            // Siblings differ in the lowest bit of the index.
-            self.bit(node);
-        }
+        self.bits(code, length);
         tree.update(symbol);
     }
 
@@ -281,10 +283,16 @@ struct MatchFinder<'a> {
     previous: Vec<Option<usize>>,
 }
 
+/// A repetition of earlier data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Match {
+    length: usize,
+    /// How far before the match its source starts, 1 for the previous byte.
+    distance: usize,
+}
+
 impl<'a> MatchFinder<'a> {
     const HASH_BITS: u32 = 14;
-    /// How many candidates are tried: a bound on the time an input of one repeated pattern takes.
-    const MAX_TRIES: usize = 256;
     /// As in the original packer, a match never starts in the part of the ring its look-ahead overwrites.
     const MAX_DISTANCE: usize = N - F;
 
@@ -304,21 +312,26 @@ impl<'a> MatchFinder<'a> {
         }
     }
 
-    /// Returns the length and the distance of the longest match at `at`, the nearest among equals.
-    fn longest(&self, at: usize) -> Option<(usize, usize)> {
+    /// Returns the longest match at `at` in the whole window, the nearest among equals.
+    ///
+    /// The spaces the window starts with are not looked at: only an input that starts with a run of them would gain.
+    fn longest(&self, at: usize) -> Option<Match> {
         let limit = F.min(self.input.len() - at);
         let mut best = None;
         let mut best_length = THRESHOLD;
         let mut candidate = self.head[self.hash(at)?];
-        for _ in 0..Self::MAX_TRIES {
-            let Some(start) = candidate.filter(|start| at - start <= Self::MAX_DISTANCE) else { break };
-            let length = (0..limit).take_while(|i| self.input[start + i] == self.input[at + i]).count();
-            if length > best_length {
-                best_length = length;
-                best = Some((length, at - start));
-            }
-            if length == limit {
-                break;
+        while let Some(start) = candidate.filter(|start| at - start <= Self::MAX_DISTANCE) {
+            // A longer match has the byte after the best one, and most candidates do not: the walk over a long chain
+            // stays cheap. The byte is there, as the best match is below the limit.
+            if self.input[start + best_length] == self.input[at + best_length] {
+                let length = (0..limit).take_while(|i| self.input[start + i] == self.input[at + i]).count();
+                if length > best_length {
+                    best_length = length;
+                    best = Some(Match { length, distance: at - start });
+                }
+                if length == limit {
+                    break;
+                }
             }
             candidate = self.previous[start % N];
         }
@@ -326,35 +339,68 @@ impl<'a> MatchFinder<'a> {
     }
 }
 
+/// What the packer does with a match when the next position has a longer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parsing {
+    /// Takes the match, as the original packer.
+    Greedy,
+    /// Writes one literal and takes the longer match.
+    Lazy,
+}
+
 /// Returns the compressed stream of `input`, which [`decompress`] unpacks given the length of `input`.
-pub fn compress(input: &[u8]) -> Vec<u8> {
+///
+/// The input is packed with both kinds of [`Parsing`], and the shorter stream is returned: the lazy one is usually
+/// shorter, but the adaptive code gives no guarantee of it.
+///
+/// # Errors
+///
+/// [`Error::UnpackedSizeTooLarge`] when the input is above [`MAX_UNPACKED_SIZE`].
+pub fn compress(input: &[u8]) -> Result<Vec<u8>, Error> {
+    if input.len() > MAX_UNPACKED_SIZE {
+        return Err(Error::UnpackedSizeTooLarge { size: input.len() });
+    }
+    let (greedy, lazy) = (pack(input, Parsing::Greedy), pack(input, Parsing::Lazy));
+    Ok(if lazy.len() < greedy.len() { lazy } else { greedy })
+}
+
+fn pack(input: &[u8], parsing: Parsing) -> Vec<u8> {
     let mut tree = Tree::new();
     let mut writer = BitWriter::default();
     let mut finder = MatchFinder::new(input);
     let mut at = 0;
-    while at < input.len() {
-        let length = match finder.longest(at) {
-            Some((length, distance)) => {
+    let mut current = finder.longest(at);
+    while let Some(literal) = input.get(at) {
+        finder.insert(at);
+        let longer = match (parsing, current) {
+            (Parsing::Lazy, Some(found)) if found.length < F => {
+                finder.longest(at + 1).filter(|next| next.length > found.length)
+            }
+            _ => None,
+        };
+        match current {
+            Some(Match { length, distance }) if longer.is_none() => {
                 writer.symbol(&mut tree, LENGTH_BASE + length);
                 writer.distance(distance - 1);
-                length
+                for position in at + 1..at + length {
+                    finder.insert(position);
+                }
+                at += length;
+                current = finder.longest(at);
             }
-            None => {
-                writer.symbol(&mut tree, usize::from(input[at]));
-                1
+            _ => {
+                writer.symbol(&mut tree, usize::from(*literal));
+                at += 1;
+                current = longer.or_else(|| finder.longest(at));
             }
-        };
-        for position in at..at + length {
-            finder.insert(position);
         }
-        at += length;
     }
     writer.bytes
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compress, decompress};
+    use super::{BitReader, BitWriter, LENGTH_BASE, Parsing, Tree, compress, decompress, pack};
     use crate::{Error, MAX_UNPACKED_SIZE};
 
     /// Returns `length` bytes of the xorshift32 generator.
@@ -367,6 +413,35 @@ mod tests {
             (state >> 24) as u8
         };
         (0..length).map(|_| next()).collect()
+    }
+
+    /// Returns bytes like those of a firmware file: a header, code of 32-bit words where a few instructions with a few
+    /// registers prevail and short sequences come again, a table of addresses, zeros.
+    fn program(length: usize) -> Vec<u8> {
+        let mut bytes = b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+        for [kind, registers, low, high] in noise(length * 2 / 3).as_chunks().0 {
+            let word = match kind {
+                0..60 => 0x8fa0_0000 | u32::from(registers & 7) << 16 | u32::from(low & 0x7c),
+                60..100 => 0xafa0_0000 | u32::from(registers & 7) << 16 | u32::from(low & 0x7c),
+                100..150 => 0x2400_0000 | u32::from(registers & 0x63) << 16 | u32::from(low & 0x1f),
+                150..180 => 0x0c02_0000 | u32::from(*low) << 4,
+                180..200 => 0x0000_0021 | u32::from(*registers) << 11,
+                200..240 => {
+                    // The sequence that came some words before, as in the next function.
+                    let start = bytes.len().saturating_sub(16 + usize::from(*low) * 8);
+                    let end = bytes.len().min(start + 8 + usize::from(high & 0x1c));
+                    bytes.extend_from_within(start..end);
+                    0
+                }
+                _ => u32::from_le_bytes([*kind, *registers, *low, *high]),
+            };
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for index in 0..256_u32 {
+            bytes.extend_from_slice(&(0x9c60_0000 + index * 0x34).to_le_bytes());
+        }
+        bytes.resize(length, 0);
+        bytes
     }
 
     #[test]
@@ -390,10 +465,92 @@ mod tests {
             ("skewed noise", noise(200_000).into_iter().map(|byte| byte & byte >> 3).collect()),
         ];
         for (case, input) in cases {
-            let packed = compress(&input);
-            let length = packed.len();
-            assert!(decompress(&packed, input.len()) == Ok((input, length)), "{case}");
+            assert_round_trip(&input, case);
         }
+    }
+
+    fn assert_round_trip(input: &[u8], case: &str) {
+        for (kind, packed) in [
+            ("greedy", pack(input, Parsing::Greedy)),
+            ("lazy", pack(input, Parsing::Lazy)),
+            ("the shorter", compress(input).unwrap()),
+        ] {
+            let unpacked = decompress(&packed, input.len());
+            assert!(unpacked.is_ok_and(|(data, length)| data == input && length == packed.len()), "{case}: {kind}");
+        }
+    }
+
+    #[test]
+    fn an_input_of_any_kind_and_length_unpacks_to_itself() {
+        type Generator = fn(usize) -> Vec<u8>;
+        let kinds: [(&str, Generator); 5] = [
+            ("noise", noise),
+            ("zeros", |length| vec![0; length]),
+            ("spaces, as the window starts", |length| vec![b' '; length]),
+            ("a short period", |length| b"abcab".iter().copied().cycle().take(length).collect()),
+            ("a program", program),
+        ];
+        for (kind, generate) in kinds {
+            // The longest match and the window, one less and one more among them.
+            for length in [0, 1, 2, 3, 4, 59, 60, 61, 4035, 4036, 4037, 4095, 4096, 4097, 65_536] {
+                assert_round_trip(&generate(length), &format!("{kind}, {length} B"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_longer_match_at_the_next_byte_is_taken() {
+        // At the end "abc" matches, and "bcdefgh" one byte later.
+        let input = b"abc-bcdefgh-abcdefgh";
+        let (greedy, lazy) = (pack(input, Parsing::Greedy), pack(input, Parsing::Lazy));
+        assert!(lazy.len() < greedy.len(), "{} and {}", lazy.len(), greedy.len());
+        assert!(compress(input) == Ok(lazy));
+    }
+
+    #[test]
+    fn the_stream_is_shorter_than_the_greedy_one_for_a_program_and_never_longer() {
+        let input = program(65_536);
+        let (greedy, best) = (pack(&input, Parsing::Greedy).len(), compress(&input).unwrap().len());
+        assert!(best < greedy, "{best} and {greedy}");
+
+        // One of the rare inputs whose lazy stream is the longer one.
+        let input: Vec<u8> = noise(112).iter().map(|byte| byte & 0x11).collect();
+        let (greedy, lazy) = (pack(&input, Parsing::Greedy), pack(&input, Parsing::Lazy));
+        assert!(greedy.len() < lazy.len(), "{} and {}", greedy.len(), lazy.len());
+        assert!(compress(&input) == Ok(greedy));
+    }
+
+    #[test]
+    fn a_match_may_start_in_the_spaces_before_the_data() {
+        let (mut tree, mut writer) = (Tree::new(), BitWriter::default());
+        writer.symbol(&mut tree, usize::from(b'a'));
+        // From two bytes before the data, through the first byte, into the match itself.
+        writer.symbol(&mut tree, LENGTH_BASE + 4);
+        writer.distance(3 - 1);
+        // The farthest distance the format has.
+        writer.symbol(&mut tree, LENGTH_BASE + 3);
+        writer.distance(4096 - 1);
+        let length = writer.bytes.len();
+        assert_eq!(decompress(&writer.bytes, 8), Ok((b"a  a    ".to_vec(), length)));
+    }
+
+    #[test]
+    fn a_code_longer_than_two_bytes_is_written_whole() {
+        // Counts that grow as the Fibonacci numbers, from the sum of the other symbols on, make a deep tree.
+        let mut tree = Tree::new();
+        let (mut count, mut next) = (290, 400);
+        for symbol in 0..9 {
+            for _ in 0..count {
+                tree.update(symbol);
+            }
+            (count, next) = (next, count + next);
+        }
+        let mut reader_tree = Tree { ..tree };
+        let mut writer = BitWriter::default();
+        writer.symbol(&mut tree, 300);
+        assert_eq!(writer.position, 18);
+        let mut reader = BitReader { bytes: &writer.bytes, position: 0 };
+        assert_eq!((reader.symbol(&mut reader_tree), reader.position), (Some(300), 18));
     }
 
     #[test]
@@ -407,27 +564,27 @@ mod tests {
     #[test]
     fn repeated_data_is_packed_as_matches() {
         // 100 matches of 60 bytes at 9 bits of distance and a few of length; literals alone take over 700 bytes.
-        let length = compress(&[0; 6000]).len();
+        let length = compress(&[0; 6000]).unwrap().len();
         assert!(length < 200, "{length}");
     }
 
     #[test]
     fn the_code_stays_the_same_after_the_tree_is_rebuilt() {
         // The digest was taken from the packer whose tree unpacks all eight segments of the stock image.
-        let digest = crate::sha256(&compress(&noise(100_000)));
+        let digest = crate::sha256(&pack(&noise(100_000), Parsing::Greedy));
         assert_eq!(digest[..4], [0xeb, 0x00, 0x75, 0x49]);
     }
 
     #[test]
     fn a_cut_stream_is_refused() {
-        let packed = compress(b"abcdefgh");
+        let packed = compress(b"abcdefgh").unwrap();
         assert_eq!(decompress(&packed[..4], 8), Err(Error::TruncatedStream { unpacked: 3 }));
         assert_eq!(decompress(&[], 1), Err(Error::TruncatedStream { unpacked: 0 }));
     }
 
     #[test]
     fn a_match_past_the_expected_size_is_refused() {
-        let packed = compress(&[b'a'; 20]);
+        let packed = compress(&[b'a'; 20]).unwrap();
         assert_eq!(decompress(&packed, 19), Err(Error::OutputOverrun { expected: 19 }));
     }
 
@@ -435,5 +592,6 @@ mod tests {
     fn an_unpacked_size_above_the_limit_is_refused() {
         let size = MAX_UNPACKED_SIZE + 1;
         assert_eq!(decompress(&[], size), Err(Error::UnpackedSizeTooLarge { size }));
+        assert_eq!(compress(&vec![0; size]), Err(Error::UnpackedSizeTooLarge { size }));
     }
 }

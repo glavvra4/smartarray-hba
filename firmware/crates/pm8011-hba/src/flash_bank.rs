@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use pm8011_boot::line::LineBuf;
 use pm8011_proto::flash::{
     BANK_DATA, BANK_SIZE, EmergencySwitchError, FLASH_SIZE, FlashBank, FlashFault, FlashInfoData, SECTOR_SIZE,
     SELECTOR_OFFSET,
@@ -31,16 +32,26 @@ pub enum FlashError {
     Chip(ChipError),
 }
 
+impl FlashError {
+    /// Appends the text of the error to a line.
+    pub fn describe(&self, line: &mut LineBuf) {
+        let text = match self {
+            Self::Sector(SectorError::Forbidden) => "the sector is protected",
+            Self::Sector(SectorError::BanksDiffer) => "the bank that runs is not the selected one",
+            Self::NoImage => "the bank has no valid image",
+            Self::UnknownChip => "the flash has no CFI with the commands of AMD or Intel",
+            Self::UnsupportedGeometry => "the flash needs 8 MiB in sectors of at most 64 KiB",
+            Self::Chip(error) => return error.describe(line),
+        };
+        line.put_str(text);
+    }
+}
+
 impl fmt::Display for FlashError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Sector(SectorError::Forbidden) => f.write_str("the sector is protected"),
-            Self::Sector(SectorError::BanksDiffer) => f.write_str("the bank that runs is not the selected one"),
-            Self::NoImage => f.write_str("the bank has no valid image"),
-            Self::UnknownChip => f.write_str("the flash has no CFI with the commands of AMD or Intel"),
-            Self::UnsupportedGeometry => f.write_str("the flash needs 8 MiB in sectors of at most 64 KiB"),
-            Self::Chip(error) => error.fmt(f),
-        }
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 
@@ -172,29 +183,36 @@ impl<B: NorBus> BankedFlash<B> {
         self.flash.bus().read_slice(offset, dst);
     }
 
-    /// Writes a sector of the bank that neither runs nor is selected, and compares it.
+    /// Writes a sector of the bank that neither runs nor is selected, and compares it. `on_wait` runs again and again
+    /// while the chip is busy.
     ///
     /// # Errors
     ///
     /// [`FlashError`]; only [`FlashError::Chip`] leaves the sector changed.
-    pub fn write_sector(&mut self, offset: u32, data: &Sector) -> Result<(), FlashError> {
+    pub fn write_sector(&mut self, offset: u32, data: &Sector, on_wait: &mut dyn FnMut()) -> Result<(), FlashError> {
         check_sector_writable(offset, self.booted, self.active())?;
         let geometry = self.geometry?;
-        Ok(self.flash.erase_and_program_sector(&geometry, offset, data)?)
+        Ok(self.flash.erase_and_program_sector(&geometry, offset, data, on_wait)?)
     }
 
-    /// Selects the bank of the next start; `scratch` is overwritten.
+    /// Selects the bank of the next start; `scratch` is overwritten. `on_wait` is that of
+    /// [`BankedFlash::write_sector`].
     ///
     /// # Errors
     ///
     /// [`FlashError`]; only [`FlashError::Chip`] leaves the selector changed.
-    pub fn switch_bank(&mut self, target: FlashBank, scratch: &mut Sector) -> Result<(), FlashError> {
+    pub fn switch_bank(
+        &mut self,
+        target: FlashBank,
+        scratch: &mut Sector,
+        on_wait: &mut dyn FnMut(),
+    ) -> Result<(), FlashError> {
         if !validate_bank_image(self.flash.bus(), target) {
             return Err(FlashError::NoImage);
         }
         let geometry = self.geometry?;
         build_flag_sector(target, scratch);
-        Ok(self.flash.erase_and_program_sector(&geometry, SELECTOR_OFFSET, scratch)?)
+        Ok(self.flash.erase_and_program_sector(&geometry, SELECTOR_OFFSET, scratch, on_wait)?)
     }
 
     /// Returns the bus for the tests to look at.
@@ -284,12 +302,12 @@ mod tests {
                 *byte = (index % 251) as u8;
             }
             let data = sector.clone();
-            assert_eq!(flash.write_sector(0x7f_0000, &data), Ok(()));
+            assert_eq!(flash.write_sector(0x7f_0000, &data, &mut || ()), Ok(()));
             assert_eq!(flash.bus().erased, erased);
             assert!(flash.bus().flash[0x7f_0000..0x80_0000] == data[..], "the sector differs");
             assert_eq!(flash.bus().flash[0x7e_ffff], 0x55);
 
-            assert_eq!(flash.switch_bank(FlashBank::Second, &mut sector), Ok(()));
+            assert_eq!(flash.switch_bank(FlashBank::Second, &mut sector, &mut || ()), Ok(()));
             assert_eq!((flash.bus().flash[0x40_0000], flash.bus().flash[0x40_ffff]), (2, 0xfc));
             assert_eq!(flash.bus().erased.last(), Some(&0x40_0000));
             assert_eq!(flash.info().active_bank, 2);

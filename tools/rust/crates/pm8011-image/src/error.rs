@@ -103,6 +103,33 @@ impl fmt::Display for SegmentDefect {
     }
 }
 
+/// Why 512 words cannot be the microcode of a PHY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WcsDefect {
+    /// Every word is the same, as in erased or zeroed memory.
+    Filler {
+        /// The word.
+        word: u32,
+    },
+    /// There are too few different words for a program.
+    FewWords {
+        /// How many there are.
+        distinct: usize,
+    },
+    /// The 32-bit sum of the words is 0.
+    ZeroSum,
+}
+
+impl fmt::Display for WcsDefect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Filler { word } => write!(f, "all words equal {word:#010x}"),
+            Self::FewWords { distinct } => write!(f, "only {distinct} distinct words"),
+            Self::ZeroSum => write!(f, "word sum is 0"),
+        }
+    }
+}
+
 /// A mismatch between the input and the format, or a change that does not fit the image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -181,6 +208,15 @@ pub enum Error {
         /// The address that was to be read.
         vma: u32,
     },
+    /// The words at the address of a WCS table are no microcode.
+    BadWcsContents {
+        /// The revision the table is for.
+        revision: AsicRevision,
+        /// The address of the table.
+        vma: u32,
+        /// What is wrong with the words.
+        defect: WcsDefect,
+    },
     /// The boot block is empty or does not fit its 64 KiB.
     BootblockSize {
         /// The length of the boot block.
@@ -188,6 +224,8 @@ pub enum Error {
     },
     /// The new container is longer than the space it may take.
     SlotOverflow {
+        /// The name of the container the slot is for.
+        slot: ContainerName,
         /// The length of the container.
         needed: usize,
         /// The length of the slot.
@@ -274,11 +312,18 @@ impl fmt::Display for Error {
                 let revision = *revision as u8;
                 write!(f, "WCS rev {revision}: no section data at {vma:#010x}; image may not be version 6.64")
             }
+            Self::BadWcsContents { revision, vma, defect } => {
+                let revision = *revision as u8;
+                write!(
+                    f,
+                    "WCS rev {revision}: data at {vma:#010x} is not microcode: {defect}; image may not be version 6.64"
+                )
+            }
             Self::BootblockSize { actual } => {
                 write!(f, "bootblock size is {actual} B, expected 1 to {BOOTBLOCK_SIZE} B")
             }
-            Self::SlotOverflow { needed, capacity } => {
-                write!(f, "container requires {needed} B, slot capacity is only {capacity} B")
+            Self::SlotOverflow { slot, needed, capacity } => {
+                write!(f, "container requires {needed} B, slot {slot} capacity is only {capacity} B")
             }
             Self::ElfTooLarge { size, capacity } => {
                 write!(f, "ELF size is {size} B, ILA unpack buffer is {capacity} B; strip unused sections")

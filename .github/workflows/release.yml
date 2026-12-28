@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build open-source release artifacts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+            TAG="v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install toolchain and build dependencies
+        run: |
+          TOOLCHAIN=$(grep '^channel' firmware/rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')
+          rustup toolchain install "$TOOLCHAIN" --component rust-src
+          rustup default "$TOOLCHAIN"
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y binutils-mipsel-linux-gnu musl-tools dpkg-dev
+
+      - name: Build release bundle
+        run: |
+          bash tools/scripts/build-release.sh \
+            --version "${{ steps.ver.outputs.version }}" \
+            --target-arch x86_64 \
+            --out "dist/release-${{ steps.ver.outputs.version }}"
+
+      - name: Verify SHA256SUMS
+        run: |
+          cd "dist/release-${{ steps.ver.outputs.version }}"
+          sha256sum -c SHA256SUMS
+          ls -lh
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          DIR="dist/release-${{ steps.ver.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DIR"/* --clobber
+          else
+            gh release create "$TAG" "$DIR"/* \
+              --title "SmartArray HBA ${TAG}" \
+              --generate-notes
+          fi

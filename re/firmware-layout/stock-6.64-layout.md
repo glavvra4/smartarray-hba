@@ -283,7 +283,7 @@ An ELF is accepted only if:
 - It is ELF32 little-endian, `ET_EXEC`, `EM_MIPS`; `e_flags` is not checked.
 - `p_align` is `< 3` or a power of two.
 - `p_vaddr % p_align == 0` (`0xbfc032f8`), otherwise error `0xaa000015`. (An ELF with a segment at `0x80181000` and `lld`'s default 64 KiB page alignment is rejected by this check.)
-- No segment overlaps memory reserved by ILA (`0xbfc03408`):
+- No segment overlaps memory reserved by ILA (`0xbfc03408`), **only when `p_filesz != 0`**: when `p_filesz == 0`, the reserved-range check is skipped (`0xbfc03424: beqz $a2, 0xbfc03540`), as are copying and zero-filling (`0xbfc03358: beqzl $a2, 0xbfc03384`). This explains the 11th segment in stock `firmware.stp` at `0x804a0000` (`p_filesz = 0`, `p_memsz = 0x1ef800`).
 
 | Core | Reserved ranges |
 |---|---|
@@ -292,7 +292,7 @@ An ELF is accepted only if:
 
 `0x004a0000` is the decompression buffer, limiting the unpacked ELF to `0x50000` bytes for AAP1 and `0x160000` bytes for AAP2 and IOP `[inferred]`.
 
-Each `PT_LOAD` segment is copied to `p_vaddr` (`p_filesz` bytes), with the remainder up to `p_memsz` zero-filled.
+Each `PT_LOAD` segment with `p_filesz != 0` is copied to `p_vaddr` (`p_filesz` bytes), with the remainder up to `p_memsz` zero-filled. Confirmed on live P212 hardware that stock ILA `02.31` accepts and boots the custom `pm8011-hba` ELF in the `aap1.mem` slot from both flash banks `[verified]`.
 
 In FFR mode (`mailbox[0] == 0`, `0xbfc01730`), core 2 loads `aap1.mem`, core 4 loads `aap2.mem`, and core 0 loads `firmware.stp`. Core 2 loads its own ELF, releases cores 4 and 0 (`0xbfc01250`), disables interrupts, and executes `jalr` to its entry point. Therefore, a custom image replacing `aap1.mem` must also provide stub/custom ELFs in the other two slots, or the stock IOP and AAP2 images will start alongside it.
 

@@ -1,8 +1,8 @@
 //! The ELF files the ILA `02.31` loads from the `CPQ_LZH` slots: its checks, repeated before a file gets into an image,
 //! and the smallest program that keeps a core asleep.
 //!
-//! The checks come from the static analysis of the loader (`re/firmware-layout/stock-6.64-layout.md`, 3.6). The ILA
-//! has not loaded a file of one's own on a board yet.
+//! The checks come from the static analysis of the loader (`re/firmware-layout/stock-6.64-layout.md`, 3.6). The ILA of a
+//! P212 has loaded and started files that pass them, `pm8011-hba` and two parked programs, from both banks.
 
 use std::fmt;
 use std::ops::Range;
@@ -54,7 +54,8 @@ impl IlaCore {
         self.unpack_size() as usize
     }
 
-    /// Returns the physical ranges no segment may touch: the SRAM of the ILA, then the buffer with the file itself.
+    /// Returns the physical ranges no segment with data in the file may touch: the SRAM of the ILA, then the buffer with
+    /// the file itself.
     pub fn protected_ranges(self) -> [Range<u32>; 2] {
         // The same SRAM is at another address for each side.
         let sram = match self {
@@ -126,7 +127,10 @@ impl ProgramSegment {
         // Past the window the physical address of the ILA would start over.
         let end = start.checked_add(memsz).filter(|end| *end <= PHYSICAL + 1);
         let end = end.ok_or(SegmentDefect::AddressSpace { vaddr, memsz })?;
-        match core.protected_ranges().into_iter().find(|range| start < range.end && range.start < end) {
+        // The ILA skips this check when `p_filesz` is 0 (`0xbfc03420..0xbfc03424`): the stock `firmware.stp` has such a
+        // segment over the unpack buffer.
+        let touches = |range: &Range<u32>| filesz != 0 && start < range.end && range.start < end;
+        match core.protected_ranges().into_iter().find(touches) {
             Some(range) => Err(SegmentDefect::Protected { vaddr, memsz, range }),
             None => Ok(segment),
         }
@@ -401,6 +405,31 @@ mod tests {
             let result = validate_ila_elf(&elf_at(vaddr, memsz), core);
             assert_eq!(result.err(), expected, "{core} {vaddr:#x} + {memsz:#x}");
         }
+    }
+
+    #[test]
+    fn only_a_segment_without_data_may_enter_the_memory_of_the_ila() {
+        // The address and the length of the segment 11 of the stock `firmware.stp` 6.64.
+        let (vaddr, memsz) = (0x804a_0000, 0x1e_f800);
+        let elf = |filesz: u32| {
+            // A second program header in the zeros after the first one.
+            let mut elf = build_mips_park_elf(0x8080_0000);
+            elf[0x2c] = 2;
+            elf.copy_within(0x34..0x54, 0x54);
+            for (field, word) in [(VADDR, vaddr), (FILESZ, filesz), (MEMSZ, memsz)] {
+                elf[field + 0x20..field + 0x24].copy_from_slice(&word.to_le_bytes());
+            }
+            elf
+        };
+        let segments = vec![
+            ProgramSegment { vaddr: 0x8080_0000, filesz: 16, memsz: 16, align: 0x1000, flags: 5 },
+            ProgramSegment { vaddr, filesz: 0, memsz, align: 0x1000, flags: 5 },
+        ];
+        let report = IlaElfReport { entry: 0x8080_0000, unpacked_size: 0x1010, segments };
+        assert_eq!(validate_ila_elf(&elf(0), IlaCore::Iop), Ok(report));
+
+        let defect = SegmentDefect::Protected { vaddr, memsz, range: 0x4a_0000..0x60_0000 };
+        assert_eq!(validate_ila_elf(&elf(1), IlaCore::Iop), Err(Error::BadSegment { index: 1, defect }));
     }
 
     #[test]

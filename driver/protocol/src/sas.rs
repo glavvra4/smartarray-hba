@@ -234,15 +234,20 @@ impl StpExecCmd {
     /// The flag that lets the firmware read the log of NCQ errors and bring the device back to work.
     pub const READ_LOG_EXT_RECOVERY: u32 = 1 << 1;
 
-    /// Returns whether every field has a value of the protocol.
+    /// Returns whether every field has a value of the protocol. The device takes the tag of a queued command from the
+    /// bits 7:3 of the sector count, so the FIS must have the tag of [`StpExecCmd::ncq_tag`] there.
     pub fn is_valid(&self) -> bool {
         let Some(protocol) = StpProtocol::from_raw(self.protocol) else {
             return false;
         };
-        let tags = if protocol == StpProtocol::Ncq { MAX_NCQ_TAGS } else { 1 };
+        let has_tag = if protocol == StpProtocol::Ncq {
+            self.ncq_tag < MAX_NCQ_TAGS && self.fis[12] >> 3 == self.ncq_tag
+        } else {
+            self.ncq_tag == 0
+        };
         let has_buffer = usize::from(self.aux_len) >= FIS_SIZE;
         self.fis[0] == FIS_REG_H2D
-            && self.ncq_tag < tags
+            && has_tag
             && (has_buffer || (self.aux_len == 0 && self.stp_flags & Self::RETURN_D2H_ALWAYS == 0))
             && self.stp_flags & !(Self::RETURN_D2H_ALWAYS | Self::READ_LOG_EXT_RECOVERY) == 0
             && self.reserved == [0; 4]
@@ -458,7 +463,7 @@ mod tests {
 
     fn read_fpdma() -> StpExecCmd {
         let mut fis = [0; 20];
-        fis[0] = FIS_REG_H2D;
+        (fis[0], fis[12]) = (FIS_REG_H2D, 31 << 3);
         StpExecCmd { fis, protocol: StpProtocol::Ncq as u8, ncq_tag: 31, aux_len: 20, stp_flags: 3, reserved: [0; 4] }
     }
 
@@ -517,7 +522,7 @@ mod tests {
     fn the_stp_parameters_have_their_image() {
         let mut cmd = StpExecCmd { aux_len: 0x0102, stp_flags: 0x0304_0506, ..read_fpdma() };
         cmd.fis[1..3].copy_from_slice(&[0x80, 0x60]);
-        cmd.fis[19] = 0x5a;
+        (cmd.fis[12], cmd.fis[19]) = (0, 0x5a);
         let raw = image(&[
             (0x00, &[0x27, 0x80, 0x60]),
             (0x13, &[0x5a, 0x07, 0x1f, 0x02, 0x01]),
@@ -604,6 +609,8 @@ mod tests {
         }
         for wrong in [
             StpExecCmd { ncq_tag: 32, ..read_fpdma() },
+            // The device would answer with the tag 31 of the FIS.
+            StpExecCmd { ncq_tag: 30, ..read_fpdma() },
             StpExecCmd { ncq_tag: 1, ..non_data },
             StpExecCmd { protocol: 3, ..read_fpdma() },
             StpExecCmd { aux_len: 19, stp_flags: 0, ..read_fpdma() },

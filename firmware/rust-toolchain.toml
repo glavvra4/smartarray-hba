@@ -1,4 +1,4 @@
-# Pinned Rust release, matching tools/rust/rust-toolchain.toml; `rust-src` is required for `-Z build-std=core`.
+# The release tools/rust pins as well; `rust-src` is what `-Z build-std=core` compiles.
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"

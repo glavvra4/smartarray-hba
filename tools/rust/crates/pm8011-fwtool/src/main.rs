@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use pm8011_image::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
     BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump, IlaCore, IlaElfReport,
-    SlotSpec, build_hba_image, patch_ila_bootblock, replace_container, sha256, validate_ila_elf, verify_slot_crc,
+    ReplacedContainer, build_hba_image, patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
 };
 
 use crate::args::{Command, USAGE};
@@ -40,6 +40,12 @@ const KNOWN_WCS: [(&str, &str); 2] = [
     ("6.64 rev B", "0259ca0efc87d78e946de301ccb4842accef9fcf81f43abf5f81c36230ca2534"),
     ("6.64 rev C", "0dd1ba4a5a73287d9a60fda31120d59f5bf87b8de1c17fcc23485793942a9f4a"),
 ];
+
+/// Warning printed to stderr by `patch-bootblock`.
+const BOOTBLOCK_WARNING: &str = "\
+WARNING: the ILA bootblock has no backup copy. The controller always boots from the first 64 KiB of flash;
+the second bank cannot recover from a bad bootblock, and only an external programmer can restore the card.
+This is especially dangerous on embedded controllers such as the P410i, which cannot be removed or replaced.";
 
 fn main() -> ExitCode {
     let command = match Command::parse(std::env::args_os().skip(1)) {
@@ -80,12 +86,10 @@ fn run(command: &Command) -> Result<(), ToolError> {
             let bytes = read(image)?;
             // Everything is unpacked before anything is written: a damaged image leaves no files.
             let components = pack::unpack_all(&parse(image, &bytes)?)?;
-            fs::create_dir_all(directory).map_err(|source| ToolError::write(directory, source))?;
-            for Component { name, data } in components {
-                write_new(&directory.join(&name), &data)?;
-                print(&format!("{name:<16} {} B", data.len()))?;
-            }
-            Ok(())
+            write_all_new(directory, &components)?;
+            let lines: Vec<_> =
+                components.iter().map(|Component { name, data }| format!("{name:<16} {} B", data.len())).collect();
+            print(&lines.join("\n"))
         }
         Command::PackLzh { name, input, output } => {
             let payload = read(input)?;
@@ -118,29 +122,33 @@ fn build_hba(base: &Path, elf: &Path, output: &Path) -> Result<(), ToolError> {
     let program = read(elf)?;
     // The builder checks the program too; here its error gets the name of the right file.
     check_elf(elf, &program, IlaCore::Aap1)?;
-    let built = build_hba_image(&image, &program).map_err(|source| match source {
-        Error::SlotOverflow { .. } => ToolError::Component { name: IlaCore::Aap1.container().to_owned(), source },
+    let built = build_hba_image(&image, &program).map_err(|source| match &source {
+        Error::SlotOverflow { slot, .. } => ToolError::Component { name: slot.to_string(), source },
         _ => ToolError::Image { path: base.to_owned(), source },
     })?;
-    let report = verify::check(&built, &parse(output, &built)?);
+    let report = verify::check(&built.image, &parse(output, &built.image)?);
     if report.failures > 0 {
         print(&report.text)?;
         return Err(ToolError::ChecksFailed { count: report.failures });
     }
-    let text = hba::describe_image(&built)?;
-    write_new(output, &built)?;
-    print(&text)
+    write_new(output, &built.image)?;
+    print(&hba::describe_image(&built))
 }
 
-/// Writes the microcode tables of the image to the directory.
+/// Writes the microcode tables of the image to the directory, both or none.
+///
+/// Words that are no microcode are an error of the extraction, so they never get into a file.
 fn extract_wcs(image: &Path, directory: &Path) -> Result<(), ToolError> {
     let bytes = read(image)?;
     let wcs = parse(image, &bytes)?
         .extract_wcs()
         .map_err(|source| ToolError::Component { name: "aap2.mem".to_owned(), source })?;
-    fs::create_dir_all(directory).map_err(|source| ToolError::write(directory, source))?;
-    for (name, table) in [("wcs_rev1.bin", wcs.rev_b), ("wcs_rev2.bin", wcs.rev_c)] {
-        write_new(&directory.join(name), &table.to_le_bytes())?;
+    let tables = [("wcs_rev1.bin", wcs.rev_b), ("wcs_rev2.bin", wcs.rev_c)];
+    let files = tables
+        .each_ref()
+        .map(|(name, table)| Component { name: (*name).to_owned(), data: table.to_le_bytes().to_vec() });
+    write_all_new(directory, &files)?;
+    for (name, table) in tables {
         let (vma, offset, digest) = (table.vma, table.elf_offset, hex(&table.sha256()));
         let known = match KNOWN_WCS.iter().find(|known| known.1 == digest) {
             Some((version, _)) => format!("matches {version}"),
@@ -229,6 +237,13 @@ fn patch_bootblock(base: &Path, bootblock: &Path, output: &Path) -> Result<(), T
         Error::BootblockSize { .. } => ToolError::Bootblock { path: bootblock.to_owned(), source },
         _ => ToolError::Image { path: base.to_owned(), source },
     })?;
+    eprintln!("{BOOTBLOCK_WARNING}");
+    // A base with a boot block of its own does not parse, and then the board is just not known.
+    if let Ok(parsed) = FirmwareImage::parse(&image)
+        && parsed.pcie().board_model().is_embedded()
+    {
+        eprintln!("This image's boot_cfg targets {}: controller is embedded", summary::subsystem(parsed.pcie()));
+    }
     write_new(output, &patched)?;
     let (old_sum, new_sum) = (ila_image_checksum8(&image), ila_image_checksum8(&patched));
     print(&format!(
@@ -242,18 +257,19 @@ fn replace(base: &Path, name: &ContainerName, payload: &Path, output: &Path) -> 
     let image = read(base)?;
     let payload = read(payload)?;
     let failed = |source| ToolError::Component { name: name.to_string(), source };
-    let offset = parse(base, &image)?.container(name).map_err(failed)?.offset();
-    // Only the length is of use, but the packing also checks that the container unpacks to the payload.
-    let packed_len = pack::pack(name, &payload)?.len();
-    let patched = replace_container(&image, name.as_str(), &payload, None).map_err(failed)?;
-    let crc = match SlotSpec::containing(offset) {
-        Some(slot) => format!("{:#010x}", verify_slot_crc(&patched, slot).map_err(failed)?.stored),
-        None => "none: slot has no trailer".to_owned(),
-    };
+    // An error of the base as a whole gets the name of the file, one of the container its own name.
+    parse(base, &image)?;
+    let ReplacedContainer { image: patched, usage } =
+        replace_container(&image, name.as_str(), &payload, None).map_err(failed)?;
+    pack::check_round_trip(parse(output, &patched)?.container(name).map_err(failed)?, &payload)?;
     write_new(output, &patched)?;
     print(&format!(
-        "Container:     {name} @ {offset:#08x}, {} B -> {packed_len} B\nSlot CRC-32:   {crc}\nByte {ILA_BALANCE:#08x}: {:#04x} -> {:#04x}",
-        payload.len(),
+        "Container:     {name} @ {:#08x}, {} B -> {} B\nSlot:          {}\nSlot CRC-32:   {}\nByte {ILA_BALANCE:#08x}: {:#04x} -> {:#04x}",
+        usage.offset,
+        usage.unpacked_len,
+        usage.packed_len,
+        hba::fill(&usage),
+        hba::slot_crc(&usage),
         image[ILA_BALANCE],
         patched[ILA_BALANCE]
     ))
@@ -276,6 +292,30 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
         let _ = fs::remove_file(path);
         ToolError::write(path, source)
     })
+}
+
+/// Writes the files to the directory, which may not exist yet, all or none: a conflict is found before the first write,
+/// and a later failure takes back what has been written.
+fn write_all_new(directory: &Path, files: &[Component]) -> Result<(), ToolError> {
+    let paths: Vec<_> = files.iter().map(|file| directory.join(&file.name)).collect();
+    for path in &paths {
+        // A dangling link is in the way too, so the links are not followed.
+        match path.symlink_metadata() {
+            Ok(_) => return Err(ToolError::write(path, io::ErrorKind::AlreadyExists.into())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ToolError::write(path, error)),
+        }
+    }
+    fs::create_dir_all(directory).map_err(|source| ToolError::write(directory, source))?;
+    for (index, (path, file)) in paths.iter().zip(files).enumerate() {
+        write_new(path, &file.data).inspect_err(|_| {
+            for written in &paths[..index] {
+                // The failure to report is the one of the write.
+                let _ = fs::remove_file(written);
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Prints a line or a text to the standard output, which may be a closed pipe.

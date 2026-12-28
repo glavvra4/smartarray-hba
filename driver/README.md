@@ -25,13 +25,15 @@ cargo fmt --all --check
 
 ## Linux Kernel Module (`pm8011_hba.ko`)
 
-Developed and tested against Linux 6.12 kernel headers. Inside `driver/linux/`:
+Supports Linux kernels 6.1–6.15+ (developed and verified on Linux 6.12). Inside `driver/linux/`:
 
 ```sh
-make test       # run userspace ABI and SATL test suites under ASan + UBSan
-make modules    # build for running kernel (or pass KDIR=/lib/modules/<ver>/build)
+make test               # run userspace ABI and SATL test suites under ASan + UBSan
+make WERROR=1 modules   # build for running kernel with -Werror (or pass KDIR=/lib/modules/<ver>/build)
 make clean
 ```
+
+For persistent installation with DKMS, `softdep hpsa pre: pm8011_hba`, and automatic WCS inclusion in `initramfs`, see [`packaging/README.md`](../packaging/README.md).
 
 | File | Role |
 |---|---|
@@ -65,14 +67,17 @@ Sysfs attributes under `/sys/bus/pci/devices/0000:01:00.0/`:
 | `echo_test` | Write transfer length in bytes (`echo 65536 > echo_test`) to run `ECHO_DMA` |
 | `phy_info` | Link state, speed, protocol, and error counters for all 8 PHYs |
 | `rescan_phys` | Write `1` to remove vanished drives and add newly attached drives |
-| `fw_log`, `fw_log_flags` | Firmware GSM log ring output and fault flags (`1` = panic, `2` = CPU exception) |
+| `fw_log`, `fw_log_flags` | Firmware GSM log ring output and flags (`1` = panic, `2` = CPU exception, `4` = wrapped) |
 | `last_error` | Last error code from `CfgTable` |
 | `capabilities` | Advertised firmware capability bitmask |
 | `fw_dma_mask_bits` | Active DMA address width (`64` or `32`) |
+| `missed_irqs` | Count of completions found by timeout polling rather than an interrupt (expected `0`) |
+| `aen_events` | Count of completed `OP_ASYNC_EVENT` PHY notifications (protocol v1.2 `CAP_AEN`) |
+| `controller_reset` | Write `1` to run a controlled `DB_SOFT_RESET` + ring re-initialization (e.g., to resume queues after `emergency-switch-bank`) |
 
 If firmware halts, the driver dumps the tail of `fw_log` into `dmesg` prefixed with `fw: `. Per-queue interrupts appear in `/proc/interrupts` as `pm8011_hba<N>-q<queue>`.
 
-On a stock HPE card, the driver logs `stock or non-PM8011-HBA firmware detected, refusing probe` and returns `-ENODEV` without modifying any device registers. Because both firmwares share PCI ID `103c:323a`, Linux `hpsa` may also attempt to bind to a `pm8011-hba` card and wait up to 120 seconds before giving up — unload or blacklist `hpsa` when no other stock Smart Array controllers are present.
+On a stock HPE card, the driver logs `stock or non-PM8011-HBA firmware detected, refusing probe` and returns `-ENODEV` without modifying any device registers. Because both firmwares share PCI ID `103c:323a`, configure `softdep hpsa pre: pm8011_hba` (installed automatically by the DKMS package; see [`packaging/README.md`](../packaging/README.md)) rather than `blacklist hpsa` so `pm8011_hba` claims HBA-flashed cards first while any co-installed stock Smart Array cards still bind cleanly to `hpsa`.
 
 ### Disk Access (SAS and SATA)
 
@@ -107,10 +112,10 @@ All commands listed under [VFIO mode](#binding-to-vfio-pci) are supported via `d
 
 ### Current Driver Limitations
 
-- Firmware does not emit hot-plug interrupts yet; write `1` to `rescan_phys` after swapping a drive.
+- With protocol v1.2 (`CAP_AEN`), firmware delivers `OP_ASYNC_EVENT` notifications on PHY changes (triggering rescan automatically); on pre-1.2 firmware (or manually), write `1` to `rescan_phys` after swapping a drive.
 - SAS expanders are not yet supported.
 - SATA drives must support LBA48 and DMA (legacy drives are skipped with a `dmesg` notice).
-- Hung drive commands escalate through SCSI EH (abort → PHY reset → controller reset); if controller reset fails, recover with `sg_reset -H /dev/sdX` or PCI `unbind`/`bind`.
+- Hung drive commands escalate through SCSI EH (abort → PHY reset → controller reset); if controller reset fails, recover with `sg_reset -H /dev/sdX`, `echo 1 > controller_reset`, or PCI `unbind`/`bind`.
 - System suspend/resume is not supported (rebind the driver after resume).
 
 ## Direct BAR0 Diagnostics (`bar0` Mode — No `vfio-pci`)
@@ -195,8 +200,11 @@ Stock HPE firmware supports full flash read and inactive-bank writes via BMIC ov
 | Command | Action |
 |---|---|
 | `bmic-dump <sg-dev> <dump>` | Read-only dump of full 8 MiB flash to a new file; prints SHA-256, selector, and bank status |
-| `bmic-flash <sg-dev> <image> [--allow-ila-change]` | Validate 4 MiB image and ILA match, flash inactive bank, and switch active bank for next boot |
+| `bmic-flash <sg-dev> <image> [--allow-ila-change] [--allow-embedded]` | Validate 4 MiB image and ILA match, flash inactive bank, and switch active bank for next boot |
 
-Before writing anything, `bmic-flash` validates all image checksums, detects the active bank, and verifies the ILA bootblock matches flash byte-for-byte (refusing changes unless `--allow-ila-change` is explicitly passed — do not use that flag without an external programmer).
+Before writing anything, `bmic-flash` validates all image checksums, checks the controller's PCI subsystem ID, detects the active bank, and verifies the ILA bootblock matches flash byte-for-byte:
 
-Once the card boots `pm8011-hba`, stock BMIC is no longer active; subsequent flash updates or rollbacks use `pm8011-vfio drv /dev/pm8011_hba0 flash-*`, `bar0 ... emergency-switch-bank`, or ZMR recovery. See [`docs/flashing-and-recovery.md`](../docs/flashing-and-recovery.md) §1 and §4.1 for full procedures.
+- Embedded controllers (such as soldered **P410i**) are refused by default unless `--allow-embedded` is explicitly passed. Do not pass `--allow-embedded` until a full verified backup of that specific board exists and recovery has been proven on P212.
+- Any ILA bootblock difference is refused unless `--allow-ila-change` is explicitly passed — do not use that flag without an external TSOP-48 programmer.
+
+Once the card boots `pm8011-hba`, stock BMIC is no longer active; subsequent flash updates or rollbacks use `pm8011-vfio drv /dev/pm8011_hba0 flash-*`, `bar0 ... emergency-switch-bank` (with optional `controller_reset` recovery), or ZMR recovery — all verified on live P212 hardware. See [`docs/flashing-and-recovery.md`](../docs/flashing-and-recovery.md) §1 and §4.1 for full procedures.

@@ -13,6 +13,11 @@ name = "pm8011-hba"
 path = "src/main.rs"
 test = false
 
+[features]
+# Keeps 2 KiB in the ELF for the microcode of the sequencers, which a debugger fills before the start. Without it only
+# the host brings the microcode, with LOAD_WCS.
+embedded-wcs = []
+
 [dependencies]
 pm8011-boot = { path = "../pm8011-boot" }
 pm8011-pac = { path = "../pm8011-pac" }

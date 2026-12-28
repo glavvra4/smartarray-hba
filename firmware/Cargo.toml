@@ -26,7 +26,8 @@ unwrap_used = "deny"
 
 # `panic = "abort"` is not set in [profile.dev]: the target already implies it, and the host tests need unwinding.
 [profile.release]
-opt-level = "s"
+# The program has to fit into a slot of 65007 bytes in the flash.
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"

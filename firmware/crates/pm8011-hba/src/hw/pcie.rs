@@ -5,7 +5,8 @@
 use core::fmt;
 
 use pm8011_boot::handoff::Handoff;
-use pm8011_boot::overrides::{KEY_PCIE, TABLE_OFFSET, register_writes};
+use pm8011_boot::line::LineBuf;
+use pm8011_boot::overrides::{KEY_PCIE, TABLE_OFFSET, for_each_register_write};
 use pm8011_boot::{flash, time};
 use pm8011_pac::pcie::{
     CONTROL_START_DONE, INBOUND_CLOSED, INBOUND_ENABLE, LTSSM_L0, LTSSM_MASK, LinkStatus, MSI_WINDOW, QUEUE_AXI_HI,
@@ -48,6 +49,16 @@ pub(super) enum Start {
     Cold,
 }
 
+impl Start {
+    /// Returns the name for the console.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Warm => "Warm",
+            Self::Cold => "Cold",
+        }
+    }
+}
+
 /// Why there is no link to the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PcieError {
@@ -57,12 +68,21 @@ pub(super) enum PcieError {
     NoLink(u32),
 }
 
+impl PcieError {
+    /// Appends the text of the error to a line.
+    pub(super) fn describe(&self, line: &mut LineBuf) {
+        match self {
+            Self::NoBootCfg => line.put_str("no boot_cfg in the flash"),
+            Self::NoLink(ltssm) => line.put_str("no link, LTSSM 0x").put_hex(*ltssm),
+        };
+    }
+}
+
 impl fmt::Display for PcieError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoBootCfg => f.write_str("no boot_cfg in the flash"),
-            Self::NoLink(ltssm) => write!(f, "no link, LTSSM {ltssm:#04x}"),
-        }
+        let mut line = LineBuf::new();
+        self.describe(&mut line);
+        f.write_str(line.as_str())
     }
 }
 
@@ -154,15 +174,15 @@ fn cold_start(boot_cfg_offset: u32) -> Result<(), PcieError> {
 fn set_serdes_up(boot_cfg_offset: u32) {
     let mut table = [0; REGISTER_TABLE_SIZE];
     flash::read(boot_cfg_offset + TABLE_OFFSET, &mut table);
-    for write in register_writes(&table, KEY_PCIE) {
-        let Some(register) = periph::pcie_serdes_parameter(write.address) else { continue };
+    for_each_register_write(&table, KEY_PCIE, &mut |write| {
+        let Some(register) = periph::pcie_serdes_parameter(write.address) else { return };
         register.write(write.value);
         let lanes = periph::pcie_serdes_parameter(SERDES_LANES);
         if let (Some(lane), Some(lanes)) = (serdes_lane(write.address), lanes) {
             let shift = 4 * lane;
             lanes.modify(|value| (value & !(0xf << shift)) | (((write.value >> 22) & 0xf) << shift));
         }
-    }
+    });
 }
 
 /// Writes the IDs, the BARs and the capabilities of the configuration space.

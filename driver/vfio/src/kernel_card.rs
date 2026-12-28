@@ -24,9 +24,60 @@ const LOG_LIMIT: usize = 0x1_0000;
 const PROBE_SATA_IDENTIFY: u32 = 1;
 const PROBE_SAS_INQUIRY: u32 = 2;
 
+/// Low-level ioctl interface of `/dev/pm8011_hbaN`, abstracted for unit testing without hardware.
+pub(crate) trait KernelCardIo {
+    fn info(&self) -> io::Result<IocInfo>;
+    fn read_log(&self, out: &mut [u8]) -> io::Result<(usize, u32, bool)>;
+    fn identify(&self) -> io::Result<((u32, u32), [u8; 256])>;
+    fn echo_dma(&self, len: u32) -> io::Result<((u32, u32), u32)>;
+    fn phy_info(&self) -> io::Result<((u32, u32), [u8; 512])>;
+    fn phy_control(&self, phy_id: u32, action: u32, rate_mask: u32) -> io::Result<(u32, u32)>;
+    fn probe_disk(&self, phy_id: u32, protocol: u32) -> io::Result<((u32, u32), [u8; 512], u32)>;
+    fn load_wcs(&self, microcode: &[u8; WCS_SIZE]) -> io::Result<((u32, u32), u32, u32)>;
+    fn emergency_switch(&self, bank: u8, magic: [u8; 3]) -> io::Result<(u32, u32)>;
+}
+
+impl KernelCardIo for File {
+    fn info(&self) -> io::Result<IocInfo> {
+        sys::info_ioctl(self)
+    }
+
+    fn read_log(&self, out: &mut [u8]) -> io::Result<(usize, u32, bool)> {
+        sys::read_log_ioctl(self, out)
+    }
+
+    fn identify(&self) -> io::Result<((u32, u32), [u8; 256])> {
+        sys::identify_ioctl(self)
+    }
+
+    fn echo_dma(&self, len: u32) -> io::Result<((u32, u32), u32)> {
+        sys::echo_dma_ioctl(self, len)
+    }
+
+    fn phy_info(&self) -> io::Result<((u32, u32), [u8; 512])> {
+        sys::phy_info_ioctl(self)
+    }
+
+    fn phy_control(&self, phy_id: u32, action: u32, rate_mask: u32) -> io::Result<(u32, u32)> {
+        sys::phy_control_ioctl(self, phy_id, action, rate_mask)
+    }
+
+    fn probe_disk(&self, phy_id: u32, protocol: u32) -> io::Result<((u32, u32), [u8; 512], u32)> {
+        sys::probe_disk_ioctl(self, phy_id, protocol)
+    }
+
+    fn load_wcs(&self, microcode: &[u8; WCS_SIZE]) -> io::Result<((u32, u32), u32, u32)> {
+        sys::load_wcs_ioctl(self, microcode)
+    }
+
+    fn emergency_switch(&self, bank: u8, magic: [u8; 3]) -> io::Result<(u32, u32)> {
+        sys::emergency_switch_ioctl(self, bank, magic)
+    }
+}
+
 /// The device of the module.
 #[derive(Debug)]
-pub(crate) struct KernelCard(File);
+pub(crate) struct KernelCard<I = File>(I);
 
 /// Returns the function that makes the error of a request the module has not brought to a completion.
 fn request_failed(opcode: Opcode) -> impl FnOnce(io::Error) -> ClientError {
@@ -56,33 +107,39 @@ fn switch_failed(error: io::Error) -> ClientError {
     }
 }
 
-impl KernelCard {
+impl KernelCard<File> {
     /// Opens the device of the module. Nothing is sent to the card.
     pub(crate) fn open(path: &Path) -> Result<Self, TransportError> {
         let error = failed(format!("opening {path:?}"));
         OpenOptions::new().read(true).write(true).open(path).map(Self).map_err(error)
     }
+}
+
+impl<I: KernelCardIo> KernelCard<I> {
+    #[cfg(test)]
+    fn with_io(io: I) -> Self {
+        Self(io)
+    }
 
     /// Returns the state of the module and the configuration table.
     pub(crate) fn info(&self) -> Result<IocInfo, TransportError> {
-        sys::info_ioctl(&self.0).map_err(failed("GET_INFO via pm8011_hba module".to_owned()))
+        self.0.info().map_err(failed("GET_INFO via pm8011_hba module".to_owned()))
     }
 
     /// Returns the log and whether the firmware has printed while it was copied.
     pub(crate) fn read_log(&self) -> Result<(FirmwareLog, bool), ClientError> {
         let mut text = vec![0; LOG_LIMIT];
-        let (len, flags, is_overwritten) =
-            sys::read_log_ioctl(&self.0, &mut text).map_err(|error| match error.raw_os_error() {
-                Some(EOPNOTSUPP | ENODATA) => ClientError::NoLog,
-                _ => failed("READ_LOG via pm8011_hba module".to_owned())(error).into(),
-            })?;
+        let (len, flags, is_overwritten) = self.0.read_log(&mut text).map_err(|error| match error.raw_os_error() {
+            Some(EOPNOTSUPP | ENODATA) => ClientError::NoLog,
+            _ => failed("READ_LOG via pm8011_hba module".to_owned())(error).into(),
+        })?;
         Ok((FirmwareLog::from_text(&text[..len], flags), is_overwritten))
     }
 
     /// Runs `IDENTIFY_CONTROLLER`.
     pub(crate) fn identify(&self) -> Result<IdentifyData, ClientError> {
         let opcode = Opcode::IdentifyController;
-        let (status, data) = sys::identify_ioctl(&self.0).map_err(request_failed(opcode))?;
+        let (status, data) = self.0.identify().map_err(request_failed(opcode))?;
         check_status(opcode, status)?;
         Ok(IdentifyData::from_bytes(&data))
     }
@@ -90,7 +147,7 @@ impl KernelCard {
     /// Runs `ECHO_DMA`; the module compares the data.
     pub(crate) fn echo_dma(&self, len: u32) -> Result<EchoReport, ClientError> {
         let opcode = Opcode::EchoDma;
-        let (status, crc) = sys::echo_dma_ioctl(&self.0, len).map_err(request_failed(opcode))?;
+        let (status, crc) = self.0.echo_dma(len).map_err(request_failed(opcode))?;
         check_status(opcode, status)?;
         Ok(EchoReport { len, crc })
     }
@@ -98,15 +155,16 @@ impl KernelCard {
     /// Runs `PHY_INFO`.
     pub(crate) fn phy_info(&self) -> Result<PhyInfoTable, ClientError> {
         let opcode = Opcode::PhyInfo;
-        let (status, table) = sys::phy_info_ioctl(&self.0).map_err(request_failed(opcode))?;
+        let (status, table) = self.0.phy_info().map_err(request_failed(opcode))?;
         check_status(opcode, status)?;
         Ok(PhyInfoTable::from_bytes(&table))
     }
 
-    /// Resets a PHY; the module waits for its disk.
-    pub(crate) fn phy_reset(&self, phy: PhyId) -> Result<(), ClientError> {
-        let (opcode, action) = (Opcode::PhyControl, PhyAction::HardReset as u32);
-        let status = sys::phy_control_ioctl(&self.0, phy.number(), action).map_err(request_failed(opcode))?;
+    /// Runs `PHY_CONTROL` with the given action and optional rate mask (0 keeps current rates).
+    pub(crate) fn phy_control(&self, phy: PhyId, action: PhyAction, rate_mask: u8) -> Result<(), ClientError> {
+        let opcode = Opcode::PhyControl;
+        let status =
+            self.0.phy_control(phy.number(), action as u32, u32::from(rate_mask)).map_err(request_failed(opcode))?;
         check_status(opcode, status)
     }
 
@@ -123,8 +181,7 @@ impl KernelCard {
 
     /// Returns the answer of a disk, which must have at least `needed` bytes.
     fn probe_disk(&self, opcode: Opcode, phy: PhyId, protocol: u32, needed: u32) -> Result<[u8; 512], ClientError> {
-        let (status, data, len) =
-            sys::probe_disk_ioctl(&self.0, phy.number(), protocol).map_err(request_failed(opcode))?;
+        let (status, data, len) = self.0.probe_disk(phy.number(), protocol).map_err(request_failed(opcode))?;
         check_status(opcode, status)?;
         if len < needed { Err(ClientError::ShortData { missing: needed - len }) } else { Ok(data) }
     }
@@ -132,28 +189,120 @@ impl KernelCard {
     /// Runs `LOAD_WCS`; the module then starts the disks.
     pub(crate) fn load_wcs(&self, microcode: &[u8; WCS_SIZE]) -> Result<WcsReport, ClientError> {
         let opcode = Opcode::LoadWcs;
-        let (status, crc, capabilities) = sys::load_wcs_ioctl(&self.0, microcode).map_err(request_failed(opcode))?;
+        let (status, crc, capabilities) = self.0.load_wcs(microcode).map_err(request_failed(opcode))?;
         check_status(opcode, status)?;
         Ok(WcsReport { crc, capabilities: u64::from(capabilities) })
     }
 
-    /// Chooses the bank without the queues, which do not work afterwards.
-    pub(crate) fn emergency_switch_bank(&self, bank: FlashBank) -> Result<(), ClientError> {
-        match sys::emergency_switch_ioctl(&self.0, bank as u8, SWITCH_MAGIC).map_err(switch_failed)? {
-            0 => Ok(()),
-            code => Err(ClientError::EmergencySwitch(code)),
+    /// Chooses the bank without the queues, which do not work afterwards. Returns `fw_state` reported by the module.
+    pub(crate) fn emergency_switch_bank(&self, bank: FlashBank) -> Result<u32, ClientError> {
+        match self.0.emergency_switch(bank as u8, SWITCH_MAGIC).map_err(switch_failed)? {
+            (0, fw_state) => Ok(fw_state),
+            (code, _) => Err(ClientError::EmergencySwitch(code)),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::io;
 
+    use pm8011_proto::cfg::IdentifyData;
+    use pm8011_proto::flash::FlashBank;
     use pm8011_proto::queue::{Opcode, StatusCode};
+    use pm8011_proto::sas::{PhyAction, PhyControlCmd, PhyInfoTable, WCS_SIZE};
 
-    use super::{check_status, request_failed, switch_failed};
-    use crate::client::ClientError;
+    use super::{KernelCard, KernelCardIo, check_status, request_failed, switch_failed};
+    use crate::client::{ClientError, PhyId};
+    use crate::sys::IocInfo;
+
+    struct MockCardIo {
+        log: &'static [u8],
+        phy_control_call: RefCell<Option<(u32, u32, u32)>>,
+        emergency_result: (u32, u32),
+        fail_errno: Option<i32>,
+    }
+
+    impl Default for MockCardIo {
+        fn default() -> Self {
+            Self {
+                log: b"hello\n",
+                phy_control_call: RefCell::new(None),
+                emergency_result: (0, 0x504d_0002),
+                fail_errno: None,
+            }
+        }
+    }
+
+    impl MockCardIo {
+        fn maybe_fail(&self) -> io::Result<()> {
+            match self.fail_errno {
+                Some(code) => Err(io::Error::from_raw_os_error(code)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl KernelCardIo for MockCardIo {
+        fn info(&self) -> io::Result<IocInfo> {
+            self.maybe_fail()?;
+            Ok(IocInfo::zeroed_for_test())
+        }
+
+        fn read_log(&self, out: &mut [u8]) -> io::Result<(usize, u32, bool)> {
+            self.maybe_fail()?;
+            let n = self.log.len().min(out.len());
+            out[..n].copy_from_slice(&self.log[..n]);
+            Ok((n, 0, false))
+        }
+
+        fn identify(&self) -> io::Result<((u32, u32), [u8; 256])> {
+            self.maybe_fail()?;
+            let mut id = IdentifyData::zeroed();
+            id.ddr_size_mib = 256;
+            Ok(((0, 0), id.to_bytes()))
+        }
+
+        fn echo_dma(&self, _len: u32) -> io::Result<((u32, u32), u32)> {
+            self.maybe_fail()?;
+            Ok(((0, 0), 0x1234_5678))
+        }
+
+        fn phy_info(&self) -> io::Result<((u32, u32), [u8; 512])> {
+            self.maybe_fail()?;
+            Ok(((0, 0), PhyInfoTable::zeroed().to_bytes()))
+        }
+
+        fn phy_control(&self, phy_id: u32, action: u32, rate_mask: u32) -> io::Result<(u32, u32)> {
+            self.maybe_fail()?;
+            *self.phy_control_call.borrow_mut() = Some((phy_id, action, rate_mask));
+            Ok((0, 0))
+        }
+
+        fn probe_disk(&self, _phy_id: u32, protocol: u32) -> io::Result<((u32, u32), [u8; 512], u32)> {
+            self.maybe_fail()?;
+            let mut data = [0_u8; 512];
+            if protocol == 2 {
+                data[8..16].copy_from_slice(b"HP      ");
+                data[16..32].copy_from_slice(b"EG0300FARTT     ");
+                data[32..36].copy_from_slice(b"HPD6");
+                Ok(((0, 0), data, 36))
+            } else {
+                Ok(((0, 0), data, 512))
+            }
+        }
+
+        fn load_wcs(&self, _microcode: &[u8; WCS_SIZE]) -> io::Result<((u32, u32), u32, u32)> {
+            self.maybe_fail()?;
+            Ok(((0, 0), 0x9abc_28a7, 0xfff))
+        }
+
+        fn emergency_switch(&self, _bank: u8, _magic: [u8; 3]) -> io::Result<(u32, u32)> {
+            self.maybe_fail()?;
+            Ok(self.emergency_result)
+        }
+    }
 
     #[test]
     fn a_status_of_the_firmware_is_told_from_an_unknown_one() {
@@ -172,5 +321,37 @@ mod tests {
         assert!(matches!(request_failed(Opcode::EchoDma)(os(16)), ClientError::Transport(_)));
         assert!(matches!(switch_failed(os(95)), ClientError::NoEmergencySwitch));
         assert!(matches!(switch_failed(os(16)), ClientError::DisksAttached));
+    }
+
+    #[test]
+    fn every_kernel_card_method_delegates_and_decodes() {
+        let card = KernelCard::with_io(MockCardIo::default());
+        assert_eq!(card.info().unwrap().state, 0);
+        let (log, overwritten) = card.read_log().unwrap();
+        assert_eq!((log.text.as_str(), overwritten), ("hello\n", false));
+        assert_eq!(card.identify().unwrap().ddr_size_mib, 256);
+        assert_eq!(card.echo_dma(4096).unwrap().crc, 0x1234_5678);
+        assert_eq!(card.phy_info().unwrap().entries.len(), 8);
+        let phy = PhyId::new(3).unwrap();
+        card.phy_control(phy, PhyAction::Enable, PhyControlCmd::RATE_GEN3).unwrap();
+        assert_eq!(
+            *card.0.phy_control_call.borrow(),
+            Some((3, PhyAction::Enable as u32, u32::from(PhyControlCmd::RATE_GEN3)))
+        );
+        assert_eq!(card.scsi_inquiry(phy).unwrap().product, "EG0300FARTT");
+        assert_eq!(card.sat_identify(phy).unwrap().sectors, 0);
+        assert_eq!(card.load_wcs(&[0; WCS_SIZE]).unwrap().crc, 0x9abc_28a7);
+        assert_eq!(card.emergency_switch_bank(FlashBank::First).unwrap(), 0x504d_0002);
+    }
+
+    #[test]
+    fn kernel_card_maps_errors_from_the_module() {
+        let card = KernelCard::with_io(MockCardIo { fail_errno: Some(95), ..MockCardIo::default() });
+        assert!(matches!(card.read_log(), Err(ClientError::NoLog)));
+        assert!(matches!(card.echo_dma(64), Err(ClientError::Unsupported(Opcode::EchoDma))));
+        assert!(matches!(card.emergency_switch_bank(FlashBank::First), Err(ClientError::NoEmergencySwitch)));
+
+        let card = KernelCard::with_io(MockCardIo { emergency_result: (0x22, 0x504d_0002), ..MockCardIo::default() });
+        assert!(matches!(card.emergency_switch_bank(FlashBank::First), Err(ClientError::EmergencySwitch(0x22))));
     }
 }

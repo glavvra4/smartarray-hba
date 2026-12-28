@@ -39,6 +39,10 @@ pub(crate) enum CardError {
     ForeignIla,
     /// The firmware does not run from the bank of the next start, so neither bank is free.
     NoFreeBank { booted: u8, active: u8 },
+    /// A sector write failed during an update; reports which sector failed.
+    SectorWrite { index: usize, total: usize, offset: u32, cause: Box<ClientError> },
+    /// Flash geometry reported by the controller cannot accommodate the image.
+    UnsupportedGeometry { total_size: u32, sector_size: u32, bank_size: u32 },
 }
 
 impl fmt::Display for CardError {
@@ -55,6 +59,13 @@ impl fmt::Display for CardError {
                 write!(f, "firmware booted from bank {booted}, but bank {active} is selected: ")?;
                 f.write_str("restart the card and retry; nothing written to flash")
             }
+            Self::SectorWrite { index, total, offset, cause } => {
+                write!(f, "sector {index}/{total} ({offset:#08x}): {cause}")
+            }
+            Self::UnsupportedGeometry { total_size, sector_size, bank_size } => write!(
+                f,
+                "flash geometry (size {total_size} B, sector {sector_size} B, bank {bank_size} B) is not supported"
+            ),
         }
     }
 }
@@ -160,26 +171,51 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
     }
 
     let Range { start: first, end } = BANK_DATA;
-    let (number, from, last) = (target as u8, target.base() + first, target.base() + end - 1);
+    let sector_size = if info.sector_size == 0 { SECTOR_SIZE } else { info.sector_size };
+    let bank_size = if info.bank_size == 0 { target.base().max(0x40_0000) } else { info.bank_size };
+    let total_size = info.total_size;
+    if sector_size != SECTOR_SIZE || bank_size < end || (total_size > 0 && total_size < bank_size * 2) {
+        return Err(CardError::UnsupportedGeometry { total_size, sector_size, bank_size });
+    }
+    let bank_base = match target {
+        FlashBank::First => 0,
+        FlashBank::Second => bank_size,
+    };
+    let (number, from, last) = (target as u8, bank_base + first, bank_base + end - 1);
+    let sectors = bytes[first as usize..end as usize].as_chunks::<{ SECTOR_SIZE as usize }>().0;
+    let total = sectors.len();
     let plan = [
         format!("Image:        {image:?}, {} B, checksums valid, ILA bootblock matches\n", bytes.len()),
-        format!("Writing:      bank {number}, {from:#08x}..{last:#08x}, may take several minutes\n"),
+        format!(
+            "Writing:      bank {number}, {from:#08x}..{last:#08x} ({total} sectors of {sector_size} B), may take several minutes\n"
+        ),
         "Interrupting the write does not affect boot: previous bank remains selected until completion\n".to_owned(),
     ];
     print(out, &plan.concat())?;
 
-    let sectors = bytes[first as usize..end as usize].as_chunks::<{ SECTOR_SIZE as usize }>().0;
-    for (sector, offset) in sectors.iter().zip((from..).step_by(SECTOR_SIZE as usize)) {
-        backend.write_flash_sector(offset, sector)?;
+    for (idx, (sector, offset)) in sectors.iter().zip((from..).step_by(SECTOR_SIZE as usize)).enumerate() {
+        let number_1 = idx + 1;
+        if number_1 == 1 || number_1 % 8 == 0 || number_1 == total {
+            print(out, &format!("  sector {number_1}/{total} ({offset:#08x})...\n"))?;
+        }
+        backend.write_flash_sector(offset, sector).map_err(|cause| CardError::SectorWrite {
+            index: number_1,
+            total,
+            offset,
+            cause: Box::new(cause),
+        })?;
     }
     switch_bank_checked(&mut backend, target)?;
-    print(out, &format!("Sectors written: {}. Bank {number} selected for next start\n", sectors.len()))
+    print(out, &format!("Sectors written: {total}. Bank {number} selected for next start\n"))
 }
 
 /// Returns the lines about the chip and both banks.
 pub(crate) fn describe_flash(info: &FlashInfoData) -> String {
-    let is_known = (info.manuf_id, info.device_id) == (MX29LV640EB_MANUFACTURER, MX29LV640EB_DEVICE);
-    let chip = if is_known { "MX29LV640EB" } else { "unknown, firmware will refuse writes" };
+    let chip = match (info.manuf_id, info.device_id) {
+        (MX29LV640EB_MANUFACTURER, MX29LV640EB_DEVICE) => "MX29LV640EB",
+        _ if info.total_size > 0 && info.sector_size > 0 => "CFI NOR (generic driver)",
+        _ => "unknown, firmware will refuse writes",
+    };
     [
         format!("Chip:         {chip} ({:04x}:{:04x})\n", info.manuf_id, info.device_id),
         format!("Size:         {} B, {} B sectors\n", info.total_size, info.sector_size),
@@ -357,7 +393,21 @@ mod tests {
         device.card_mut().fault = Fault::FlashWrite;
         let file = TestFile::with("update-failed", &image());
         let error = update(&device, &file.0).unwrap_err();
-        assert_eq!(error.to_string(), "flash offset 0x010000: sector readback does not match written data");
+        assert_eq!(
+            error.to_string(),
+            "sector 1/56 (0x010000): flash offset 0x010000: sector readback does not match written data"
+        );
         assert_eq!(flash_writes(&device), [0x32]);
+    }
+
+    #[test]
+    fn describe_flash_recognizes_universal_cfi_chips() {
+        let mut info = pm8011_proto::flash::FlashInfoData::zeroed();
+        info.manuf_id = 0x0001;
+        info.device_id = 0x227e;
+        info.total_size = 8 * 1024 * 1024;
+        info.sector_size = 65536;
+        let text = super::describe_flash(&info);
+        assert!(text.contains("CFI NOR (generic driver) (0001:227e)"), "{text}");
     }
 }

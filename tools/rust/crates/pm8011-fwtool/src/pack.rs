@@ -34,7 +34,13 @@ pub(crate) fn unpack_all(image: &FirmwareImage<'_>) -> Result<Vec<Component>, To
 pub(crate) fn pack(name: &ContainerName, payload: &[u8]) -> Result<Vec<u8>, ToolError> {
     let failed = |source| ToolError::Component { name: name.to_string(), source };
     let container = CpqLzhContainer::encode(name.as_str(), META, payload).map_err(failed)?;
-    let (unpacked, _) =
-        CpqLzhContainer::parse(&container, 0).and_then(|container| container.decompress()).map_err(failed)?;
-    if unpacked == payload { Ok(container) } else { Err(ToolError::RoundTrip { name: name.to_string() }) }
+    check_round_trip(&CpqLzhContainer::parse(&container, 0).map_err(failed)?, payload)?;
+    Ok(container)
+}
+
+/// Checks that a packed container unpacks to the payload.
+pub(crate) fn check_round_trip(container: &CpqLzhContainer<'_>, payload: &[u8]) -> Result<(), ToolError> {
+    let name = || container.name().to_string();
+    let (unpacked, _) = container.decompress().map_err(|source| ToolError::Component { name: name(), source })?;
+    if unpacked == payload { Ok(()) } else { Err(ToolError::RoundTrip { name: name() }) }
 }

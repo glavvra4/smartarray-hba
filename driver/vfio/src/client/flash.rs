@@ -119,7 +119,7 @@ impl<T: BarTransport> Client<T> {
     ///
     /// [`ClientError::NoEmergencySwitch`] before the first write, [`ClientError::DoorbellTimeout`] when the firmware does
     /// not answer, [`ClientError::EmergencySwitch`] when it has not selected the bank.
-    pub(crate) fn emergency_switch_bank(&mut self, target: FlashBank) -> Result<(), ClientError> {
+    pub(crate) fn emergency_switch_bank(&mut self, target: FlashBank) -> Result<u32, ClientError> {
         if !Capabilities::from_raw(self.table.capabilities).contains(Capabilities::EMERGENCY_BANK_SWITCH) {
             return Err(ClientError::NoEmergencySwitch);
         }
@@ -130,8 +130,10 @@ impl<T: BarTransport> Client<T> {
             self.transport.write32(self.table_offset + field as u32, value);
         }
         self.ring_doorbell(regs::DB_EMERGENCY_SWITCH_BANK, EMERGENCY_SWITCH_LIMIT)?;
-        match self.transport.read32(self.table_offset + offset_of!(CfgTable, last_error) as u32) {
-            0 => Ok(()),
+        let last_error = self.transport.read32(self.table_offset + offset_of!(CfgTable, last_error) as u32);
+        let fw_state = self.transport.read32(regs::SCRATCHPAD);
+        match last_error {
+            0 => Ok(fw_state),
             code => Err(ClientError::EmergencySwitch(code)),
         }
     }

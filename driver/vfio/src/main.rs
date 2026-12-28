@@ -80,9 +80,9 @@ fn execute(invocation: &Invocation) -> Result<(), String> {
         Invocation::BmicDump { device, output } => flash_command::open(device)
             .and_then(|mut device| flash_command::dump(&mut device, output, &mut out))
             .map_err(|error| error.to_string()),
-        Invocation::BmicFlash { device, image, ila } => flash_command::open(device)
-            .and_then(|mut device| flash_command::flash(&mut device, image, *ila, &mut out))
-            .map_err(|error| error.to_string()),
+        Invocation::BmicFlash { device, image, ila, embedded } => {
+            flash_command::flash_path(device, image, *ila, *embedded, &mut out).map_err(|error| error.to_string())
+        }
     }
 }
 
@@ -129,8 +129,12 @@ fn run_on_module(device: &std::path::Path, command: &KernelCardCommand, out: &mu
         }
         KernelCardCommand::PhyInfo => describe_phys(&card.phy_info()?),
         KernelCardCommand::PhyReset(phy) => {
-            card.phy_reset(*phy)?;
+            card.phy_control(*phy, PhyAction::HardReset, 0)?;
             format!("PHY {phy}: HARD_RESET completed; check link state with phy-info\n")
+        }
+        KernelCardCommand::PhyControl { phy, action, rate_mask } => {
+            card.phy_control(*phy, *action, *rate_mask)?;
+            format!("PHY {phy}: {action:?} (rate_mask {rate_mask:#04x}) completed; check link state with phy-info\n")
         }
         KernelCardCommand::SatIdentify(phy) => {
             let disk = card.sat_identify(*phy)?;
@@ -148,8 +152,8 @@ fn run_on_module(device: &std::path::Path, command: &KernelCardCommand, out: &mu
             format!("LOAD_WCS: CRC-32 {:#010x}\nCapabilities: {capabilities}\n", report.crc)
         }
         KernelCardCommand::EmergencySwitchBank(bank) => {
-            card.emergency_switch_bank(*bank)?;
-            describe_choice(*bank)
+            let fw_state = card.emergency_switch_bank(*bank)?;
+            describe_emergency_choice(*bank, fw_state)
         }
     };
     print(out, &text)
@@ -196,8 +200,8 @@ fn run<T: BarTransport>(mut transport: T, command: &Command, out: &mut impl Writ
         Command::FlashUpdateInactive(image) => update_inactive(Client::probe(transport)?, image, out),
         // No queue is started: the firmware may have stopped because its DMA does not work.
         Command::EmergencySwitchBank(bank) => {
-            Client::probe(transport)?.emergency_switch_bank(*bank)?;
-            print(out, &describe_choice(*bank))
+            let fw_state = Client::probe(transport)?.emergency_switch_bank(*bank)?;
+            print(out, &describe_emergency_choice(*bank, fw_state))
         }
     }
 }
@@ -212,8 +216,12 @@ fn run_action<T: BarTransport>(session: &mut Session<T>, action: Action) -> Resu
         }
         Action::PhyInfo => describe_phys(&session.phy_info()?),
         Action::PhyReset(phy) => {
-            session.phy_control(phy, PhyAction::HardReset)?;
+            session.phy_control(phy, PhyAction::HardReset, 0)?;
             format!("PHY {phy}: HARD_RESET completed; check link state with phy-info\n")
+        }
+        Action::PhyControl { phy, action, rate_mask } => {
+            session.phy_control(phy, action, rate_mask)?;
+            format!("PHY {phy}: {action:?} (rate_mask {rate_mask:#04x}) completed; check link state with phy-info\n")
         }
         Action::SatIdentify(phy) => {
             let disk = session.sat_identify(phy)?;
@@ -235,6 +243,10 @@ fn run_action<T: BarTransport>(session: &mut Session<T>, action: Action) -> Resu
 
 fn describe_choice(bank: FlashBank) -> String {
     format!("Bank {} selected for next start\n", bank as u8)
+}
+
+fn describe_emergency_choice(bank: FlashBank, fw_state: u32) -> String {
+    format!("Bank {} selected for next start (fw_state {fw_state:#010x})\n", bank as u8)
 }
 
 /// Returns the log with a mark of how the firmware has stopped.
@@ -267,6 +279,7 @@ fn describe_capabilities(raw: u64) -> String {
         (Capabilities::LOAD_WCS, "LOAD_WCS"),
         (Capabilities::FLASH_OPS, "FLASH_OPS"),
         (Capabilities::EMERGENCY_BANK_SWITCH, "EMERGENCY_BANK_SWITCH"),
+        (Capabilities::AEN, "AEN"),
     ]
     .into_iter()
     .filter(|(capability, _)| Capabilities::from_raw(raw).contains(*capability))
@@ -467,7 +480,7 @@ mod tests {
         device.card_mut().table.capabilities |= 1 << 10;
         device.card_mut().scratchpad = 0x504d_e013;
         let text = run(device.clone(), Command::EmergencySwitchBank(FlashBank::First)).unwrap();
-        assert_eq!(text, "Bank 1 selected for next start\n");
+        assert!(text.starts_with("Bank 1 selected for next start (fw_state 0x"), "{text}");
         assert!(!device.card().is_dma_enabled && device.card().commands.is_empty());
     }
 

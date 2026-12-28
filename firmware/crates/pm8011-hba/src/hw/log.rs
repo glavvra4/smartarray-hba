@@ -1,12 +1,12 @@
 //! The log ring in the shared SRAM: the console, the running firmware and the handler of the exceptions write to it,
 //! the host reads it.
 
-use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use pm8011_boot::arch::mips;
 use pm8011_boot::console;
 use pm8011_boot::exception::{self, Fatal};
+use pm8011_boot::line::LineBuf;
 use pm8011_pac::mmio::ReadWrite;
 use pm8011_pac::periph;
 use pm8011_proto::log::{DEFAULT_LOG_OFFSET, LOG_FLAG_EXCEPTION, LOG_FLAG_PANIC};
@@ -54,9 +54,8 @@ fn write(text: &[u8]) {
 }
 
 /// Writes a line to the ring alone: the UART would hold the loop up for milliseconds.
-pub(super) fn event(line: fmt::Arguments<'_>) {
-    let position = log_ring::append_line(&GsmRing, POSITION.load(Ordering::Relaxed), line);
-    POSITION.store(position, Ordering::Relaxed);
+pub(super) fn event(line: &mut LineBuf) {
+    write(line.finish_line());
 }
 
 fn mark(fatal: Fatal) {

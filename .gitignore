@@ -5,7 +5,8 @@
 *.rep/
 *.gzf
 
-# Build artifacts (Rust firmware, host tools, Linux kernel module)
+# Build artifacts (Rust firmware, host tools, Linux kernel module, release bundles)
+/dist/
 /firmware/target/
 /firmware/out/
 /tools/rust/target/

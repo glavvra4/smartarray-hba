@@ -1,9 +1,8 @@
 //! The [`HostBus`] of the PM8011: the registers of the PCIe wrapper, the table in the GSM and the queue 9.
 
-use core::fmt;
-
 use pm8011_boot::arch::mips;
-use pm8011_boot::stopwatch::{COUNT_HZ, Stopwatch};
+use pm8011_boot::line::LineBuf;
+use pm8011_boot::stopwatch::MsClock;
 use pm8011_pac::mmio::ReadWrite;
 use pm8011_pac::pcie::{MSI_ENABLED, MSIX_ENABLED, QUEUE_EMPTY, QueueFrame, QueueId, QueueOp};
 use pm8011_pac::periph;
@@ -14,20 +13,18 @@ use super::memory::GSM_CFG_TABLE;
 use super::{log, pcie};
 use crate::bus::{DmaEngine, DmaError, HOST_HALF_OFFSET, HOST_HALF_SIZE, HostBus, TableWord};
 
-/// The ticks of `CP0 Count` in a millisecond.
-const TICKS_PER_MS: u64 = COUNT_HZ as u64 / 1000;
 /// The number of words in the table.
 const TABLE_WORDS: usize = CfgTable::SIZE / 4;
 
 /// The hardware behind the engine.
 pub(super) struct PmBus {
     bdma: Bdma,
-    clock: Stopwatch,
+    clock: MsClock,
 }
 
 impl PmBus {
     pub(super) fn new(bdma: Bdma) -> Self {
-        Self { bdma, clock: Stopwatch::start(mips::read_count()) }
+        Self { bdma, clock: MsClock::start(mips::read_count()) }
     }
 }
 
@@ -108,10 +105,10 @@ impl HostBus for PmBus {
     }
 
     fn now_ms(&mut self) -> u64 {
-        self.clock.advance(mips::read_count()) / TICKS_PER_MS
+        self.clock.advance(mips::read_count())
     }
 
-    fn log_event(&mut self, line: fmt::Arguments<'_>) {
+    fn log_event(&mut self, line: &mut LineBuf) {
         log::event(line);
     }
 }
