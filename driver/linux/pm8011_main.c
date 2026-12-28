@@ -36,6 +36,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/version.h>
 
 #include "pm8011_hba.h"
 
@@ -1272,8 +1273,13 @@ static struct attribute *pm8011_attrs[] = {
 };
 
 /* The log as it is now: when the firmware prints between two reads of the file, the text between them shifts. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+static ssize_t fw_log_read(struct file *file, struct kobject *kobj, const struct bin_attribute *attr, char *buf,
+			   loff_t off, size_t count)
+#else
 static ssize_t fw_log_read(struct file *file, struct kobject *kobj, struct bin_attribute *attr, char *buf, loff_t off,
 			   size_t count)
+#endif
 {
 	struct pm8011_hba *hba = dev_get_drvdata(kobj_to_dev(kobj));
 	struct pm8011_log_snapshot snapshot;
@@ -1297,12 +1303,21 @@ static ssize_t fw_log_read(struct file *file, struct kobject *kobj, struct bin_a
 	kvfree(text);
 	return ret;
 }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+static const BIN_ATTR_RO(fw_log, 0);
+
+static const struct bin_attribute *const pm8011_bin_attrs[] = {
+	&bin_attr_fw_log,
+	NULL
+};
+#else
 static BIN_ATTR_RO(fw_log, 0);
 
 static struct bin_attribute *pm8011_bin_attrs[] = {
 	&bin_attr_fw_log,
 	NULL
 };
+#endif
 
 static const struct attribute_group pm8011_group = {
 	.attrs = pm8011_attrs,
