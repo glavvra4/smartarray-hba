@@ -12,7 +12,12 @@
  */
 #include <linux/bitops.h>
 #include <linux/blk-mq.h>
+#if __has_include(<linux/blk-mq-pci.h>)
 #include <linux/blk-mq-pci.h>
+#define PM8011_HAS_BLK_MQ_PCI 1
+#else
+#define PM8011_HAS_BLK_MQ_PCI 0
+#endif
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
@@ -972,8 +977,13 @@ static void pm8011_map_queues(struct Scsi_Host *shost)
 {
 	struct pm8011_hba *hba = pm8011_shost_hba(shost);
 
-	if (hba->pdev->msix_enabled && hba->num_queues > 1)
+	if (hba->pdev->msix_enabled && hba->num_queues > 1) {
+#if PM8011_HAS_BLK_MQ_PCI
 		blk_mq_pci_map_queues(&shost->tag_set.map[HCTX_TYPE_DEFAULT], hba->pdev, 0);
+#else
+		blk_mq_map_hw_queues(&shost->tag_set.map[HCTX_TYPE_DEFAULT], &hba->pdev->dev, 0);
+#endif
+	}
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
