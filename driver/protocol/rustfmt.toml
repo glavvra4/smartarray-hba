@@ -1,0 +1,3 @@
+# The line width of the whole repository, as in tools/rust/rustfmt.toml.
+max_width = 120
+use_small_heuristics = "Max"

@@ -1,0 +1,146 @@
+//! The description of an image or of a dump of the flash. It unpacks nothing: that is the matter of [`crate::verify`].
+
+use pm8011_image::checksum::{ILA_REGION, ila_image_checksum8};
+use pm8011_image::{
+    BankSelector, BankState, CinfoEncoding, CodeType, Error, FirmwareImage, FlashDump, IMAGE_SIZE, InboundAtuWindow,
+    OutboundAtuWindow, PcieConfig, sha256,
+};
+
+use crate::summary::{self, Summary};
+
+/// Returns the text about a dump of the whole flash: the selector of the bank and a summary of both banks.
+pub(crate) fn describe_dump(bytes: &[u8]) -> Result<String, Error> {
+    let dump = FlashDump::parse(bytes)?;
+    let (first, second) = FlashDump::split_banks(bytes)?;
+    let selector = match dump.selector() {
+        BankSelector::First => "0x01 (bank 1)".to_owned(),
+        BankSelector::Second => "0x02 (bank 2)".to_owned(),
+        BankSelector::Other(byte) => format!("{byte:#04x} (neither 1 nor 2)"),
+    };
+    let [first_state, second_state] = dump.banks();
+    let lines = [
+        format!("Size:          {} B (flash dump, 2 x 4 MiB banks)", bytes.len()),
+        format!("SHA-256:       {}", hex(&sha256(bytes))),
+        format!("Bank selector: {selector} @ {IMAGE_SIZE:#08x}"),
+        format!("\nBank 1 @ 0x000000\n{}", bank(first, first_state)?),
+        format!("\nBank 2 @ {IMAGE_SIZE:#08x}\n{}", bank(second, second_state)?),
+    ];
+    Ok(lines.join("\n"))
+}
+
+/// Returns the summary of a bank.
+fn bank(bytes: &[u8], state: &BankState<'_>) -> Result<String, Error> {
+    match state {
+        BankState::Valid(_) | BankState::SecondBank(_) => bank_with_image(&Summary::of_bank(bytes, state)?),
+        BankState::Erased => Ok("  erased".to_owned()),
+        BankState::Invalid(error) => Ok(format!("  not a firmware image: {error}")),
+    }
+}
+
+fn bank_with_image(summary: &Summary<'_, '_>) -> Result<String, Error> {
+    let bytes = summary.bytes;
+    let mut lines = Vec::new();
+    if summary.has_ila {
+        lines.push(format!("  SHA-256    {}", hex(&sha256(bytes))));
+    } else {
+        // Only the second bank has no ILA, and the firmware writes nothing past the region.
+        let (start, last) = (IMAGE_SIZE + ILA_REGION.start, IMAGE_SIZE + ILA_REGION.end - 1);
+        lines.push("  image without ILA: selector sector occupies its space".to_owned());
+        lines.push(format!("  SHA-256    {} ({start:#08x}..{last:#08x})", hex(&sha256(&bytes[ILA_REGION]))));
+    }
+    lines.push(format!("  ILA sum    {:#04x} (expected 0x00)", ila_image_checksum8(bytes)));
+    lines.push(format!("  CRC-32     {}", summary.slot_crcs()?));
+    lines.push(format!("  SANDMAN    {}", summary::versions(summary.header)));
+    if !summary.has_ila {
+        let tail = summary.tail_header.map_or_else(|| "none".to_owned(), summary::versions);
+        lines.push(format!("  SANDMAN    {tail} (tail @ 0x7f0000)"));
+    }
+    lines.push(subsystem(&summary.boot_cfg.pcie));
+    lines.extend(summary::boot_cfg_tables(summary.boot_cfg));
+    lines.push(format!("  CPQ_LZH containers: {}", summary.containers.len()));
+    Ok(lines.join("\n"))
+}
+
+/// Returns the line about the subsystem. The block is the same for the whole family, so it does not tell the board.
+fn subsystem(pcie: &PcieConfig) -> String {
+    format!("  subsystem {} (boot_cfg default; ILA overrides actual ID)", summary::subsystem(pcie))
+}
+
+/// Returns the text about the image.
+pub(crate) fn describe(bytes: &[u8], image: &FirmwareImage<'_>) -> String {
+    let mut lines = vec![
+        format!("Size:         {} B", bytes.len()),
+        format!("SHA-256:      {}", hex(&sha256(bytes))),
+        format!("ILA checksum: {:#04x} (0x010000..0x390000, expected 0x00)", ila_image_checksum8(bytes)),
+    ];
+
+    lines.push("\nSANDMAN".to_owned());
+    for header in image.sandman() {
+        lines.push(format!("  {:#08x}  BB={} FW={}", header.offset, header.boot_block, header.firmware));
+    }
+
+    let pcie = image.pcie();
+    lines.push("\nboot_cfg PCIe @ 0x281060".to_owned());
+    lines.push(format!("  device {:04x}:{:04x}", pcie.vendor_id, pcie.device_id));
+    lines.push(subsystem(pcie));
+    for (index, mask) in pcie.bar_masks.iter().enumerate() {
+        lines.push(format!("  BAR{index}   {mask:#010x}"));
+    }
+    lines.push(format!("  ExpROM {:#010x}", pcie.exp_rom_mask));
+    lines.push(format!("  class/rev {:#010x}", pcie.class_rev));
+    lines.push(format!("  flags {:#04x}, capabilities {:#04x}", pcie.flags, pcie.caps_bitmap));
+    lines.push(format!("  default MSI-X vector {:#04x} (0x280084)", pcie.default_msix_vector));
+    lines.push(format!("  CfgTable BAR offset {:#04x} (0x280085)", pcie.cfg_table_bar_offset));
+
+    lines.push("\nboot_cfg ATU".to_owned());
+    for (index, window) in pcie.outbound_atu.iter().enumerate() {
+        let OutboundAtuWindow { axi_addr, pci_addr, mask, attr } = window;
+        lines.push(format!(
+            "  outbound {index}  AXI {axi_addr:#018x} -> PCI {pci_addr:#018x}  mask {mask:#018x}  attr {attr:#010x}"
+        ));
+    }
+    for (index, window) in pcie.inbound_atu.iter().enumerate() {
+        lines.push(format!("  inbound {index}   {}", inbound(window)));
+    }
+    lines.push(format!("  ExpROM      {}", inbound(&pcie.exp_rom_atu)));
+
+    lines.push("\nboot_cfg: tables".to_owned());
+    lines.extend(summary::boot_cfg_tables(image.boot_cfg()));
+
+    lines.push("\nOption ROM".to_owned());
+    for rom in image.option_rom() {
+        let code = match rom.code_type {
+            CodeType::X86 => "x86 Legacy".to_owned(),
+            CodeType::Efi => "EFI".to_owned(),
+            CodeType::Other(code) => format!("type {code:#04x}"),
+        };
+        let (vendor, device) = (rom.vendor_id, rom.device_id);
+        lines.push(format!("  {:#08x}  {:>7} B  {vendor:04x}:{device:04x}  {code}", rom.offset, rom.length));
+    }
+
+    lines.push("\ncinfo @ 0x00ea20".to_owned());
+    for entry in image.cinfo() {
+        let encoding = match entry.encoding {
+            CinfoEncoding::Stored => "uncompressed",
+            CinfoEncoding::Lzss => "GHS-LZSS",
+        };
+        let (offset, length) = (entry.offset, entry.blob.len());
+        lines.push(format!("  {offset:#08x}  {length:>7} B  -> {:#010x}  {encoding}", entry.destination));
+    }
+
+    lines.push("\nCPQ_LZH".to_owned());
+    for container in image.containers() {
+        let (offset, name, size) = (container.offset(), container.name(), container.unpacked_size());
+        lines.push(format!("  {offset:#08x}  {size:>7} B  {name:<12}  meta {}", hex(&container.meta())));
+    }
+    lines.join("\n")
+}
+
+fn inbound(window: &InboundAtuWindow) -> String {
+    format!("AXI {:#018x}  mask {:#010x}", window.axi_addr, window.mask)
+}
+
+/// Returns the bytes as lowercase hexadecimal digits.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

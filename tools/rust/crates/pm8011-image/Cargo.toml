@@ -1,0 +1,11 @@
+[package]
+name = "pm8011-image"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

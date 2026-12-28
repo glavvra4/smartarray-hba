@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := pm8011_hba.o
+
+# A module cannot contain an object of its own name, so the PCI part is pm8011_main.c.
+pm8011_hba-y := pm8011_main.o pm8011_cdev.o pm8011_scsi.o pm8011_satl.o
+
+# The inline functions of the kernel headers have unused parameters, so -Wextra needs the exception.
+ccflags-y := -Wall -Wextra -Werror -Wno-unused-parameter

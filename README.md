@@ -1,0 +1,217 @@
+# SmartArray HBA (`pm8011-hba`)
+
+Open-source **bare-metal Rust HBA firmware**, **Linux SCSI kernel driver**, **flash image tooling**, and **hardware documentation** for **HPE Smart Array G6/G7** controllers built on the **PMC-Sierra PM8011 (SRC 8x6G)** SoC (PCI ID `103c:323a`).
+
+The goal of this project is to turn legacy hardware-RAID Smart Array cards (such as the P212 and embedded P410i) into clean, transparent **IT-mode SAS/SATA Host Bus Adapters (HBAs)** with direct drive pass-through (JBOD / ZFS / Linux mdraid / SMART / TRIM), without external hardware programmers or destructive motherboard mods.
+
+> **Status: Active development / early hardware bring-up.**
+> The custom Rust firmware (`pm8011-hba`), dual-bank in-OS NOR flashing, BDMA host transfers, WCS microcode loading, SAS/SATA PHY engine, and Linux kernel driver (`pm8011_hba.ko`) boot and run live on a real **Smart Array P212**. End-to-end live SATA/SAS disk I/O stress testing and embedded **P410i** bring-up are the next milestones. **Do not use on production storage or irreplaceable data.**
+
+---
+
+## Why This Exists
+
+HPE Smart Array G6/G7 cards (`P212`, `P410`, `P410i`, `P411`, `P812`, `P711m`, `P712m`) are cheap and widely available, and many ProLiant G6/G7 servers have a `P410i` soldered directly onto the system board. Unlike later Gen8/Gen9 controllers, the PM8011 stock firmware has **no official HBA / IT mode** — drives must be wrapped in single-disk RAID-0 logical volumes, hiding SMART/TRIM details and adding RAID metadata.
+
+Instead of fighting the proprietary CISS RAID firmware, this project replaces the application payload running on the controller's MIPS32r2 CPU while keeping HPE's stock **ILA** stage-1 bootloader intact inside the controller's dual-bank 8 MiB parallel NOR flash:
+
+- **Safe dual-bank updates:** Stock HPE firmware stays untouched in one 4 MiB flash bank while `pm8011-hba` runs from the other bank. Switching back to stock requires changing a single selector byte (or triggering an emergency bank switch).
+- **No external programmer required:** Initial deployment works via the stock `hpsa` driver's BMIC flash interface (in Zero-Memory RAID mode when no DDR2 module is installed), and all subsequent updates happen directly in-OS via `/dev/pm8011_hba0`.
+- **Zero external Rust dependencies:** Every crate in this repository (`pm8011-pac`, `pm8011-boot`, `pm8011-hba`, `pm8011-proto`, `pm8011-image`, `pm8011-fwtool`, `pm8011-vfio`) builds with **zero crates.io dependencies** — only `core` / `std`.
+
+---
+
+## Supported Controllers (PM8011 Family, PCI `103c:323a`)
+
+Architecture is centered around the shared **PM8011** platform (`pm8011-*`), with board-specific differences isolated into board profiles.
+
+| Controller | PCI Subsystem ID | Form Factor | Status |
+| --- | --- | --- | --- |
+| **Smart Array P212** | `103c:3241` | PCIe x8 low-profile | **Live hardware verified** (boot, BDMA, MSI-X, WCS, 8 PHYs, CFI NOR flash & bank switch, `pm8011_hba.ko`) |
+| **Smart Array P410i** | `103c:3245` | Embedded on system board | Architectural support (`ila-payload`, Intel+AMD CFI NOR, handoff `boot_cfg` & WWN); live bring-up pending |
+| **Smart Array P410** | `103c:3243` | PCIe x8 | Board profile defined; untested on hardware |
+| **Smart Array P411** | `103c:3247` | PCIe x8 (external) | Board profile defined; untested on hardware |
+| **Smart Array P812** | `103c:3249` | PCIe x8 (internal + external) | Board profile defined; untested on hardware |
+| **Smart Array P712m / P711m** | `103c:324a` / `103c:324b` | Blade mezzanine | Board profiles defined; untested on hardware |
+
+---
+
+## What Works Today vs. What Is Next
+
+### Verified on Real Hardware (Smart Array P212)
+- **Bare-metal Rust HBA firmware (`pm8011-hba`)** booted directly by HPE's stock ILA bootloader from NOR flash Bank 2 (with stock HPE 6.64 preserved as a fallback in Bank 1).
+- **Hardware handoff & identity:** Reads `boot_cfg` from the active bank via ILA handoff and extracts the controller's factory IEEE SAS WWN from GSM memory.
+- **PCIe Endpoint, BDMA & MSI-X:** Clean host↔controller transport (`PM8011-HBA v1`) with BAR0 configuration table, command/completion rings, 1 MiB DMA echo verified by CRC-32, and a BAR0-mapped ring-buffer log readable without UART.
+- **In-OS NOR flash updates & dual-bank switching:** Full CFI discovery (`MX29LV640EB` verified live; AMD `0x0002` and Intel `0x0001`/`0x0003` command sets implemented), sector erase/program of the inactive bank (`0x010000..0x38ffff`), CRC/readback verification, and live bank switching (`1 <-> 2`).
+- **SAS/SATA engine & WCS microcode:** Runtime loading of the controller's WCS sequencer microcode (extracted from your own card's stock flash dump) via Linux `request_firmware()`, GSM queue setup, and 8-PHY initialization/reset.
+- **Linux kernel driver (`pm8011_hba.ko`) & userspace CLI (`pm8011-vfio`):**
+  - Registers as a native Linux SCSI host (`scsi_host`) with a full **SATL** (SCSI-to-ATA translation: `READ`/`WRITE` 6/10/12/16, NCQ FPDMA + non-NCQ draining, `UNMAP`/TRIM via ATA DSM, `VERIFY`, VPD `0xb0`/`0xb1`/`0xb2` SSD/discard reporting, `MODE SENSE`/`SELECT` WCE, `ATA PASS-THROUGH` 12/16 for `smartctl`).
+  - Character device `/dev/pm8011_hba<N>` (UAPI v2) for diagnostics, log inspection, PHY control, firmware flashing, and emergency bank switching.
+  - Unit tests across all Rust crates (420+ tests) and C driver tests compiled with AddressSanitizer + UndefinedBehaviorSanitizer.
+
+### In Progress / Not Yet Hardware-Verified
+- **Live SATA/SAS drive I/O & stress testing** (attaching real drives, verifying SMART/TRIM/NCQ/error recovery under load).
+- **64-bit host DMA activation** (64-bit descriptors are implemented; `CAP_DMA_64BIT` is gated until >4 GiB host addresses are verified on real hardware).
+- **Live P410i bring-up** (including real-silicon verification of the Intel CFI flash path if equipped with an Intel NOR part).
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph Host["Linux Host (x86_64)"]
+        BLK["Linux SCSI / Block Layer\n(/dev/sdX, smartctl, fstrim)"]
+        CLI["pm8011-vfio CLI\n(diagnostics, flash, bank switch)"]
+        DRV["pm8011_hba.ko\n(SCSI host, SATL, /dev/pm8011_hba0)"]
+        BLK --> DRV
+        CLI -->|/dev/pm8011_hba0 ioctl| DRV
+    end
+
+    subgraph Card["Smart Array Controller (PMC-Sierra PM8011)"]
+        ILA["Stock HPE ILA Bootloader\n(DDR2 init, bank selector, handoff)"]
+        FW["pm8011-hba (Rust, MIPS32r2 LE)\n(BDMA, MSI-X, GSM, SAS/SATA, CFI NOR)"]
+        WCS["WCS Hardware Sequencer\n(loaded from user's own dump)"]
+        NOR["8 MiB Parallel NOR Flash\nBank 1: Stock HPE | Bank 2: pm8011-hba"]
+        PHY["8x SAS/SATA PHYs (SSP / STP / SMP)"]
+
+        ILA -->|loads ELF from active bank| FW
+        FW --> WCS --> PHY
+        FW <--> NOR
+    end
+
+    DRV <-->|"PCIe BAR0 MMIO + BDMA + MSI-X\n(PM8011-HBA v1 protocol)"| FW
+```
+
+### Repository Layout
+
+| Path | Description |
+| --- | --- |
+| [`firmware/`](firmware/README.md) | Bare-metal Rust MIPS32r2 LE workspace: `pm8011-pac` (MMIO registers), `pm8011-boot` (startup/DDR2/UART/handoff), `pm8011-hba` (HBA firmware) |
+| [`driver/protocol/`](driver/protocol/) | Shared `no_std` wire-protocol crate (`pm8011-proto`) used by both firmware and host tools |
+| [`driver/linux/`](driver/README.md) | Out-of-tree Linux kernel module (`pm8011_hba.ko`, **GPL-2.0-only**) with SCSI host, SATL, `/dev/pm8011_hba<N>` UAPI, and ASan/UBSan C tests |
+| [`driver/vfio/`](driver/README.md) | Host CLI (`pm8011-vfio`) for `/dev/pm8011_hba0`, read-only BAR0 inspection, and stock `hpsa` BMIC flash dumping/flashing |
+| [`tools/rust/`](tools/rust/) | Host flash-image library (`pm8011-image`) and CLI (`pm8011-fwtool`) to inspect, verify, diff, unpack, extract WCS, and build 4 MiB HBA images |
+| [`docs/`](docs/) | Architecture, wire protocol, flashing & recovery runbook, testing matrix, and roadmap |
+| [`re/`](re/README.md) | Reverse-engineered PM8011 hardware register maps (memory/UART/boot, PCIe/BDMA, SAS/PHY) and stock HPE 6.64 flash format |
+
+---
+
+## Important Safety Warnings
+
+1. **Always back up your full 8 MiB flash dump first.** Before flashing anything, dump your card's flash (`pm8011-vfio bmic-dump`) and keep a verified copy off the machine. You also need this dump to extract the controller's proprietary WCS microcode (`wcs_rev2.bin`) — this repository does **not** redistribute any HPE or PMC-Sierra binaries.
+2. **Never overwrite the stock ILA bootloader (first 64 KiB of each bank).** By default, `pm8011-hba` builds as an ILA payload and only updates sectors `0x010000..0x38ffff` of the *inactive* bank, leaving your stock HPE firmware intact in the other bank.
+3. **Do NOT bind `vfio-pci` to PM8011 cards on motherboards whose PCIe Root Port cannot tolerate failed Secondary Bus Reset / D3hot.** PM8011 cards advertise `FLReset-` and `NoSoftRst+`; opening them through `vfio-pci` can hard-lock certain Intel Xeon E5 / X99 Root Ports until AC power is completely removed. Always prefer the native `pm8011_hba.ko` driver (`/dev/pm8011_hba0`) or read-only `bar0` inspection. See [docs/flashing-and-recovery.md](docs/flashing-and-recovery.md) for details.
+
+---
+
+## Building from Source
+
+### Prerequisites
+
+- **Rust toolchain** pinned in `rust-toolchain.toml` (`1.100.1`) with `rust-src`, `clippy`, and `rustfmt` components (installed automatically by `rustup`).
+- **MIPS little-endian binutils** (only required to strip/convert bare-metal firmware ELFs):
+  ```sh
+  # Debian / Ubuntu
+  sudo apt install binutils-mipsel-linux-gnu
+  ```
+- **Linux kernel headers & C compiler** (only required to build `pm8011_hba.ko` and C unit tests):
+  ```sh
+  # Debian / Ubuntu
+  sudo apt install build-essential linux-headers-$(uname -r)
+  ```
+
+### Build & Test Commands
+
+```sh
+# Run all host unit tests (Rust workspaces + C ASan/UBSan tests)
+make test
+
+# Run rustfmt --check and clippy (-D warnings) across all Rust crates
+make lint
+
+# Build host CLI utilities:
+#   tools/rust/target/release/pm8011-fwtool
+#   driver/vfio/target/release/pm8011-vfio
+make tools
+
+# Build bare-metal MIPS32r2 firmware into firmware/out/:
+#   firmware/out/pm8011-hba.stripped.elf
+make firmware-hba
+
+# Build Linux kernel module:
+#   driver/linux/pm8011_hba.ko
+make driver
+```
+
+Optional: if you have a local copy of the stock HPE 6.64 4 MiB firmware image, you can also run the stock-image integration tests by setting `PM8011_STOCK_FW`:
+
+```sh
+PM8011_STOCK_FW=/path/to/stock-6.64.bin cargo test --manifest-path tools/rust/Cargo.toml
+```
+
+---
+
+## Quick Start: Inspecting & Flashing a Card
+
+See the full step-by-step guide (including Zero-Memory RAID BMIC flashing, bank switching, and rollback procedures) in **[docs/flashing-and-recovery.md](docs/flashing-and-recovery.md)**.
+
+In summary:
+
+1. **Dump your card's stock 8 MiB flash** (while running stock HPE firmware under `hpsa`):
+   ```sh
+   sudo ./driver/vfio/target/release/pm8011-vfio bmic-dump /dev/sg0 card-stock-8mib.bin
+   ./tools/rust/target/release/pm8011-fwtool inspect card-stock-8mib.bin
+   ```
+2. **Extract the WCS sequencer microcode** from your own dump and install it for the Linux driver:
+   ```sh
+   ./tools/rust/target/release/pm8011-fwtool extract-bank card-stock-8mib.bin 1 bank1-stock.bin
+   ./tools/rust/target/release/pm8011-fwtool extract-wcs bank1-stock.bin wcs-out/
+   sudo install -D -m 0644 wcs-out/wcs_rev2.bin /lib/firmware/pm8011/wcs_rev2.bin
+   ```
+3. **Build a 4 MiB `pm8011-hba` image** by injecting the stripped Rust ELF into a copy of your stock bank:
+   ```sh
+   ./tools/rust/target/release/pm8011-fwtool build-hba-image \
+       bank1-stock.bin firmware/out/pm8011-hba.stripped.elf pm8011-hba-4mib.bin
+   ```
+4. **Flash to the inactive bank and switch banks:**
+   - First-time install from stock firmware: follow the ZMR BMIC procedure in [docs/flashing-and-recovery.md](docs/flashing-and-recovery.md).
+   - Subsequent updates while running `pm8011-hba`:
+     ```sh
+     sudo ./driver/vfio/target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-update-inactive pm8011-hba-4mib.bin
+     # flash-update-inactive automatically selects the newly flashed bank;
+     # to switch banks manually at any time, run:
+     # sudo ./driver/vfio/target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-switch-bank <1|2>
+     # Reboot to boot the newly flashed bank
+     ```
+5. **Blacklist `hpsa` and load `pm8011_hba.ko`:**
+   ```sh
+   sudo modprobe scsi_mod sd_mod
+   sudo insmod driver/linux/pm8011_hba.ko
+   sudo ./driver/vfio/target/release/pm8011-vfio drv /dev/pm8011_hba0 identify
+   sudo ./driver/vfio/target/release/pm8011-vfio drv /dev/pm8011_hba0 read-log
+   sudo ./driver/vfio/target/release/pm8011-vfio drv /dev/pm8011_hba0 phy-info
+   ```
+
+---
+
+## Documentation
+
+- **[Architecture (`docs/architecture.md`)](docs/architecture.md)** — Bare-metal firmware design, memory map, multi-board profiles, DDR2/handoff boot flow, and SAS/SATA engine.
+- **[Host↔Controller Protocol (`docs/protocol.md`)](docs/protocol.md)** — BAR0 `CfgTable`, submission/completion queues, doorbells, commands, error codes, and `/dev/pm8011_hba<N>` UAPI v2.
+- **[Flashing & Recovery Guide (`docs/flashing-and-recovery.md`)](docs/flashing-and-recovery.md)** — Safe flashing workflow, dual-bank layout, ZMR BMIC flashing, emergency bank switch, and recovery options.
+- **[Linux Driver & CLI (`driver/README.md`)](driver/README.md)** — `pm8011_hba.ko` module options, sysfs attributes, SATL support, and `pm8011-vfio` commands.
+- **[Testing Plan (`docs/testing.md`)](docs/testing.md)** — Automated host tests and hardware verification checklist.
+- **[Roadmap (`docs/roadmap.md`)](docs/roadmap.md)** — Milestones and next steps.
+- **[Reverse-Engineering Notes (`re/README.md`)](re/README.md)** — Verified PM8011 MMIO register maps (UART/boot, PCIe/BDMA, SAS/PHY) and stock HPE 6.64 flash format.
+
+---
+
+## License
+
+- **Rust firmware, protocol crate, host tools, and documentation:** Licensed under the [MIT License](LICENSE).
+- **Linux kernel driver (`driver/linux/`):** Licensed under the [GNU General Public License v2.0 only (`GPL-2.0-only`)](driver/linux/LICENSE).
+
+### Trademarks & Disclaimer
+
+HPE, Smart Array, PMC-Sierra, and Microchip are trademarks of their respective owners. This is an independent, community-developed open-source project and is not affiliated with or endorsed by Hewlett Packard Enterprise or Microchip Technology. No proprietary firmware or microcode binaries are included in this repository.

@@ -1,0 +1,11 @@
+[package]
+name = "pm8011-fwtool"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pm8011-image = { path = "../pm8011-image" }
+
+[lints]
+workspace = true

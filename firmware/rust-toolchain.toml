@@ -1,0 +1,5 @@
+# Pinned Rust release, matching tools/rust/rust-toolchain.toml; `rust-src` is required for `-Z build-std=core`.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rust-src", "rustfmt"]

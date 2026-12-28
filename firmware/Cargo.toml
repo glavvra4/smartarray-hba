@@ -1,0 +1,34 @@
+# The bare-metal firmware of the PM8011 boards. It is a workspace apart from tools/rust: another target, `build-std` and
+# the `unsafe` that MMIO and CP0 need. Its only dependency outside this directory is the host protocol in
+# driver/protocol, so it builds offline without vendor/.
+
+[workspace]
+resolver = "3"
+# Not `crates/*`: cargo's glob takes a hidden directory too, and a member without a manifest stops every build.
+members = ["crates/[!.]*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Every member inherits this table unchanged. `unsafe_code` is denied, not forbidden: the MMIO primitives and the MIPS
+# modules allow it for themselves.
+[workspace.lints.rust]
+unreachable_pub = "deny"
+unsafe_code = "deny"
+warnings = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+expect_used = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+# `panic = "abort"` is not set in [profile.dev]: the target already implies it, and the host tests need unwinding.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+# For objdump and gdb; `mipsel-linux-gnu-objcopy -O binary` leaves it out of the flash image.
+debug = true

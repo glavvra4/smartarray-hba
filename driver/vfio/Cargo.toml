@@ -1,0 +1,22 @@
+# The userspace bench of a card: one command over VFIO to the firmware PM8011-HBA, or the flash of a card with the stock
+# firmware over SCSI generic. The crate depends only on crates of this repository, the protocol and the format of the
+# flash image; the calls to the kernel are declared in src/sys.rs.
+
+[package]
+name = "pm8011-vfio"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pm8011-image = { path = "../../tools/rust/crates/pm8011-image" }
+pm8011-proto = { path = "../protocol" }
+
+[lints.rust]
+unreachable_pub = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"

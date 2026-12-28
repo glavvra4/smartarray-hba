@@ -1,0 +1,3 @@
+# What kbuild leaves next to the sources; *.o, *.ko, *.mod, *.mod.c, *.symvers and *.order are in the root .gitignore.
+.*.cmd
+.tmp_versions/

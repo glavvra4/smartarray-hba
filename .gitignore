@@ -1,0 +1,22 @@
+# Binary flash dumps, proprietary HPE firmware packages, and RE projects
+/re/dumps/
+/re/ghidra/
+*.gpr
+*.rep/
+*.gzf
+
+# Build artifacts (Rust firmware, host tools, Linux kernel module)
+/firmware/target/
+/firmware/out/
+/tools/rust/target/
+/driver/protocol/target/
+/driver/vfio/target/
+/driver/build/
+*.ko
+*.mod
+*.mod.c
+*.o
+*.symvers
+*.order
+.*.cmd
+.tmp_versions/

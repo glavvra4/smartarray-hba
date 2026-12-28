@@ -1,0 +1,214 @@
+//! The commands: the check of a submission entry and what the controller does for it.
+
+use pm8011_pac::spc::AsicRevision;
+use pm8011_proto::cfg::IdentifyData;
+use pm8011_proto::crc32::crc32_update;
+use pm8011_proto::flash::{FLASH_SIZE, FlashBank, FlashInfoData, FlashRwParams, FlashSwitchParams, SWITCH_MAGIC};
+use pm8011_proto::queue::{Direction, EchoParams, Opcode, Sqe, SqeFlags, StatusCode};
+use pm8011_proto::sas::WCS_SIZE;
+
+use crate::bus::{HostBus, TableWord};
+use crate::flash_bank::{BankedFlash, FlashError};
+use crate::flash_cfi::{NorBus, Sector};
+use crate::identity::{Identity, MAX_TRANSFER_BYTES};
+use crate::sas::wcs::{WcsError, WcsImage};
+use crate::transport::{CommandId, Request, Transport, TransportOutcome};
+
+/// The size of [`Staging`]: `ECHO_DMA` moves its data in pieces of this length.
+pub const STAGING_SIZE: usize = 0x1_0000;
+/// The memory of the controller that the data of its own commands goes through: a sector of the flash fits.
+pub type Staging = Sector;
+
+const _: () = assert!(size_of::<Staging>() == STAGING_SIZE);
+
+/// What executes the commands: the hardware, the transport, the flash and the memory for the data.
+pub(crate) struct Controller<'a, H, T, F> {
+    pub(crate) bus: H,
+    pub(crate) identity: Identity,
+    pub(crate) transport: T,
+    pub(crate) flash: BankedFlash<F>,
+    staging: &'a mut Staging,
+}
+
+impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
+    pub(crate) const fn new(
+        bus: H,
+        transport: T,
+        flash: BankedFlash<F>,
+        identity: Identity,
+        staging: &'a mut Staging,
+    ) -> Self {
+        Self { bus, identity, transport, flash, staging }
+    }
+
+    /// Executes a command of the controller to its end or starts one of the transport; `timeout_ms` is its limit of
+    /// time, 0 for none. Returns `None` for a command that the transport will report.
+    pub(crate) fn execute(&mut self, queue: u8, sqe: &Sqe, timeout_ms: u32) -> Option<TransportOutcome> {
+        let Some(opcode) = Opcode::from_raw(sqe.opcode) else {
+            return Some(TransportOutcome::from_status(StatusCode::InvalidOpcode));
+        };
+        if SqeFlags::from_raw(sqe.flags).is_none() {
+            return Some(TransportOutcome::from_status(StatusCode::InvalidParam));
+        }
+        let result = match opcode {
+            Opcode::Nop => check(*sqe == bare(sqe, Direction::None)).map(|()| 0),
+            Opcode::IdentifyController => self.identify(sqe),
+            Opcode::EchoDma => self.echo(sqe, timeout_ms),
+            Opcode::LoadWcs => self.load_wcs(sqe),
+            Opcode::FlashInfo => self.flash_info(sqe),
+            Opcode::FlashRead => self.flash_read(sqe),
+            Opcode::FlashWriteSector => self.flash_write_sector(sqe),
+            Opcode::FlashSwitchBank => self.flash_switch_bank(sqe),
+            Opcode::PhyInfo
+            | Opcode::PhyControl
+            | Opcode::StpExec
+            | Opcode::SspExec
+            | Opcode::SspTmf
+            | Opcode::SmpExec => {
+                let (id, limit) = (CommandId { queue, tag: sqe.tag }, self.identity.address_limit());
+                let request = Request { id, sqe, limit, now_ms: self.bus.now_ms(), timeout_ms };
+                return self.transport.submit(&request, &mut self.bus);
+            }
+        };
+        Some(match result {
+            Ok(residual) => TransportOutcome { status: StatusCode::Ok, residual, detail: 0 },
+            Err(outcome) => outcome,
+        })
+    }
+
+    /// Writes the [`IdentifyData`] to the host.
+    fn identify(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
+        self.check_direct(sqe, Direction::FromDevice, IdentifyData::SIZE as u32, [0; 32])?;
+        let data = self.identity.identify_data(self.transport.enabled_phys());
+        self.bus.dma_write_host(sqe.sgl_addr, &data.to_bytes())?;
+        Ok(0)
+    }
+
+    /// Copies a buffer of the host through the staging memory to another one and returns its CRC-32.
+    fn echo(&mut self, sqe: &Sqe, timeout_ms: u32) -> Result<u32, TransportOutcome> {
+        let seed = EchoParams::from_bytes(&sqe.cmd).seed;
+        let allowed = Sqe {
+            data_len: sqe.data_len,
+            sgl_addr: sqe.sgl_addr,
+            aux_addr: sqe.aux_addr,
+            cmd: EchoParams { seed, ..EchoParams::zeroed() }.to_bytes(),
+            ..bare(sqe, Direction::Bidirectional)
+        };
+        let length = u64::from(sqe.data_len);
+        check(*sqe == allowed && (1..=MAX_TRANSFER_BYTES).contains(&sqe.data_len))?;
+        check(self.identity.reaches(sqe.sgl_addr, length) && self.identity.reaches(sqe.aux_addr, length))?;
+        check(sqe.sgl_addr.abs_diff(sqe.aux_addr) >= length)?;
+
+        let start = self.bus.now_ms();
+        let mut crc = seed;
+        for offset in (0..sqe.data_len).step_by(STAGING_SIZE) {
+            if timeout_ms != 0 && self.bus.now_ms().saturating_sub(start) >= u64::from(timeout_ms) {
+                return Err(TransportOutcome::from_status(StatusCode::Timeout));
+            }
+            let size = STAGING_SIZE.min((sqe.data_len - offset) as usize);
+            let piece = &mut self.staging[..size];
+            self.bus.dma_read_host(sqe.sgl_addr + u64::from(offset), piece)?;
+            crc = crc32_update(crc, piece);
+            self.bus.dma_write_host(sqe.aux_addr + u64::from(offset), piece)?;
+        }
+        Ok(crc)
+    }
+
+    /// Starts the transport with the microcode of the host and returns its CRC-32.
+    ///
+    /// The host sees the new capabilities before the completion of the command.
+    fn load_wcs(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
+        self.check_direct(sqe, Direction::ToDevice, sqe.data_len, [0; 32])?;
+        if sqe.data_len != WCS_SIZE as u32 {
+            return Err(WcsError::Length(sqe.data_len as usize).into());
+        }
+        self.transport.check_load()?;
+        let table = &mut self.staging[..WCS_SIZE];
+        self.bus.dma_read_host(sqe.sgl_addr, table)?;
+        let wcs = WcsImage::parse(table, AsicRevision::from_register(self.identity.asic_rev))?;
+        self.transport.load_wcs(&wcs)?;
+
+        self.identity.capabilities = self.identity.capabilities.union(self.transport.capabilities());
+        let raw = self.identity.capabilities.raw();
+        self.bus.write_table_word(TableWord::CapabilitiesLo, raw as u32);
+        self.bus.write_table_word(TableWord::CapabilitiesHi, (raw >> 32) as u32);
+        Ok(wcs.crc32())
+    }
+
+    /// Writes the [`FlashInfoData`] to the host.
+    fn flash_info(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
+        self.check_direct(sqe, Direction::FromDevice, FlashInfoData::SIZE as u32, [0; 32])?;
+        let info = self.flash.info();
+        self.bus.dma_write_host(sqe.sgl_addr, &info.to_bytes())?;
+        Ok(0)
+    }
+
+    /// Writes a part of the flash to the host.
+    fn flash_read(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
+        let offset = FlashRwParams::from_bytes(&sqe.cmd).offset;
+        self.check_direct(sqe, Direction::FromDevice, sqe.data_len, rw_params(offset))?;
+        let length = sqe.data_len as usize;
+        let is_inside = offset.checked_add(sqe.data_len).is_some_and(|end| end <= FLASH_SIZE);
+        check((1..=STAGING_SIZE).contains(&length) && is_inside)?;
+        let piece = &mut self.staging[..length];
+        self.flash.read(offset, piece);
+        self.bus.dma_write_host(sqe.sgl_addr, piece)?;
+        Ok(0)
+    }
+
+    /// Writes a sector of the flash; [`BankedFlash`] refuses the ones that must stay.
+    fn flash_write_sector(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
+        let offset = FlashRwParams::from_bytes(&sqe.cmd).offset;
+        self.check_direct(sqe, Direction::ToDevice, STAGING_SIZE as u32, rw_params(offset))?;
+        self.bus.dma_read_host(sqe.sgl_addr, self.staging)?;
+        self.flash.write_sector(offset, self.staging)?;
+        Ok(0)
+    }
+
+    /// Selects the bank of the next start.
+    fn flash_switch_bank(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
+        let target_bank = FlashSwitchParams::from_bytes(&sqe.cmd).target_bank;
+        let params = FlashSwitchParams { target_bank, magic: SWITCH_MAGIC, ..FlashSwitchParams::zeroed() };
+        check(*sqe == Sqe { cmd: params.to_bytes(), ..bare(sqe, Direction::None) })?;
+        let target = FlashBank::from_raw(target_bank).ok_or(INVALID_PARAM)?;
+        self.select_bank(target)?;
+        Ok(0)
+    }
+
+    /// Writes the selector when the bank has a valid image. It moves no data to or from the host.
+    pub(crate) fn select_bank(&mut self, target: FlashBank) -> Result<(), FlashError> {
+        self.flash.switch_bank(target, self.staging)
+    }
+
+    /// Checks a command with one direct buffer of `length` bytes and the parameters `cmd`: every other field is 0.
+    fn check_direct(
+        &self,
+        sqe: &Sqe,
+        direction: Direction,
+        length: u32,
+        cmd: [u8; 32],
+    ) -> Result<(), TransportOutcome> {
+        let allowed = Sqe { data_len: length, sgl_addr: sqe.sgl_addr, cmd, ..bare(sqe, direction) };
+        check(*sqe == allowed && self.identity.reaches(sqe.sgl_addr, u64::from(length)))
+    }
+}
+
+/// The result of a command with a field that is out of range, or with one that has to be 0 and is not.
+const INVALID_PARAM: TransportOutcome = TransportOutcome::from_status(StatusCode::InvalidParam);
+
+/// Returns the entry with the opcode and the tag of `sqe`, a direction and 0 in every other field.
+///
+/// A command compares its entry with this one plus the fields it uses, so a value where the protocol wants 0 is an
+/// error, whatever the field.
+pub(crate) fn bare(sqe: &Sqe, direction: Direction) -> Sqe {
+    Sqe { opcode: sqe.opcode, flags: SqeFlags::new(direction).raw(), tag: sqe.tag, ..Sqe::zeroed() }
+}
+
+/// Returns the parameters of a read or a write of the flash.
+fn rw_params(offset: u32) -> [u8; 32] {
+    FlashRwParams { offset, ..FlashRwParams::zeroed() }.to_bytes()
+}
+
+fn check(valid: bool) -> Result<(), TransportOutcome> {
+    if valid { Ok(()) } else { Err(INVALID_PARAM) }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "pm8011-hba"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+# The logic that has tests is in the library.
+[[bin]]
+name = "pm8011-hba"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+pm8011-boot = { path = "../pm8011-boot" }
+pm8011-pac = { path = "../pm8011-pac" }
+pm8011-proto = { path = "../../../driver/protocol" }
+
+[lints]
+workspace = true

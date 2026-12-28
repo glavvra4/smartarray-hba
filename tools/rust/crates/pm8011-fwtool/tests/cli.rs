@@ -1,0 +1,742 @@
+//! The contract of the command line: exit codes, output, files.
+
+#![allow(clippy::unwrap_used, reason = "clippy exempts the test functions, but not their helpers")]
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::{env, fs, process};
+
+use pm8011_image::checksum::recalculate_checksum8;
+use pm8011_image::{CpqLzhContainer, build_hba_image, build_mips_park_elf, replace_container};
+
+#[path = "../../pm8011-image/tests/common/aap2.rs"]
+mod aap2;
+#[path = "../../pm8011-image/tests/common/mod.rs"]
+mod common;
+#[path = "../../pm8011-image/tests/common/live.rs"]
+mod live;
+
+/// A directory of one test, removed with it.
+struct Workdir(PathBuf);
+
+impl Workdir {
+    fn new(test: &str) -> Self {
+        let path = env::temp_dir().join(format!("pm8011-fwtool-{test}-{}", process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for Workdir {
+    fn drop(&mut self) {
+        // A leftover in the temporary directory is no reason to fail.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs the program; returns the exit code, the standard output and the standard error.
+fn fwtool<A: AsRef<OsStr>>(args: &[A]) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pm8011-fwtool")).args(args).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (output.status.code(), text(output.stdout), text(output.stderr))
+}
+
+const INSPECTED: &str = "\
+Size:         4194304 B
+SHA-256:      a2f53747f16d7508e99ce95d310c0cd3115d28b0714bb34aba94cd0278f70352
+ILA checksum: 0x00 (0x010000..0x390000, expected 0x00)
+
+SANDMAN
+  0x010000  BB=2.00 FW=6.63
+  0x3f0000  BB=2.00 FW=6.63
+
+boot_cfg PCIe @ 0x281060
+  device 103c:323a
+  subsystem 103c:3241 (HPE Smart Array P212) (boot_cfg default; ILA overrides actual ID)
+  BAR0   0x001fffff
+  BAR1   0x00000000
+  BAR2   0x00000fff
+  BAR3   0x00000000
+  BAR4   0x00000001
+  BAR5   0x00000000
+  ExpROM 0x0007ffff
+  class/rev 0x73747576
+  flags 0x71, capabilities 0x72
+  default MSI-X vector 0x03 (0x280084)
+  CfgTable BAR offset 0x18 (0x280085)
+
+boot_cfg ATU
+  outbound 0  AXI 0x0102030405060708 -> PCI 0x2122232425262728  mask 0x4142434445464748  attr 0x61626364
+  outbound 1  AXI 0x090a0b0c0d0e0f10 -> PCI 0x292a2b2c2d2e2f30  mask 0x494a4b4c4d4e4f50  attr 0x65666768
+  outbound 2  AXI 0x1112131415161718 -> PCI 0x3132333435363738  mask 0x5152535455565758  attr 0x696a6b6c
+  outbound 3  AXI 0x191a1b1c1d1e1f20 -> PCI 0x393a3b3c3d3e3f40  mask 0x595a5b5c5d5e5f60  attr 0x6d6e6f70
+  inbound 0   AXI 0x00000088898a8b8c  mask 0x8d8e8f90
+  inbound 1   AXI 0x0000009495969798  mask 0x999a9b9c
+  inbound 2   AXI 0x000000a0a1a2a3a4  mask 0xa5a6a7a8
+  inbound 3   AXI 0x000000acadaeafb0  mask 0xb1b2b3b4
+  ExpROM      AXI 0x0000007c7d7e7f80  mask 0x81828384
+
+boot_cfg: tables
+  GSM        queue 9: depth 0x400, 3 of 128 rings active
+  ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
+  initstring 4 records, keys: 0x01 0x06 0xf0
+  CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+
+Option ROM
+  0x340000     1024 B  103c:323a  x86 Legacy
+  0x340400      512 B  103c:3230  EFI
+
+cinfo @ 0x00ea20
+  0x00f000        4 B  -> 0x9fc1d000  uncompressed
+  0x00f004        4 B  -> 0x9fc24e30  uncompressed
+  0x00f008       32 B  -> 0x9fc1d5d8  GHS-LZSS
+
+CPQ_LZH
+  0x010100        8 B  firmware.stp  meta be00007b30
+  0x1c0000       11 B  HOSTINIT.TMP  meta 9100007b30
+  0x1c6000        4 B  orca.tmp      meta a500007b30
+  0x200000        9 B  aap2.mem      meta da00007b30
+  0x240000       13 B  aap2_zmr.mem  meta 5300007b30
+  0x290000        9 B  aap1.mem      meta d900007b30
+  0x2a0000       13 B  aap1_zmr.mem  meta 5200007b30
+  0x2c0000       30 B  flash.tmp     meta e400007b30
+";
+
+#[test]
+fn inspect_describes_the_image() {
+    let dir = Workdir::new("inspect");
+    let image = dir.file("firmware.bin", &common::synthetic_image());
+    assert_eq!(fwtool(&["inspect".as_ref(), image.as_os_str()]), (Some(0), INSPECTED.to_owned(), String::new()));
+}
+
+const INSPECTED_DUMP: &str = "\
+Size:          8388608 B (flash dump, 2 x 4 MiB banks)
+SHA-256:       7fa135d1a5b0cf937800286fa0d12eebb1456775f2c4b0bab845b3ebf6bf3e80
+Bank selector: 0x02 (bank 2) @ 0x400000
+
+Bank 1 @ 0x000000
+  SHA-256    a2f53747f16d7508e99ce95d310c0cd3115d28b0714bb34aba94cd0278f70352
+  ILA sum    0x00 (expected 0x00)
+  CRC-32     valid for all slots (6)
+  SANDMAN    BB=2.00 FW=6.63
+  subsystem 103c:3241 (HPE Smart Array P212) (boot_cfg default; ILA overrides actual ID)
+  GSM        queue 9: depth 0x400, 3 of 128 rings active
+  ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
+  initstring 4 records, keys: 0x01 0x06 0xf0
+  CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+  CPQ_LZH containers: 8
+
+Bank 2 @ 0x400000
+  SHA-256    36da5422c8f1cb0e8693f1b79ebc1bc253854b5c3c2089686bde0cb39036ea9e
+  ILA sum    0x1a (expected 0x00)
+  CRC-32     valid for all slots (6)
+  SANDMAN    BB=2.00 FW=6.64
+  subsystem 103c:3245 (HPE Smart Array P410i) (boot_cfg default; ILA overrides actual ID)
+  GSM        queue 9: depth 0x400, 3 of 128 rings active
+  ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
+  initstring 4 records, keys: 0x01 0x06 0xf0
+  CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+  CPQ_LZH containers: 7
+";
+
+#[test]
+fn inspect_describes_both_banks_of_a_dump() {
+    let dir = Workdir::new("inspect-dump");
+    let mut dump = common::synthetic_image().repeat(2);
+    // The second bank differs in every line of its summary.
+    let bank = &mut dump[0x40_0000..];
+    bank[0] = 2;
+    bank[0x28_1065] = 0x45;
+    bank[0x01_0018] = b'4';
+    bank[0x2c_0000] = b'X';
+    let path = dir.file("dump.bin", &dump);
+    assert_eq!(fwtool(&["inspect".as_ref(), path.as_os_str()]), (Some(0), INSPECTED_DUMP.to_owned(), String::new()));
+}
+
+#[test]
+fn inspect_tells_an_erased_bank_from_a_damaged_one() {
+    let dir = Workdir::new("inspect-second-bank");
+    let image = common::synthetic_image();
+    let mut damaged = image.clone();
+    damaged[0x28_0001] = 0;
+    let no_boot_cfg = "  not a firmware image: missing boot_cfg signature 00 a5 5a 96 69 @ 0x280000\n";
+    let cases = [("erased", vec![0xff; image.len()], "  erased\n"), ("damaged", damaged, no_boot_cfg)];
+    for (case, second, expected) in cases {
+        let path = dir.file(case, &[image.clone(), second].concat());
+        let (code, stdout, stderr) = fwtool(&["inspect".as_ref(), path.as_os_str()]);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{case}");
+        assert!(stdout.contains("\nBank selector: 0xff (neither 1 nor 2) @ 0x400000\n"), "{case}: {stdout}");
+        let (_, bank) = stdout.split_once("\nBank 2 @ 0x400000\n").unwrap();
+        assert_eq!(bank, expected, "{case}");
+    }
+}
+
+#[test]
+fn verify_reports_every_failed_check() {
+    let dir = Workdir::new("verify");
+    let good = common::synthetic_image();
+    let image = dir.file("good.bin", &good);
+    let expected = "\
+[OK  ] headers: SANDMAN, boot_cfg, Option ROM, cinfo
+[OK  ] ILA checksum: 0x00
+[OK  ] slot firmware.stp CRC-32: 0x83729d65
+[OK  ] slot uncompressed IOP CRC-32: 0x59b4ae88
+[OK  ] slot aap2.mem CRC-32: 0x31298e7d
+[OK  ] slot aap2_zmr.mem CRC-32: 0x27cc1322
+[OK  ] slot aap1.mem CRC-32: 0x16c0a6c3
+[OK  ] slot aap1_zmr.mem CRC-32: 0xe4826a39
+[OK  ] boot_cfg slot table: aap1.mem, aap2.mem, firmware.stp
+[OK  ] firmware.stp: 8 B
+[OK  ] HOSTINIT.TMP: 11 B
+[OK  ] orca.tmp: 4 B
+[OK  ] aap2.mem: 9 B
+[OK  ] aap2_zmr.mem: 13 B
+[OK  ] aap1.mem: 9 B
+[OK  ] aap1_zmr.mem: 13 B
+[OK  ] flash.tmp: 30 B
+[OK  ] cinfo[0]: 4 B
+[OK  ] cinfo[1]: 4 B
+[OK  ] cinfo[2]: 28 B
+[OK  ] ILA version: 02.31
+";
+    assert_eq!(fwtool(&["verify".as_ref(), image.as_os_str()]), (Some(0), expected.to_owned(), String::new()));
+
+    let mut bad = good;
+    // A container that is not an ELF, under the old CRC of its slot, a wrong checksum, a missing container, no ILA
+    // version, another slot of AAP1 in `boot_cfg`.
+    let aap2 = CpqLzhContainer::encode("aap2.mem", [0; 5], b"not ELF").unwrap();
+    bad[0x20_0000..0x20_0000 + aap2.len()].copy_from_slice(&aap2);
+    bad[0x1c_0014] ^= 1;
+    bad[0x2c_0000] = b'X';
+    let version = bad[..0x1_0000].windows(3).position(|window| window == b"PMC").unwrap();
+    bad[version] = b'X';
+    bad[0x28_1011] = 0x2a;
+    recalculate_checksum8(&mut bad).unwrap();
+    bad[0x30_0000] = 0;
+    let image = dir.file("bad.bin", &bad);
+    let expected = "\
+[OK  ] headers: SANDMAN, boot_cfg, Option ROM, cinfo
+[FAIL] ILA checksum: 0x01, expected 0x00
+[OK  ] slot firmware.stp CRC-32: 0x83729d65
+[OK  ] slot uncompressed IOP CRC-32: 0x59b4ae88
+[FAIL] slot aap2.mem CRC-32: 0x42c25673, trailer has 0x31298e7d
+[OK  ] slot aap2_zmr.mem CRC-32: 0x27cc1322
+[OK  ] slot aap1.mem CRC-32: 0x16c0a6c3
+[OK  ] slot aap1_zmr.mem CRC-32: 0xe4826a39
+[FAIL] boot_cfg slot table: slot aap1.mem entry points to 0xb82a0000, 0x10000 B, which does not match image slot
+[OK  ] firmware.stp: 8 B
+[FAIL] HOSTINIT.TMP: unpacked data checksum is 0x91, header has 0x90
+[OK  ] orca.tmp: 4 B
+[FAIL] aap2.mem: data does not start with \"\\x7fELF\"
+[OK  ] aap2_zmr.mem: 13 B
+[OK  ] aap1.mem: 9 B
+[OK  ] aap1_zmr.mem: 13 B
+[FAIL] flash.tmp: container not found in image
+[OK  ] cinfo[0]: 4 B
+[OK  ] cinfo[1]: 4 B
+[OK  ] cinfo[2]: 28 B
+[FAIL] ILA version: missing string \"PMC ILA: ILA version: \"
+";
+    let failed = "pm8011-fwtool: checks failed: 7\n".to_owned();
+    assert_eq!(fwtool(&["verify".as_ref(), image.as_os_str()]), (Some(1), expected.to_owned(), failed));
+}
+
+/// Optional test against the proprietary HPE stock 6.64 firmware image.
+/// Set `PM8011_STOCK_FW` to the image path to run it; skips cleanly when unset or missing.
+#[test]
+fn verify_accepts_the_stock_image() {
+    let Some(image) = env::var_os("PM8011_STOCK_FW").map(PathBuf::from) else {
+        return;
+    };
+    if !image.exists() {
+        return;
+    }
+    let (code, stdout, stderr) = fwtool(&["verify".as_ref(), image.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.ends_with("\n[OK  ] ILA version: 02.31\n"), "{stdout}");
+
+    let dir = Workdir::new("stock-wcs");
+    let (code, stdout, stderr) = fwtool(&["extract-wcs".as_ref(), image.as_os_str(), dir.0.join("out").as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let known: Vec<_> = stdout.lines().filter_map(|line| line.rsplit_once("  ")).map(|(_, known)| known).collect();
+    assert_eq!(known, ["matches 6.64 rev B", "matches 6.64 rev C"]);
+}
+
+/// Returns a dump of a card: the synthetic image in the first bank, one with another `aap1.mem` in the second one.
+fn live_dump() -> (Vec<u8>, Vec<u8>) {
+    let first = common::synthetic_image();
+    let second = replace_container(&first, "aap1.mem", b"\x7fELF mine", None).unwrap();
+    (live::dump(&first, &second, 2), second)
+}
+
+const INSPECTED_LIVE_DUMP: &str = "  \
+  image without ILA: selector sector occupies its space
+  SHA-256    34af291aa066a03c74024042ecaff5b21693ca75b5a777aabd634fece524e00b (0x410000..0x78ffff)
+  ILA sum    0x00 (expected 0x00)
+  CRC-32     valid for all slots (6)
+  SANDMAN    BB=2.00 FW=6.63
+  SANDMAN    none (tail @ 0x7f0000)
+  subsystem 103c:3241 (HPE Smart Array P212) (boot_cfg default; ILA overrides actual ID)
+  GSM        queue 9: depth 0x400, 3 of 128 rings active
+  ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
+  initstring 4 records, keys: 0x01 0x06 0xf0
+  CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+  CPQ_LZH containers: 8
+";
+
+#[test]
+fn inspect_describes_a_second_bank_without_an_ila() {
+    let dir = Workdir::new("inspect-live");
+    let (mut dump, _) = live_dump();
+    let path = dir.file("dump.bin", &dump);
+    let (code, stdout, stderr) = fwtool(&["inspect".as_ref(), path.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let (_, bank) = stdout.split_once("\nBank 2 @ 0x400000\n").unwrap();
+    assert_eq!(bank, INSPECTED_LIVE_DUMP);
+
+    // A damaged slot, no mark of the initstring and of a CLD table, another slot table, a header at the end.
+    dump[0x4b_0000] = 0;
+    dump[0x68_160b] = 0;
+    dump[0x6b_8000] = 0;
+    dump[0x68_1029] = 0;
+    dump.copy_within(0x41_0000..0x41_0100, 0x7f_0000);
+    let path = dir.file("damaged.bin", &dump);
+    let (_, stdout, _) = fwtool(&["inspect".as_ref(), path.as_os_str()]);
+    let (_, bank) = stdout.split_once("\nBank 2 @ 0x400000\n").unwrap();
+    let expected = [
+        "  CRC-32     MISMATCH: uncompressed IOP",
+        "  SANDMAN    BB=2.00 FW=6.63 (tail @ 0x7f0000)",
+        "  ILA slots  0xb8290000+0x10000, 0xb8000000+0x40000, 0xb8010100+0x9ff00 — MISMATCH: \
+         slot aap2.mem entry points to 0xb8000000, 0x40000 B, which does not match image slot",
+        "  initstring unreadable: byte 0x160b is 0x00, expected 0xa5",
+        "  CLD        none, SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)",
+    ];
+    for line in expected {
+        assert!(bank.lines().any(|found| found == line), "{line}\n{bank}");
+    }
+}
+
+#[test]
+fn extract_bank_writes_an_image_that_verify_accepts_and_overwrites_nothing() {
+    let dir = Workdir::new("extract-bank");
+    let (dump, second) = live_dump();
+    let path = dir.file("dump.bin", &dump);
+    let output = dir.0.join("bank.bin");
+    let args = |bank| ["extract-bank".as_ref(), path.as_os_str(), bank, output.as_os_str()];
+    let expected = "\
+ILA:     0x000000..0x00ffff of dump, from bank 1
+Bank 2:  0x410000..0x7fffff of dump
+SANDMAN: bank 2 @ 0x7f0000 is erased, copied header from @ 0x010000 to @ 0x3f0000
+SHA-256: 1c8ac6142b8367c6d624bce39b514a4b71e81819fe30027d744677b9c4755276
+";
+    assert_eq!(fwtool(&args("2".as_ref())), (Some(0), expected.to_owned(), String::new()));
+    assert!(fs::read(&output).unwrap() == second);
+    assert_eq!(fwtool(&["verify".as_ref(), output.as_os_str()]).0, Some(0));
+
+    fs::write(&output, b"mine").unwrap();
+    assert_eq!(fwtool(&args("2".as_ref())).0, Some(1));
+    assert_eq!(fs::read(&output).unwrap(), b"mine");
+
+    fs::remove_file(&output).unwrap();
+    let expected = "\
+Bank 1:  0x000000..0x3fffff of dump unchanged
+SHA-256: a2f53747f16d7508e99ce95d310c0cd3115d28b0714bb34aba94cd0278f70352
+";
+    assert_eq!(fwtool(&args("1".as_ref())), (Some(0), expected.to_owned(), String::new()));
+    assert!(fs::read(&output).unwrap() == common::synthetic_image());
+}
+
+#[test]
+fn extract_bank_refuses_a_damaged_bank_and_writes_nothing() {
+    let dir = Workdir::new("damaged-bank");
+    let (good, _) = live_dump();
+    let output = dir.0.join("bank.bin");
+    let run = |name: &str, dump: &[u8]| {
+        let path = dir.file(name, dump);
+        let result = fwtool(&["extract-bank".as_ref(), path.as_os_str(), "2".as_ref(), output.as_os_str()]);
+        assert!(!output.exists(), "{name}");
+        (path, result)
+    };
+    let mut dump = good.clone();
+    dump[0x70_0000] = 0;
+    let (path, result) = run("sum.bin", &dump);
+    let error = format!("pm8011-fwtool: {path:?}, bank 2: ILA checksum is 0x01, expected 0x00\n");
+    assert_eq!(result, (Some(1), String::new(), error));
+
+    // The sums do not cover the ILA of the first bank, the report of the checks does.
+    let mut dump = good;
+    let version = dump.windows(3).position(|window| window == b"PMC").unwrap();
+    dump[version] = b'X';
+    let (_, (code, stdout, stderr)) = run("ila.bin", &dump);
+    assert_eq!((code, stderr.as_str()), (Some(1), "pm8011-fwtool: checks failed: 1\n"));
+    assert!(stdout.ends_with("\n[FAIL] ILA version: missing string \"PMC ILA: ILA version: \"\n"), "{stdout}");
+}
+
+const COMPARED_BANKS: &str = "\
+[!] SHA-256 of full 4 MiB: a2f53747f16d7508e99ce95d310c0cd3115d28b0714bb34aba94cd0278f70352 -> fb8cb0d097b2c0e09eedec355d98fb2e094f4fbcf26f4dc58117a03f9c8d4d15
+[!] SHA-256 0x010000..0x38ffff: 7fd95c9385ecf9c16382621e060780a6deeecbffb977b0718a4dd4511a440e40 -> 34af291aa066a03c74024042ecaff5b21693ca75b5a777aabd634fece524e00b
+[=] SANDMAN: BB=2.00 FW=6.63
+[!] ILA: SHA-256 581f9b1e6dd42dee4af2643be701375eb422a356846d59da9b3cf31a2680bf9f -> none, selector sector occupies its space
+[=] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212)
+[=] boot_cfg GSM: queue 9: depth 0x400, 3 of 128 rings active
+[=] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
+[=] boot_cfg initstring: 4 records, keys: 0x01 0x06 0xf0
+[=] CLD: SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+[=] Option ROM: 1536 B, CRC-32 0x210225c9
+[=] slot firmware.stp: CRC-32 0x83729d65
+[=] slot uncompressed IOP: CRC-32 0x59b4ae88
+[=] slot aap2.mem: CRC-32 0x31298e7d
+[=] slot aap2_zmr.mem: CRC-32 0x27cc1322
+[!] slot aap1.mem: CRC-32 0x16c0a6c3 -> CRC-32 0x649952d4
+[=] slot aap1_zmr.mem: CRC-32 0xe4826a39
+[=] container firmware.stp: 8 B, CRC-32 0x2f85a864
+[=] container HOSTINIT.TMP: 11 B, CRC-32 0xe038ee85
+[=] container orca.tmp: 4 B, CRC-32 0x0e066c86
+[=] container aap2.mem: 9 B, CRC-32 0xba7f6ec8
+[=] container aap2_zmr.mem: 13 B, CRC-32 0xca1c9809
+[!] container aap1.mem: 9 B, CRC-32 0xb73c4811 -> 9 B, CRC-32 0x28ba421a
+[=] container aap1_zmr.mem: 13 B, CRC-32 0x110b309e
+[=] container flash.tmp: 30 B, CRC-32 0x2fb4506b
+[!] tail 0x390000..0x3fffff: SANDMAN BB=2.00 FW=6.63 -> no SANDMAN
+
+Differences: 6
+";
+
+#[test]
+fn diff_compares_the_banks_of_a_dump() {
+    let dir = Workdir::new("diff-banks");
+    let (mut dump, _) = live_dump();
+    let path = dir.file("dump.bin", &dump);
+    let expected =
+        format!("A: {path:?}, bank 1\nB: {path:?}, bank 2; offsets are relative to bank start\n\n{COMPARED_BANKS}");
+    assert_eq!(fwtool(&["diff".as_ref(), path.as_os_str()]), (Some(0), expected, String::new()));
+
+    dump[0x40_0001..].fill(0xff);
+    let path = dir.file("erased.bin", &dump);
+    let error = format!("pm8011-fwtool: {path:?}, bank 2: bank is erased\n");
+    assert_eq!(fwtool(&["diff".as_ref(), path.as_os_str()]), (Some(1), String::new(), error));
+}
+
+#[test]
+fn diff_names_every_part_that_differs_between_two_images() {
+    let dir = Workdir::new("diff-images");
+    let good = common::synthetic_image();
+    let a = dir.file("a.bin", &good);
+    let run = |b: &Path| {
+        let (code, stdout, stderr) = fwtool(&["diff".as_ref(), a.as_os_str(), b.as_os_str()]);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        let is_different = |line: &&str| line.starts_with("[!]");
+        let parts: Vec<_> = stdout.lines().filter(is_different).map(str::to_owned).collect();
+        assert!(stdout.ends_with(&format!("\n\nDifferences: {}\n", parts.len())), "{stdout}");
+        parts
+    };
+    assert_eq!(run(&a), [""; 0]);
+
+    let mut other = good;
+    let patches: [(usize, &[u8]); 13] = [
+        (0, b"\0"),
+        (0x01_0018, b"4"),
+        (0x0b_0000, b"\0"),
+        (0x1c_0014, b"\0"),
+        (0x28_0684, b"\0\x08"),
+        (0x28_0693, b"\x10"),
+        (0x28_101f, b"\0"),
+        (0x28_1065, b"\x45"),
+        (0x28_1613, b"\x01"),
+        (0x2b_8010, b"\0"),
+        (0x2c_0007, b"other.tmp"),
+        (0x34_0100, b"\0"),
+        (0x3a_0000, b"\0"),
+    ];
+    for (offset, patch) in patches {
+        other[offset..offset + patch.len()].copy_from_slice(patch);
+    }
+    let b = dir.file("b.bin", &other);
+    let expected = [
+        "[!] SANDMAN: BB=2.00 FW=6.63 -> BB=2.00 FW=6.64",
+        "[!] ILA: SHA-256 581f9b1e6dd42dee4af2643be701375eb422a356846d59da9b3cf31a2680bf9f -> SHA-256 87bcc190161b874f75e35a4725d0f980713c24f12be4e6a4c3870effa04caefc",
+        "[!] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212) -> subsystem 103c:3245 (HPE Smart Array P410i)",
+        "[!] boot_cfg GSM: queue 9: depth 0x400, 3 of 128 rings active -> queue 9: depth 0x410, 4 of 128 rings active",
+        "[!] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp), contents differ",
+        "[!] boot_cfg initstring: 4 records, keys: 0x01 0x06 0xf0, contents differ",
+        "[!] CLD: SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE), contents differ",
+        "[!] Option ROM: 1536 B, CRC-32 0x210225c9 -> 1536 B, CRC-32 0x0e3e6652",
+        "[!] slot uncompressed IOP: CRC-32 0x59b4ae88 -> CRC-32 0x3c6d24dc",
+        "[!] container HOSTINIT.TMP: 11 B, CRC-32 0xe038ee85 -> failed to decompress: unpacked data checksum is 0x91, header has 0x00",
+        "[!] container flash.tmp: 30 B, CRC-32 0x2fb4506b -> missing",
+        "[!] container other.tmp: missing -> 30 B, CRC-32 0x2fb4506b",
+        "[!] tail 0x390000..0x3fffff: SANDMAN BB=2.00 FW=6.63, contents differ",
+    ];
+    // The two digests of the whole come first.
+    assert_eq!(run(&b)[2..], expected);
+}
+
+#[test]
+fn extract_writes_every_component_and_overwrites_nothing() {
+    let dir = Workdir::new("extract");
+    let bytes = common::synthetic_image();
+    let image = dir.file("firmware.bin", &bytes);
+    let out = dir.0.join("new/out");
+    let args = ["extract".as_ref(), image.as_os_str(), out.as_os_str()];
+    let (code, _, stderr) = fwtool(&args);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+
+    let mut names: Vec<_> =
+        fs::read_dir(&out).unwrap().map(|it| it.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    let expected = [
+        "HOSTINIT.TMP",
+        "aap1.mem",
+        "aap1_zmr.mem",
+        "aap2.mem",
+        "aap2_zmr.mem",
+        "cinfo_0.bin",
+        "cinfo_1.bin",
+        "cinfo_2.bin",
+        "firmware.stp",
+        "flash.tmp",
+        "option_rom.bin",
+        "orca.tmp",
+    ];
+    assert_eq!(names, expected);
+    let read = |name: &str| fs::read(out.join(name)).unwrap();
+    assert_eq!(read("aap1.mem"), b"\x7fELF aap1");
+    assert_eq!(read("cinfo_2.bin"), b"PMC ILA: ILA version: 02.31\n");
+    assert_eq!(read("option_rom.bin"), &bytes[0x34_0000..0x34_0600]);
+
+    fs::write(out.join("firmware.stp"), b"mine").unwrap();
+    assert_eq!(fwtool(&args).0, Some(1));
+    assert_eq!(read("firmware.stp"), b"mine");
+}
+
+#[test]
+fn extract_wcs_writes_both_tables_and_overwrites_nothing() {
+    let dir = Workdir::new("extract-wcs");
+    let elf = aap2::elf();
+    let bytes = replace_container(&common::synthetic_image(), "aap2.mem", &elf, None).unwrap();
+    let image = dir.file("firmware.bin", &bytes);
+    let out = dir.0.join("new/out");
+    let args = ["extract-wcs".as_ref(), image.as_os_str(), out.as_os_str()];
+    let expected = "\
+wcs_rev1.bin  VMA 0x9c871000  ELF 0x000200  SHA-256 8a007b287d8c8e98534a5e3237cd20a50167935791d3d50559b88237e2992ad2  not from 6.64: unknown table
+wcs_rev2.bin  VMA 0x9c871800  ELF 0x000a00  SHA-256 7b3967db35b86e6210a6cf4c17d129204e262585b921fb97c309f0ee7215977c  not from 6.64: unknown table
+";
+    assert_eq!(fwtool(&args), (Some(0), expected.to_owned(), String::new()));
+    assert_eq!(fs::read(out.join("wcs_rev1.bin")).unwrap(), elf[0x200..0xa00]);
+    assert_eq!(fs::read(out.join("wcs_rev2.bin")).unwrap(), elf[0xa00..0x1200]);
+
+    fs::write(out.join("wcs_rev1.bin"), b"mine").unwrap();
+    assert_eq!(fwtool(&args).0, Some(1));
+    assert_eq!(fs::read(out.join("wcs_rev1.bin")).unwrap(), b"mine");
+}
+
+#[test]
+fn extract_wcs_names_what_is_missing_and_writes_nothing() {
+    let dir = Workdir::new("no-wcs");
+    let mut bytes = common::synthetic_image();
+    let out = dir.0.join("out");
+    let stderr_for = |name, bytes: &[u8]| {
+        let image = dir.file(name, bytes);
+        let (code, stdout, stderr) = fwtool(&["extract-wcs".as_ref(), image.as_os_str(), out.as_os_str()]);
+        assert_eq!((code, stdout.as_str(), out.exists()), (Some(1), "", false), "{name}");
+        stderr
+    };
+    let not_elf32 = "pm8011-fwtool: aap2.mem: not a little-endian MIPS ELF32: class is not ELF32\n";
+    assert_eq!(stderr_for("other.bin", &bytes), not_elf32);
+    bytes[0x20_0000] = b'X';
+    assert_eq!(stderr_for("absent.bin", &bytes), "pm8011-fwtool: aap2.mem: container aap2.mem not found in image\n");
+}
+
+#[test]
+fn patch_ila_checksum_writes_a_copy_with_a_zero_sum_and_overwrites_nothing() {
+    let dir = Workdir::new("patch");
+    let good = common::synthetic_image();
+    let mut bad = good.clone();
+    bad[0x38_ffff] = 0x97;
+    // A boot block of one's own: no table of the stock ILA.
+    bad[..0x1_0000].fill(0xff);
+    let input = dir.file("input.bin", &bad);
+    let output = dir.0.join("output.bin");
+    let args = ["patch-ila-checksum".as_ref(), input.as_os_str(), output.as_os_str()];
+    let expected = "ILA checksum: 0xa9 -> 0x00\nByte 0x38ffff: 0x97 -> 0xee\n";
+    assert_eq!(fwtool(&args), (Some(0), expected.to_owned(), String::new()));
+    let written = fs::read(&output).unwrap();
+    assert!(written[..0x38_ffff] == bad[..0x38_ffff] && written[0x38_ffff..] == good[0x38_ffff..]);
+    assert!(fs::read(&input).unwrap() == bad);
+
+    fs::write(&output, b"mine").unwrap();
+    assert_eq!(fwtool(&args).0, Some(1));
+    assert_eq!(fs::read(&output).unwrap(), b"mine");
+    let short = dir.file("short.bin", b"short");
+    let other = dir.0.join("other.bin");
+    let args = ["patch-ila-checksum".as_ref(), short.as_os_str(), other.as_os_str()];
+    assert_eq!((fwtool(&args).0, other.exists()), (Some(1), false));
+}
+
+#[test]
+fn patch_bootblock_writes_a_copy_with_the_block_and_a_zero_sum_and_overwrites_nothing() {
+    let dir = Workdir::new("patch-bootblock");
+    let good = common::synthetic_image();
+    let mut bad = good.clone();
+    bad[0x38_ffff] = 0x97;
+    let base = dir.file("base.bin", &bad);
+    let block = dir.file("boot.bin", b"boot");
+    let output = dir.0.join("output.bin");
+    let args = ["patch-bootblock".as_ref(), base.as_os_str(), block.as_os_str(), output.as_os_str()];
+    let expected = "Bootblock:    4 B of 65536 B, remainder erased\nILA checksum: 0xa9 -> 0x00\n";
+    assert_eq!(fwtool(&args), (Some(0), expected.to_owned(), String::new()));
+    let written = fs::read(&output).unwrap();
+    assert!(written[..4] == *b"boot" && written[4..0x1_0000].iter().all(|byte| *byte == 0xff));
+    assert!(written[0x1_0000..] == good[0x1_0000..]);
+    assert!(fs::read(&base).unwrap() == bad);
+
+    fs::write(&output, b"mine").unwrap();
+    assert_eq!(fwtool(&args).0, Some(1));
+    assert_eq!(fs::read(&output).unwrap(), b"mine");
+}
+
+#[test]
+fn patch_bootblock_names_the_file_of_a_wrong_size_and_writes_nothing() {
+    let dir = Workdir::new("bad-bootblock");
+    let base = dir.file("base.bin", &common::synthetic_image());
+    let long = dir.file("long.bin", &[0; 0x1_0001]);
+    let output = dir.0.join("output.bin");
+    let block_error = format!("{long:?}: bootblock size is 65537 B, expected 1 to 65536 B");
+    let base_error =
+        format!("{long:?} is not a PM8011 firmware image: image size is 65537 B, expected exactly 4194304 B (4 MiB)");
+    for (base, block, error) in [(&base, &long, block_error), (&long, &base, base_error)] {
+        let args = ["patch-bootblock".as_ref(), base.as_os_str(), block.as_os_str(), output.as_os_str()];
+        assert_eq!(fwtool(&args), (Some(1), String::new(), format!("pm8011-fwtool: {error}\n")));
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn replace_container_writes_a_copy_that_verify_accepts_and_overwrites_nothing() {
+    let dir = Workdir::new("replace");
+    let base_bytes = common::synthetic_image();
+    let base = dir.file("base.bin", &base_bytes);
+    let payload = dir.file("payload.elf", b"\x7fELF mine");
+    let output = dir.0.join("output.bin");
+    let args = |name| ["replace-container".as_ref(), base.as_os_str(), name, payload.as_os_str(), output.as_os_str()];
+    let expected = "\
+Container:     aap1.mem @ 0x290000, 9 B -> 39 B
+Slot CRC-32:   0x649952d4
+Byte 0x38ffff: 0xee -> 0x1a
+";
+    assert_eq!(fwtool(&args("aap1.mem".as_ref())), (Some(0), expected.to_owned(), String::new()));
+    assert!(fs::read(&base).unwrap() == base_bytes);
+    let written = fs::read(&output).unwrap();
+    assert!(written == replace_container(&base_bytes, "aap1.mem", b"\x7fELF mine", None).unwrap());
+    assert_eq!(fwtool(&["verify".as_ref(), output.as_os_str()]).0, Some(0));
+
+    fs::write(&output, b"mine").unwrap();
+    assert_eq!(fwtool(&args("aap1.mem".as_ref())).0, Some(1));
+    assert_eq!(fs::read(&output).unwrap(), b"mine");
+
+    fs::remove_file(&output).unwrap();
+    let absent = "pm8011-fwtool: absent.mem: container absent.mem not found in image\n".to_owned();
+    assert_eq!(fwtool(&args("absent.mem".as_ref())), (Some(1), String::new(), absent));
+    assert!(!output.exists());
+    let (code, stdout, _) = fwtool(&args("orca.tmp".as_ref()));
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("\nSlot CRC-32:   none: slot has no trailer\n"), "{stdout}");
+}
+
+#[test]
+fn check_elf_describes_a_program_or_tells_why_the_ila_refuses_it() {
+    let dir = Workdir::new("check-elf");
+    let elf = dir.file("park.elf", &build_mips_park_elf(0x8050_0000));
+    let expected = "\
+Entry point: 0x80500000
+Size:        4112 B, ILA unpack buffer is 327680 B
+
+PT_LOAD
+  0x80500000  filesz      16 B  memsz      16 B  align 0x1000  R-X
+
+ILA checks for AAP1 (aap1.mem) passed
+";
+    assert_eq!(fwtool(&["check-elf".as_ref(), elf.as_os_str()]), (Some(0), expected.to_owned(), String::new()));
+
+    let error = format!(
+        "pm8011-fwtool: {elf:?} cannot be loaded by ILA: ILA will reject segment 0: 0x10 B at 0x80500000 \
+         overlaps ILA memory 0x004a0000..0x005fffff\n"
+    );
+    let args = ["check-elf".as_ref(), elf.as_os_str(), "aap2".as_ref()];
+    assert_eq!(fwtool(&args), (Some(1), String::new(), error));
+}
+
+#[test]
+fn build_hba_image_writes_an_image_that_verify_accepts_and_overwrites_nothing() {
+    let dir = Workdir::new("build-hba");
+    let base_bytes = common::synthetic_image();
+    let program = build_mips_park_elf(0x8018_0000);
+    let base = dir.file("base.bin", &base_bytes);
+    let elf = dir.file("hba.elf", &program);
+    let output = dir.0.join("output.bin");
+    let args = |elf| ["build-hba-image".as_ref(), base.as_os_str(), elf, output.as_os_str()];
+    let expected = "\
+aap1.mem     @ 0x290000     4112 B ->    198 B  CRC-32 0x44920caf
+aap2.mem     @ 0x200000     4112 B ->    198 B  CRC-32 0xc8124cd8
+firmware.stp @ 0x010100     4112 B ->    198 B  CRC-32 0x95bc703d
+ILA checksum: 0x00
+SHA-256:      7a5b9e62973f5331c039145e51b847e6e79336c9f5cf512b0efc501b9144a864
+";
+    assert_eq!(fwtool(&args(elf.as_os_str())), (Some(0), expected.to_owned(), String::new()));
+    assert!(fs::read(&output).unwrap() == build_hba_image(&base_bytes, &program).unwrap());
+    assert_eq!(fwtool(&["verify".as_ref(), output.as_os_str()]).0, Some(0));
+
+    fs::write(&output, b"mine").unwrap();
+    assert_eq!(fwtool(&args(elf.as_os_str())).0, Some(1));
+    assert_eq!(fs::read(&output).unwrap(), b"mine");
+
+    fs::remove_file(&output).unwrap();
+    // The base is no ELF file: the error names the program, not the base.
+    let error = format!(
+        "pm8011-fwtool: {base:?} cannot be loaded by ILA: not a little-endian MIPS ELF32: missing 7f 45 4c 46 magic\n"
+    );
+    assert_eq!(fwtool(&args(base.as_os_str())), (Some(1), String::new(), error));
+    assert!(!output.exists());
+}
+
+#[test]
+fn pack_lzh_writes_a_container_that_unpacks_to_the_input() {
+    let dir = Workdir::new("pack");
+    let payload = b"\x7fELF payload ".repeat(1000);
+    let input = dir.file("input.bin", &payload);
+    let output = dir.0.join("output.cpq");
+    let (code, _, stderr) =
+        fwtool(&["pack-lzh".as_ref(), "firmware.stp".as_ref(), input.as_os_str(), output.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+
+    let packed = fs::read(&output).unwrap();
+    let container = CpqLzhContainer::parse(&packed, 0).unwrap();
+    assert_eq!(container.name().as_str(), "firmware.stp");
+    assert!(container.decompress() == Ok((payload, packed.len() - 29)));
+}
+
+#[test]
+fn failures_and_wrong_usage_have_their_exit_codes() {
+    let dir = Workdir::new("codes");
+    let short = dir.file("short.bin", b"SANDMAN");
+    let (code, stdout, stderr) = fwtool(&["inspect".as_ref(), short.as_os_str()]);
+    let expected = format!(
+        "pm8011-fwtool: {short:?} is not a PM8011 firmware image: image size is 7 B, expected exactly 4194304 B (4 MiB)\n"
+    );
+    assert_eq!((code, stdout.as_str(), stderr), (Some(1), "", expected));
+
+    assert_eq!(fwtool(&["verify".as_ref(), Path::new("/nonexistent").as_os_str()]).0, Some(1));
+    let (code, stdout, stderr) = fwtool(&["flash"]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert!(stderr.starts_with("pm8011-fwtool: unknown command \"flash\"\n\nUsage:"), "{stderr}");
+    let (code, stdout, stderr) = fwtool(&["--help"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.starts_with("Usage:"), "{stdout}");
+}

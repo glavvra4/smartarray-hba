@@ -1,0 +1,19 @@
+# The host-controller protocol, shared by the firmware (mipsel) and the host tools and tests (x86_64).
+# The crate has no dependencies: it is linked into bare-metal firmware.
+
+[package]
+name = "pm8011-proto"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+doctest = false
+
+[lints.rust]
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"

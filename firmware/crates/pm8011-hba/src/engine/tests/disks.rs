@@ -1,0 +1,1100 @@
+//! The commands to the disks from the ring of the host to the frames of the SAS block, which is a mock here.
+
+extern crate std;
+
+use core::fmt;
+use std::boxed::Box;
+use std::cell::{RefCell, RefMut};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+use pm8011_pac::sas::PhyId;
+use pm8011_pac::spc::AsicRevision;
+use pm8011_proto::crc32::crc32;
+use pm8011_proto::queue::{Cqe, Direction, SglEntry, Sqe, SqeFlags, StatusCode};
+use pm8011_proto::regs::FwState;
+use pm8011_proto::sas::{LinkRate, SmpExecCmd, SspExecCmd, SspTmfCmd, StpExecCmd, WCS_SIZE};
+
+use super::{DESTINATION, Event, READY, Rig, SOURCE, cq_addr, echo, identify, identity, nop};
+use crate::bus::TableWord;
+use crate::identity::Identity;
+use crate::sas::deferred::{DeferredTransport, SasSetup};
+use crate::sas::frame::{FrameHeader, NCQ_LOG_SIZE, ReceivedFrame, Slot};
+use crate::sas::iost::{IostEntry, IostTag};
+use crate::sas::itct::{ItctEntry, ItctTag};
+use crate::sas::phy::{LinkEvents, PhyCounters, SasHw, SasHwError, StuckSlot};
+use crate::sas::sgl::SglList;
+use crate::sas::transport::{SasMemory, SasTransport};
+use crate::sas::wcs::{WcsError, WcsImage};
+
+/// The second buffer of the commands.
+const ANSWER: u64 = 0x28_0000;
+/// The error of a PHY whose transfers do not end.
+const STUCK: SasHwError = SasHwError::Timeout("the transfers of a PHY");
+/// The first FIS of a disk.
+const SIGNATURE: [u8; 20] = [0x34, 0, 0x50, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+/// The FIS Set Device Bits of a disk whose queue has failed: the status 0x41 and the error 0x40.
+const DEVICE_BITS: [u8; 8] = [0xa1, 0, 0x41, 0x40, 0, 0, 0, 0];
+/// The element of a slot of a data descriptor.
+const SLOT: u32 = 0x9_3000;
+
+/// A step of the end of commands on a PHY that goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transfers {
+    /// The PHY starts no transfer.
+    Pause(u8),
+    /// The entry of a command was taken back.
+    Take(u16),
+    /// The PHY starts transfers again.
+    Resume(u8),
+}
+
+/// What the SAS block has been told and what it will answer.
+struct Chip {
+    set_up_result: Result<(), SasHwError>,
+    /// The CRC-32 of the microcode of each setup.
+    loaded: Vec<u32>,
+    links: [Option<LinkRate>; 8],
+    lost: [bool; 8],
+    /// The starts of the PHYs with their rates.
+    starts: Vec<(u8, u8)>,
+    hard_resets: Vec<u8>,
+    stop_result: Result<(), SasHwError>,
+    /// How many times a PHY was stopped with a wait.
+    stops: usize,
+    /// Whether the transfers of a PHY end after a pause.
+    pause_result: bool,
+    /// What was done to transfers and entries of commands, in order.
+    transfers: Vec<Transfers>,
+    /// The marks of the recovery that the device has got.
+    recovery: Vec<bool>,
+    /// The slots of data descriptors by their elements, and those given back with the memory of their queue.
+    slots: BTreeMap<u32, StuckSlot>,
+    freed: Vec<(u32, u8)>,
+    /// The lines of the log.
+    lines: Vec<String>,
+    send_result: Result<(), SasHwError>,
+    /// The entries of the devices that are attached, by their handles.
+    devices: BTreeMap<u16, [u32; 24]>,
+    /// The entries of the commands and the bytes that were transferred.
+    commands: BTreeMap<u16, [u32; 8]>,
+    transferred: u32,
+    lists: BTreeMap<u16, Vec<u32>>,
+    sent: Vec<(u8, Vec<u32>)>,
+    events: VecDeque<[u32; 4]>,
+    frames: BTreeMap<u32, (bool, Vec<u8>)>,
+    log: [u8; NCQ_LOG_SIZE],
+}
+
+impl Chip {
+    fn new() -> Self {
+        Self {
+            set_up_result: Ok(()),
+            loaded: Vec::new(),
+            links: [None; 8],
+            lost: [false; 8],
+            starts: Vec::new(),
+            hard_resets: Vec::new(),
+            stop_result: Ok(()),
+            stops: 0,
+            pause_result: true,
+            transfers: Vec::new(),
+            recovery: Vec::new(),
+            slots: BTreeMap::new(),
+            freed: Vec::new(),
+            lines: Vec::new(),
+            send_result: Ok(()),
+            devices: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            transferred: 0,
+            lists: BTreeMap::new(),
+            sent: Vec::new(),
+            events: VecDeque::new(),
+            frames: BTreeMap::new(),
+            log: [0; NCQ_LOG_SIZE],
+        }
+    }
+}
+
+/// The hardware that the transport owns and the test looks into.
+struct MockSasHw(Rc<RefCell<Chip>>);
+
+impl MockSasHw {
+    fn chip(&self) -> RefMut<'_, Chip> {
+        self.0.borrow_mut()
+    }
+}
+
+fn index(phy: PhyId) -> usize {
+    usize::from(phy.number())
+}
+
+impl SasHw for MockSasHw {
+    fn start_phy(&mut self, phy: PhyId, rates: u8) {
+        self.chip().starts.push((phy.number(), rates));
+    }
+
+    fn stop_phy(&mut self, phy: PhyId) -> Result<(), SasHwError> {
+        self.chip().links[index(phy)] = None;
+        self.chip().stops += 1;
+        self.chip().stop_result
+    }
+
+    fn poll_stop_phy(&mut self, _phy: PhyId) -> bool {
+        self.chip().stop_result.is_ok()
+    }
+
+    fn pause_phy_bdma(&mut self, phy: PhyId) -> bool {
+        self.chip().transfers.push(Transfers::Pause(phy.number()));
+        self.chip().pause_result
+    }
+
+    fn resume_phy_bdma(&mut self, phy: PhyId) {
+        self.chip().transfers.push(Transfers::Resume(phy.number()));
+    }
+
+    fn send_hard_reset(&mut self, phy: PhyId) {
+        self.chip().hard_resets.push(phy.number());
+    }
+
+    fn take_link_events(&mut self, phy: PhyId) -> LinkEvents {
+        LinkEvents { is_lost: core::mem::take(&mut self.chip().lost[index(phy)]), has_signal: false }
+    }
+
+    fn accept_link(&mut self, phy: PhyId) -> Option<LinkRate> {
+        self.chip().links[index(phy)]
+    }
+
+    fn counters(&mut self, _phy: PhyId) -> Result<PhyCounters, SasHwError> {
+        Ok(PhyCounters { invalid_dwords: 1, disparity_errors: 2, sync_losses: 3, failed_resets: 4 })
+    }
+
+    fn clear_counters(&mut self, _phy: PhyId) {}
+
+    fn attach(&mut self, _phy: PhyId, tag: ItctTag, entry: &ItctEntry) {
+        self.chip().devices.insert(tag.index(), *entry.words());
+    }
+
+    fn detach(&mut self, _phy: PhyId, tag: ItctTag) {
+        self.chip().devices.remove(&tag.index());
+    }
+
+    fn set_recovery(&mut self, _tag: ItctTag, is_on: bool) {
+        self.chip().recovery.push(is_on);
+    }
+
+    fn release_connection(&mut self, _phy: PhyId) {}
+
+    fn write_iost(&mut self, index: u16, entry: &IostEntry) -> Result<(), SasHwError> {
+        self.chip().commands.insert(index, *entry.words());
+        Ok(())
+    }
+
+    fn take_iost(&mut self, index: u16) -> Result<u32, SasHwError> {
+        self.chip().transfers.push(Transfers::Take(index));
+        Ok(self.chip().transferred)
+    }
+
+    fn write_list(&mut self, slot: u16, list: &SglList<'_>) -> Result<u16, SasHwError> {
+        self.chip().lists.insert(slot, list.words().collect());
+        Ok(slot)
+    }
+
+    fn send(&mut self, phy: PhyId, frame: &Slot) -> Result<(), SasHwError> {
+        self.chip().sent.push((phy.number(), frame.words().collect()));
+        self.chip().send_result
+    }
+
+    fn next_event(&mut self) -> Option<[u32; 4]> {
+        self.chip().events.pop_front()
+    }
+
+    fn take_frame(&mut self, header: u32, frame: &mut ReceivedFrame) -> bool {
+        let Some((is_identify, bytes)) = self.chip().frames.remove(&header) else { return false };
+        let header = FrameHeader { length: bytes.len(), is_identify, buffer: None };
+        frame.start(&header).copy_from_slice(&bytes);
+        true
+    }
+
+    fn log_address(&self, _phy: PhyId) -> u32 {
+        0x0012_3400
+    }
+
+    fn read_log(&mut self, _phy: PhyId, log: &mut [u8; NCQ_LOG_SIZE]) {
+        *log = self.chip().log;
+    }
+
+    fn stuck_slot(&mut self, element: u32) -> Option<StuckSlot> {
+        self.chip().slots.get(&element).copied()
+    }
+
+    fn free_stuck_slot(&mut self, element: u32, space: u8) {
+        self.chip().freed.push((element, space));
+    }
+
+    fn data_space(&mut self, index: u16) -> u8 {
+        (self.chip().commands[&index][1] & 0x3) as u8
+    }
+
+    fn log_event(&mut self, line: fmt::Arguments<'_>) {
+        self.chip().lines.push(std::format!("{line}"));
+    }
+}
+
+/// The parts of the stack over the mock, before the microcode.
+struct MockSetup(Rc<RefCell<Chip>>);
+
+impl SasSetup for MockSetup {
+    type Transport = SasTransport<'static, MockSasHw>;
+
+    fn set_up(&mut self, wcs: &WcsImage) -> Result<(), SasHwError> {
+        self.0.borrow_mut().loaded.push(wcs.crc32());
+        self.0.borrow().set_up_result
+    }
+
+    fn into_transport(self) -> Self::Transport {
+        SasTransport::new(MockSasHw(self.0), Box::leak(Box::new(SasMemory::new())), 0xff)
+    }
+}
+
+type Transport = DeferredTransport<MockSetup>;
+
+/// The driver, the engine with the SAS stack and the mock behind it.
+struct Disks {
+    rig: Rig<Transport>,
+    chip: Rc<RefCell<Chip>>,
+}
+
+impl Disks {
+    /// Returns a controller with two queue pairs that work and a limit of time for the commands.
+    fn with_limit(cmd_timeout_ms: u32) -> Self {
+        let chip = Rc::new(RefCell::new(Chip::new()));
+        let transport: Transport = DeferredTransport::Running(MockSetup(Rc::clone(&chip)).into_transport());
+        let mut rig = Rig::with_transport(identity(0x103c, 0x3241), transport);
+        rig.write_desc(0, |_| {});
+        rig.write_desc(1, |_| {});
+        rig.commit(|table| table.cmd_timeout_ms = cmd_timeout_ms);
+        Self { rig, chip }
+    }
+
+    /// Returns a controller with queues that work, whose stack has no microcode yet. The host has one in its memory.
+    fn waiting(asic_rev: u32) -> Self {
+        let chip = Rc::new(RefCell::new(Chip::new()));
+        let identity = Identity { asic_rev, ..identity(0x103c, 0x3241) };
+        let mut rig = Rig::with_transport(identity, DeferredTransport::Waiting(MockSetup(Rc::clone(&chip))));
+        rig.configure();
+        rig.bus().write(SOURCE, &microcode());
+        Self { rig, chip }
+    }
+
+    /// Returns a controller with a SATA disk on the PHY 0 and a SAS disk on the PHY 1.
+    fn attached() -> Self {
+        let mut disks = Self::with_limit(0);
+        disks.attach_sata();
+        disks.connect(1, LinkRate::Gen2, true, &identify_frame(0x10));
+        disks
+    }
+
+    fn attach_sata(&mut self) {
+        self.connect(0, LinkRate::Gen3, false, &SIGNATURE);
+    }
+
+    /// Brings a link up and lets the device send its first frame.
+    fn connect(&mut self, phy: u8, rate: LinkRate, is_identify: bool, frame: &[u8]) {
+        self.chip.borrow_mut().links[usize::from(phy)] = Some(rate);
+        self.chip.borrow_mut().frames.insert(0x47_8000, (is_identify, frame.to_vec()));
+        self.event([(3 << 1) | (u32::from(phy) << 8), 0xffff_ffff, 0x8000_0040, 0x47_8000]);
+    }
+
+    /// Lets the engine handle an event a millisecond later.
+    fn event(&mut self, words: [u32; 4]) {
+        self.chip.borrow_mut().events.push_back(words);
+        self.pass(1);
+    }
+
+    /// Lets the engine see the result of a command: the opcode 0, the PHY, the number of the command and the frame.
+    fn answer(&mut self, phy: u32, iost: u32, status: u32, frame: &[u8]) {
+        let has_frame = if frame.is_empty() { 0 } else { 1 << 31 };
+        self.chip.borrow_mut().frames.insert(0x47_8060, (false, frame.to_vec()));
+        self.event([phy << 8, iost << 16, status | has_frame, 0x47_8060]);
+    }
+
+    /// Lets the disk on the PHY 0 send Set Device Bits that no command has asked for.
+    fn set_device_bits(&mut self, fis: [u8; 8]) {
+        self.chip.borrow_mut().frames.insert(0x47_8000, (false, fis.to_vec()));
+        self.event([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
+    }
+
+    fn pass(&mut self, milliseconds: u64) {
+        self.rig.bus().now_ms += milliseconds;
+        self.rig.engine.poll();
+    }
+
+    fn submit(&mut self, sqe: &Sqe) {
+        self.rig.submit_in(0, sqe);
+    }
+
+    /// Returns the tag, the status, the residual and the detail of the next completion.
+    fn result(&mut self) -> (u32, StatusCode, u32, u32) {
+        let cqe = self.rig.completion(0);
+        (cqe.tag, cqe.code().unwrap(), cqe.residual, cqe.detail)
+    }
+
+    /// Returns the status of a command that ends at once.
+    fn status(&mut self, sqe: &Sqe) -> StatusCode {
+        self.submit(sqe);
+        self.result().1
+    }
+
+    /// Returns the status of a command that the engine completes in the next round.
+    fn status_after_poll(&mut self, sqe: &Sqe) -> StatusCode {
+        self.submit(sqe);
+        self.pass(0);
+        self.result().1
+    }
+
+    /// Returns the entry of a PHY in `PHY_INFO`.
+    fn phy_info(&mut self, phy: u64) -> Vec<u8> {
+        assert_eq!(self.status(&phy_info()), StatusCode::Ok);
+        self.rig.bus().bytes(DESTINATION + 64 * phy, 64).to_vec()
+    }
+
+    /// Returns the last frame that was sent.
+    fn last_sent(&self) -> (u8, Vec<u32>) {
+        self.chip.borrow().sent.last().unwrap().clone()
+    }
+}
+
+/// Returns a table that is no microcode and passes for one.
+fn microcode() -> Vec<u8> {
+    (0..WCS_SIZE).map(|index| (index % 251) as u8).collect()
+}
+
+fn load_wcs() -> Sqe {
+    Sqe { opcode: 0x0004, flags: 1, tag: 4, data_len: 2048, sgl_addr: SOURCE, ..Sqe::zeroed() }
+}
+
+/// Returns the IDENTIFY frame of a device whose type is in the first byte.
+fn identify_frame(first: u8) -> [u8; 28] {
+    let mut frame = [0; 28];
+    frame[0] = first;
+    frame[0x0c..0x14].copy_from_slice(&0x5000_c500_1234_5678_u64.to_be_bytes());
+    frame
+}
+
+fn phy_info() -> Sqe {
+    Sqe { opcode: 0x0010, tag: 0x10, sgl_addr: DESTINATION, data_len: 512, flags: 2, ..Sqe::zeroed() }
+}
+
+fn phy_control(phy: u16, action: u8) -> Sqe {
+    let mut cmd = [0; 32];
+    cmd[0] = action;
+    Sqe { opcode: 0x0011, tag: 0x11, target_id: phy, cmd, ..Sqe::zeroed() }
+}
+
+/// Returns IDENTIFY DEVICE for the disk on the PHY 0.
+fn identify_device() -> Sqe {
+    let mut command = StpExecCmd { protocol: 5, ..StpExecCmd::zeroed() };
+    command.fis[..3].copy_from_slice(&[0x27, 0x80, 0xec]);
+    let cmd = command.to_bytes();
+    Sqe { opcode: 0x0020, flags: 2, tag: 0x20, data_len: 512, sgl_addr: DESTINATION, cmd, ..Sqe::zeroed() }
+}
+
+/// Returns READ FPDMA QUEUED of 4 KiB with a tag, which the entry repeats above 0x100.
+fn read_queued(ncq_tag: u8, stp_flags: u32) -> Sqe {
+    let mut command = StpExecCmd { protocol: 7, ncq_tag, aux_len: 20, stp_flags, ..StpExecCmd::zeroed() };
+    command.fis[..3].copy_from_slice(&[0x27, 0x80, 0x60]);
+    command.fis[12] = ncq_tag << 3;
+    Sqe {
+        opcode: 0x0020,
+        flags: SqeFlags::new(Direction::FromDevice).raw() | SqeFlags::NCQ,
+        tag: 0x100 + u32::from(ncq_tag),
+        data_len: 0x1000,
+        sgl_addr: DESTINATION,
+        aux_addr: ANSWER,
+        cmd: command.to_bytes(),
+        ..Sqe::zeroed()
+    }
+}
+
+/// Returns a command of a protocol for the disk on the PHY 0; a queued one has the tag of NCQ as well.
+fn ata(protocol: u8, tag: u32) -> Sqe {
+    let sqe = match protocol {
+        7 => read_queued(tag as u8, 0),
+        5 | 6 => identify_device(),
+        _ => Sqe { flags: 0, data_len: 0, sgl_addr: 0, ..identify_device() },
+    };
+    let mut cmd = sqe.cmd;
+    cmd[0x14] = protocol;
+    Sqe { tag, cmd, ..sqe }
+}
+
+/// Returns INQUIRY for the disk on the PHY 1.
+fn inquiry(tag: u32) -> Sqe {
+    let mut command = SspExecCmd { cdb_len: 6, aux_len: 96, ..SspExecCmd::zeroed() };
+    (command.cdb[0], command.cdb[4]) = (0x12, 96);
+    let (data_len, sgl_addr, cmd) = (96, DESTINATION, command.to_bytes());
+    Sqe { opcode: 0x0021, flags: 2, tag, target_id: 1, data_len, sgl_addr, aux_addr: ANSWER, cmd, ..Sqe::zeroed() }
+}
+
+fn abort_task(managed_tag: u32) -> Sqe {
+    let cmd = SspTmfCmd { function: 1, managed_tag, ..SspTmfCmd::zeroed() }.to_bytes();
+    Sqe { opcode: 0x0022, tag: 0x22, target_id: 1, cmd, ..Sqe::zeroed() }
+}
+
+/// Returns REPORT GENERAL for the expander on a PHY.
+fn report_general(phy: u16) -> Sqe {
+    let cmd = SmpExecCmd { resp_len: 64, ..SmpExecCmd::zeroed() }.to_bytes();
+    let (sgl_addr, aux_addr) = (SOURCE, ANSWER);
+    Sqe { opcode: 0x0023, flags: 3, tag: 0x23, target_id: phy, data_len: 4, sgl_addr, aux_addr, cmd, ..Sqe::zeroed() }
+}
+
+/// Returns an SSP response with 4 bytes of data.
+fn ssp_response(data_present: u8, status: u8, data: [u8; 4]) -> [u8; 28] {
+    let mut frame = [0; 28];
+    (frame[0x0a], frame[0x0b], frame[0x13], frame[0x17]) = (data_present, status, 4, 4);
+    frame[0x18..].copy_from_slice(&data);
+    frame
+}
+
+#[test]
+fn the_stack_adds_its_capabilities_and_enables_the_phys() {
+    let mut disks = Disks::with_limit(0);
+    // MSIX, ECHO_DMA, SAS_STP, SAS_SSP, NCQ, SMP, LOG_RING, LOAD_WCS and FLASH_OPS.
+    assert_eq!(disks.rig.bus().table_word(0x18), 0x3fe);
+    assert_eq!(disks.status(&identify()), StatusCode::Ok);
+    assert_eq!(disks.rig.bus().bytes(DESTINATION + 0x20, 8), [0xff, 0, 0, 0, 0xff, 0, 0, 0]);
+    let starts: Vec<(u8, u8)> = (0..8).map(|phy| (phy, 3)).collect();
+    assert_eq!(disks.chip.borrow().starts, starts);
+}
+
+#[test]
+fn a_sata_disk_works_from_the_link_to_the_reset() {
+    let mut disks = Disks::with_limit(0);
+    disks.attach_sata();
+    #[rustfmt::skip]
+    let expected = [
+        0, 2, 0x0a, 1, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 6 Gbit/s, SATA, the handle 8
+        1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, // the counters
+        0x34, 0, 0x50, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, // the first FIS
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(disks.phy_info(0), expected);
+    assert_eq!(disks.chip.borrow().devices[&8][..2], [0x8a00_ffff, 0x0000_000a]);
+
+    // IDENTIFY DEVICE with a direct buffer.
+    disks.submit(&identify_device());
+    let (phy, words) = disks.last_sent();
+    assert_eq!((phy, &words[..5]), (0, &[0xb002_0200, 0x0000_0008, 0x14, 0, 0x00ec_8027][..]));
+    assert_eq!(disks.chip.borrow().commands[&0], [0xe004_0000, 0x0008_0001, 512, 0, 0x30_0000, 0, 0, 0]);
+    disks.chip.borrow_mut().transferred = 512;
+    disks.answer(0, 0, 0x200, &[]);
+    assert_eq!(disks.result(), (0x20, StatusCode::Ok, 0, 0));
+
+    // A queued read with a list of three entries, which fails.
+    let mut list = Vec::new();
+    for (addr_lo, len, flags) in [(0x31_0000, 0x800, 0), (0x32_0000, 0x600, 0), (0x33_0000, 0x200, SglEntry::LAST)] {
+        list.extend(SglEntry { addr_lo, addr_hi: 0, len, flags }.to_bytes());
+    }
+    disks.rig.bus().write(SOURCE, &list);
+    let mut read = read_queued(5, 0);
+    read.flags |= SqeFlags::SGL_INDIRECT;
+    (read.sgl_count, read.sgl_addr) = (3, SOURCE);
+    disks.submit(&read);
+    assert_eq!(disks.last_sent().1[..5], [0xb022_0200, 0x0001_0008, 0x0005_0014, 1, 0x0060_8027]);
+    assert_eq!(disks.chip.borrow().commands[&1], [0xe004_0000, 0x0008_0101, 0x1000, 0, 0, 0, 0, 0]);
+    let copied = [0x31_0000, 0, 0x800, 0, 0x32_0000, 0, 0x600, 0, 0x33_0000, 0, 0x200, 0x4000_0000];
+    assert_eq!(disks.chip.borrow().lists[&0], copied);
+    let fis = [0x34, 0x40, 0x41, 0x40, 0x11, 0x22, 0x33, 0x40, 0, 0, 0, 0, 0x28, 0, 0, 0, 0, 0, 0, 0];
+    disks.answer(0, 1, 0x100, &fis);
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xe00, 0x0014_4041));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 20), fis);
+
+    // COMRESET: the same disk comes back as another device.
+    assert_eq!(disks.status_after_poll(&phy_control(0, 2)), StatusCode::Ok);
+    assert_eq!((disks.phy_info(0)[1], disks.chip.borrow().devices.len()), (1, 0));
+    assert!(disks.chip.borrow().hard_resets.is_empty());
+    disks.attach_sata();
+    assert_eq!(disks.phy_info(0)[6..8], [9, 0]);
+}
+
+#[test]
+fn a_sas_disk_answers_with_status_and_sense_data() {
+    let mut disks = Disks::attached();
+    let entry = disks.phy_info(1);
+    assert_eq!(entry[..8], [1, 2, 9, 2, 3, 0, 9, 0]);
+    assert_eq!(entry[8..16], 0x5000_c500_1234_5678_u64.to_le_bytes());
+
+    disks.chip.borrow_mut().transferred = 36;
+    disks.submit(&inquiry(1));
+    let (phy, words) = disks.last_sent();
+    let expected = [0xb002_0106, 0x0000_0009, 0xffff_001c, 0, 0, 0, 0, 0x0000_0012, 0x60];
+    assert_eq!((phy, &words[..9]), (1, &expected[..]));
+    assert_eq!(disks.chip.borrow().commands[&0], [0xf00c_0000, 0x0009_0001, 96, 0, 0x30_0000, 0, 0, 0]);
+    disks.answer(1, 0, 1, &[]);
+    assert_eq!(disks.result(), (1, StatusCode::Ok, 60, 0));
+
+    // CHECK CONDITION. The handle names the disk as well as the number of its PHY.
+    disks.submit(&Sqe { target_id: 9, ..inquiry(2) });
+    disks.answer(1, 1, 2, &ssp_response(2, 2, [0x70, 0, 5, 0]));
+    assert_eq!(disks.result(), (2, StatusCode::DeviceError, 60, 0x0002_0402));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 5), [0x70, 0, 5, 0, 0]);
+}
+
+#[test]
+fn an_aborted_task_is_completed_before_the_function() {
+    let mut disks = Disks::attached();
+    disks.submit(&inquiry(1));
+    disks.submit(&inquiry(2));
+    disks.submit(&abort_task(2));
+    let expected = [0xb002_0116, 0x0002_0009, 0xffff_001c, 2, 0, 0, 0x0001_0000, 0x0100];
+    assert_eq!(disks.last_sent().1[..8], expected);
+    disks.chip.borrow_mut().transfers.clear();
+    disks.answer(1, 2, 2, &ssp_response(1, 0, [0, 0, 0, 0]));
+    // The entries are taken back while the PHY moves no data; the first one belongs to the answer.
+    let expected =
+        [Transfers::Take(2), Transfers::Pause(1), Transfers::Take(1), Transfers::Take(2), Transfers::Resume(1)];
+    assert_eq!(disks.chip.borrow().transfers, expected);
+    assert_eq!(disks.result(), (2, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x22, StatusCode::Ok, 0, 0));
+    // The other command goes on, and the late answer of the aborted one is nobody's.
+    disks.answer(1, 1, 1, &[]);
+    disks.answer(1, 0, 1, &[]);
+    assert_eq!(disks.result().0, 1);
+    // Now there is nothing to abort.
+    let sent = disks.chip.borrow().sent.len();
+    assert_eq!(disks.status(&abort_task(2)), StatusCode::Ok);
+    assert_eq!(disks.chip.borrow().sent.len(), sent);
+}
+
+#[test]
+fn an_aborted_task_whose_data_does_not_stop_restarts_the_phy() {
+    let mut disks = Disks::attached();
+    disks.submit(&inquiry(1));
+    disks.submit(&inquiry(2));
+    disks.submit(&abort_task(1));
+    disks.chip.borrow_mut().pause_result = false;
+    disks.answer(1, 2, 2, &ssp_response(1, 0, [0, 0, 0, 0]));
+    assert_eq!(disks.result(), (1, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (2, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x22, StatusCode::Ok, 0, 0));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(1, 3)));
+    // A PHY that starts again must not be paused.
+    assert_eq!(disks.chip.borrow().transfers.last(), Some(&Transfers::Resume(1)));
+}
+
+#[test]
+fn a_function_that_the_disk_refuses_aborts_nothing() {
+    let mut disks = Disks::attached();
+    disks.submit(&inquiry(1));
+    disks.submit(&abort_task(1));
+    disks.answer(1, 1, 2, &ssp_response(1, 0, [0, 0, 0, 5]));
+    assert_eq!(disks.result(), (0x22, StatusCode::Ok, 0, 5));
+    disks.answer(1, 0, 1, &[]);
+    assert_eq!(disks.result().1, StatusCode::Ok);
+}
+
+#[test]
+fn an_expander_answers_a_request() {
+    let mut disks = Disks::with_limit(0);
+    disks.connect(2, LinkRate::Gen3, true, &identify_frame(0x20));
+    assert_eq!(disks.phy_info(2)[3], 3);
+    disks.rig.bus().write(SOURCE, &[0x40, 0, 0, 0]);
+    disks.submit(&report_general(2));
+    assert_eq!(disks.last_sent().1[..5], [0xb000_0040, 0x0000_0008, 4, 0, 0x40]);
+    disks.chip.borrow_mut().frames.insert(0x47_8060, (false, vec![0x41; 32]));
+    // A count of bytes means nothing for a command without data.
+    disks.chip.borrow_mut().transferred = 32;
+    disks.event([(3 << 1) | (2 << 8), 0, 0x8000_0040, 0x47_8060]);
+    assert_eq!(disks.result(), (0x23, StatusCode::Ok, 32, 0));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 32), [0x41; 32]);
+    // A request that does not fit into a slot.
+    assert_eq!(disks.status(&Sqe { data_len: 0x29, ..report_general(2) }), StatusCode::Unsupported);
+}
+
+#[test]
+fn a_reset_of_a_phy_first_ends_its_commands() {
+    let mut disks = Disks::attached();
+    disks.submit(&inquiry(1));
+    disks.submit(&read_queued(0, 0));
+    disks.submit(&read_queued(1, 0));
+    disks.submit(&phy_control(0, 1));
+    disks.pass(0);
+    assert_eq!(disks.result(), (0x100, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x101, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x11, StatusCode::Ok, 0, 0));
+    // The SAS disk has not noticed.
+    disks.answer(1, 0, 1, &[]);
+    assert_eq!(disks.result().0, 1);
+    assert_eq!(disks.status_after_poll(&phy_control(1, 2)), StatusCode::Ok);
+    assert_eq!(disks.chip.borrow().hard_resets, [1]);
+}
+
+#[test]
+fn a_disabled_phy_stays_off_until_it_is_enabled() {
+    let mut disks = Disks::attached();
+    let starts = disks.chip.borrow().starts.len();
+    assert_eq!(disks.status_after_poll(&phy_control(0, 3)), StatusCode::Ok);
+    disks.pass(5000);
+    assert_eq!(disks.phy_info(0)[..8], [0, 0, 0, 0, 1, 0, 0xff, 0xff]);
+    assert_eq!(disks.status(&phy_control(0, 1)), StatusCode::LinkDown);
+    assert!(disks.chip.borrow().starts[starts..].iter().all(|(phy, _)| *phy != 0));
+    let mut enable = phy_control(0, 0x12);
+    enable.cmd[1] = 1;
+    assert_eq!(disks.status(&enable), StatusCode::Ok);
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 1)));
+}
+
+#[test]
+fn the_log_of_the_disk_tells_which_queued_command_has_failed() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 2));
+    disks.submit(&read_queued(5, 2));
+    disks.answer(0, 0, 0x100, &[0xa1, 0, 0x41, 0x40, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // The firmware reads the log to its own memory, and the host waits.
+    assert_eq!(disks.last_sent().1[..5], [0xb00a_0a00, 0x0002_0008, 0x14, 2, 0x002f_8027]);
+    assert_eq!(disks.chip.borrow().commands[&2], [0xe004_0000, 0x0008_0000, 512, 0, 0x0012_3400, 0, 0, 0]);
+    assert_eq!(disks.status(&read_queued(6, 0)), StatusCode::Busy);
+
+    // The tag 5, status 0x41, error 0x40 and an LBA; the last byte makes the sum 0.
+    let head = [5, 0, 0x41, 0x40, 0x11, 0x22, 0x33, 0x40];
+    disks.chip.borrow_mut().log[..8].copy_from_slice(&head);
+    disks.chip.borrow_mut().log[511] = 0xd4;
+    disks.chip.borrow_mut().transferred = 0x200;
+    disks.answer(0, 2, 0x200, &[]);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xe00, 0x0014_4041));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 8), [0x34, 0, 0x41, 0x40, 0x11, 0x22, 0x33, 0x40]);
+    assert_eq!(disks.chip.borrow().recovery, [true, false]);
+    disks.submit(&read_queued(6, 0));
+    assert_eq!(disks.last_sent().1[1], 0x0003_0008);
+}
+
+#[test]
+fn a_broken_log_restarts_the_link_and_fails_the_first_command() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 2));
+    disks.submit(&read_queued(5, 2));
+    disks.answer(0, 1, 0x100, &[0xa1, 0, 0x41, 0x40, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    disks.chip.borrow_mut().log[0] = 5;
+    disks.answer(0, 2, 0x200, &[]);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+}
+
+#[test]
+fn an_error_that_names_no_command_goes_only_to_the_one_in_the_log() {
+    let mut disks = Disks::attached();
+    let innocent = ANSWER + 0x100;
+    disks.submit(&Sqe { aux_addr: innocent, ..read_queued(3, 2) });
+    disks.submit(&read_queued(5, 2));
+    disks.answer(0, 0xffff, 0x100, &DEVICE_BITS);
+    disks.chip.borrow_mut().log[..4].copy_from_slice(&[5, 0, 0x41, 0x40]);
+    disks.chip.borrow_mut().log[511] = 0x7a;
+    disks.answer(0, 2, 0x200, &[]);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
+    assert_eq!(disks.rig.bus().bytes(innocent, 20), [0; 20]);
+    let expected = ["IMQ: AtaError phy=0 detail=0x100", "NCQ recovery phy=0 start", "NCQ recovery phy=0 ok"];
+    assert_eq!(disks.chip.borrow().lines[4..], expected);
+}
+
+#[test]
+fn the_disk_may_report_an_error_of_its_queue_by_itself() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 0));
+    disks.submit(&read_queued(5, 0));
+    disks.rig.bus().take_log();
+    disks.set_device_bits([0xa1, 0, 0x50, 0, 0, 0, 0, 0]);
+    assert!(disks.rig.bus().log.is_empty());
+
+    disks.set_device_bits(DEVICE_BITS);
+    assert_eq!(disks.result(), (0x105, StatusCode::Aborted, 0, 0));
+    // The length 0 of the FIS: nobody knows whether this command is the one.
+    assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0, 0x0000_4041));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 20), [0; 20]);
+    let expected = ["IMQ: SetDeviceBits phy=0 detail=0x50", "IMQ: AtaError phy=0 detail=0x4041"];
+    assert_eq!(disks.chip.borrow().lines[4..], expected);
+}
+
+#[test]
+fn the_host_reads_the_log_of_an_error_that_it_recovers_from_itself() {
+    let mut disks = Disks::attached();
+    let starts = disks.chip.borrow().starts.len();
+    let mut read_log = identify_device();
+    (read_log.cmd[2], read_log.cmd[4]) = (0x2f, 0x10);
+    // Without an error it is a command like others.
+    disks.submit(&read_log);
+    assert_eq!(disks.last_sent().1[0], 0xb002_0200);
+    disks.answer(0, 0, 0x200, &[]);
+    assert_eq!(disks.result().1, StatusCode::Ok);
+
+    disks.submit(&read_queued(3, 0));
+    disks.answer(0, 1, 0x100, &DEVICE_BITS);
+    assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0x1000, 0x0014_4041));
+    // The device goes on without its active tags, and the link stays.
+    assert_eq!(disks.chip.borrow().recovery, [false]);
+    assert_eq!(disks.chip.borrow().starts.len(), starts);
+
+    for (iost, kind) in [(2, 0xb00a_0a00), (3, 0xb002_0200)] {
+        disks.submit(&read_log);
+        assert_eq!(disks.last_sent().1[0], kind, "the command {iost}");
+        disks.answer(0, iost, 0x200, &[]);
+        assert_eq!(disks.result().1, StatusCode::Ok);
+    }
+}
+
+#[test]
+fn a_disk_works_on_its_queue_or_on_one_other_command() {
+    for (active, next) in [(7, 4), (7, 5), (7, 6), (6, 4), (6, 5), (6, 6), (6, 7)] {
+        let mut disks = Disks::attached();
+        disks.submit(&ata(active, 1));
+        disks.submit(&ata(next, 2));
+        assert_eq!(disks.result(), (2, StatusCode::Busy, 0, 0), "{next} after {active}");
+        assert_eq!(disks.chip.borrow().sent.len(), 1, "{next} after {active}");
+    }
+    // One more command of the queue, and what resets the disk.
+    for (active, next) in [(7, 7), (7, 1), (7, 2), (7, 8), (6, 1), (6, 2), (6, 8)] {
+        let mut disks = Disks::attached();
+        disks.submit(&ata(active, 1));
+        disks.submit(&ata(next, 2));
+        assert_eq!(disks.chip.borrow().sent.len(), 2, "{next} after {active}");
+    }
+}
+
+#[test]
+fn a_stuck_slot_goes_to_the_queue_of_its_memory_and_its_command_fails() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    // The data is for the host, whatever queue the slot is from.
+    disks.chip.borrow_mut().slots.insert(SLOT, StuckSlot { space: 0, iost: IostTag::from_raw(0) });
+    disks.event([6 << 1, SLOT, 1, 0]);
+    assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x6000_0001));
+    assert_eq!(disks.chip.borrow().freed, [(SLOT, 1)]);
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+    assert_eq!(disks.chip.borrow().lines[4..], ["IMQ: StuckSlot phy=0 detail=0x60000001", "PHY 0: reset"]);
+}
+
+#[test]
+fn a_stuck_slot_without_a_command_only_goes_back() {
+    type Case = (&'static str, u32, u16, u32, &'static [(u32, u8)]);
+    let cases: [Case; 3] = [
+        ("another status", SLOT, 0, 2, &[(SLOT, 2)]),
+        ("a tag that is over", SLOT, 0x4000, 1, &[(SLOT, 2)]),
+        ("an element of no queue", SLOT + 1, 0, 1, &[]),
+    ];
+    for (case, element, tag, status, freed) in cases {
+        let mut disks = Disks::attached();
+        disks.submit(&identify_device());
+        disks.chip.borrow_mut().slots.insert(SLOT, StuckSlot { space: 2, iost: IostTag::from_raw(tag) });
+        disks.event([6 << 1, element, status, 0]);
+        assert_eq!(disks.chip.borrow().freed, freed, "{case}");
+        // The command goes on.
+        disks.answer(0, 0, 0x200, &[]);
+        assert_eq!(disks.result(), (0x20, StatusCode::Ok, 512, 0), "{case}");
+    }
+}
+
+#[test]
+fn a_transfer_of_more_than_the_data_is_an_error() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().transferred = 513;
+    disks.answer(0, 0, 0x200, &[]);
+    assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x200));
+}
+
+#[test]
+fn a_device_that_does_not_name_itself_gets_a_new_link() {
+    let mut disks = Disks::with_limit(0);
+    disks.chip.borrow_mut().links[0] = Some(LinkRate::Gen2);
+    disks.pass(1);
+    let starts = |disks: &Disks| disks.chip.borrow().starts.iter().filter(|(phy, _)| *phy == 0).count();
+    disks.pass(34_999);
+    assert_eq!((disks.phy_info(0)[1], starts(&disks)), (2, 1));
+    disks.pass(1);
+    assert_eq!((disks.phy_info(0)[1], starts(&disks)), (1, 2));
+}
+
+#[test]
+fn new_rates_of_a_phy_that_works_end_its_commands_and_restart_it() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    let mut enable = phy_control(0, 0x12);
+    enable.cmd[1] = 7;
+    disks.submit(&enable);
+    disks.pass(0);
+    assert_eq!(disks.result(), (0x20, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x11, StatusCode::Ok, 0, 0));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
+    // The same rates change nothing.
+    let starts = disks.chip.borrow().starts.len();
+    assert_eq!(disks.status(&enable), StatusCode::Ok);
+    assert_eq!(disks.chip.borrow().starts.len(), starts);
+}
+
+#[test]
+fn the_log_tells_what_happens_to_the_links() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.event([1 << 1, 0, 0x1124, 0]);
+    disks.event([(4 << 1) | (1 << 8), 0, 7, 0]);
+    disks.attach_sata();
+    disks.chip.borrow_mut().lost[0] = true;
+    disks.pass(1);
+    let expected = [
+        "PHY 0: up 6G",
+        "PHY 0: attached SATA h=8",
+        "PHY 1: up 3G",
+        "PHY 1: attached SAS h=9",
+        "IMQ: TransferError phy=0 detail=0x10001124",
+        "PHY 0: reset",
+        "IMQ: SequencerFault phy=1 detail=0x40000007",
+        "PHY 1: reset",
+        "PHY 0: up 6G",
+        "PHY 0: attached SATA h=10",
+        "PHY 0: down",
+    ];
+    assert_eq!(disks.chip.borrow().lines, expected);
+}
+
+#[test]
+fn a_command_without_an_answer_ends_when_its_time_is_over() {
+    let mut disks = Disks::with_limit(100);
+    disks.attach_sata();
+    disks.submit(&identify_device());
+    disks.rig.bus().take_log();
+    disks.pass(99);
+    assert!(disks.rig.bus().log.is_empty());
+    disks.pass(1);
+    assert_eq!(disks.result(), (0x20, StatusCode::Timeout, 0, 0));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+}
+
+#[test]
+fn a_lost_link_ends_the_commands_of_its_disk() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().lost[0] = true;
+    disks.chip.borrow_mut().links[0] = None;
+    disks.pass(1);
+    assert_eq!(disks.result(), (0x20, StatusCode::LinkDown, 0, 0));
+    assert_eq!(disks.status(&identify_device()), StatusCode::LinkDown);
+    // The PHY is started again after two seconds without a link.
+    let starts = disks.chip.borrow().starts.len();
+    disks.pass(1999);
+    assert!(disks.chip.borrow().starts[starts..].iter().all(|(phy, _)| *phy != 0));
+    disks.pass(1);
+    assert!(disks.chip.borrow().starts[starts..].contains(&(0, 3)));
+}
+
+#[test]
+fn a_failed_transfer_restarts_the_phy_with_the_code_of_the_hardware() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.event([1 << 1, 0, 0x1124, 0]);
+    assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x1000_1124));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+}
+
+#[test]
+fn a_command_with_a_wrong_field_is_not_sent() {
+    type Case = (Sqe, fn(&mut Sqe), StatusCode);
+    let cases: [Case; 19] = [
+        (phy_info(), |sqe| sqe.data_len = 511, StatusCode::InvalidParam),
+        (phy_info(), |sqe| sqe.sgl_addr = 0xffff_ff00, StatusCode::InvalidParam),
+        (phy_control(8, 1), |_| {}, StatusCode::InvalidParam),
+        (phy_control(0, 4), |_| {}, StatusCode::InvalidParam),
+        (phy_control(0, 1), |sqe| sqe.cmd[1] = 8, StatusCode::InvalidParam),
+        (identify_device(), |sqe| sqe.flags = 0, StatusCode::InvalidParam),
+        (identify_device(), |sqe| sqe.flags = 3, StatusCode::InvalidParam),
+        (identify_device(), |sqe| sqe.data_len = 0x10_0001, StatusCode::InvalidParam),
+        (identify_device(), |sqe| sqe.flags |= SqeFlags::NCQ, StatusCode::InvalidParam),
+        // A command without data that has some.
+        (identify_device(), |sqe| sqe.cmd[0x14] = 4, StatusCode::InvalidParam),
+        (identify_device(), |sqe| sqe.target_id = 1, StatusCode::InvalidParam),
+        (identify_device(), |sqe| sqe.target_id = 3, StatusCode::LinkDown),
+        (identify_device(), |sqe| sqe.target_id = 77, StatusCode::LinkDown),
+        // The tag in the FIS is another one.
+        (read_queued(1, 0), |sqe| sqe.cmd[12] = 2 << 3, StatusCode::InvalidParam),
+        // An empty list.
+        (read_queued(1, 0), |sqe| sqe.flags |= SqeFlags::SGL_INDIRECT, StatusCode::InvalidParam),
+        (inquiry(1), |sqe| sqe.target_id = 0, StatusCode::InvalidParam),
+        (inquiry(1), |sqe| sqe.aux_addr = u64::MAX, StatusCode::InvalidParam),
+        (abort_task(1), |sqe| sqe.data_len = 1, StatusCode::InvalidParam),
+        (report_general(1), |_| {}, StatusCode::InvalidParam),
+    ];
+    let mut disks = Disks::attached();
+    for (number, (mut sqe, change, status)) in cases.into_iter().enumerate() {
+        change(&mut sqe);
+        assert_eq!(disks.status(&sqe), status, "case {number}");
+    }
+    assert!(disks.chip.borrow().sent.is_empty());
+}
+
+#[test]
+fn a_tag_of_ncq_is_used_by_one_command_at_a_time() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(4, 0));
+    assert_eq!(disks.status(&read_queued(4, 0)), StatusCode::InvalidParam);
+}
+
+#[test]
+fn a_frame_that_finds_no_slot_leaves_nothing_behind() {
+    let mut disks = Disks::attached();
+    disks.chip.borrow_mut().send_result = Err(SasHwError::NoSlot);
+    assert_eq!(disks.status(&read_queued(4, 0)), StatusCode::Busy);
+    disks.chip.borrow_mut().send_result = Ok(());
+    disks.submit(&read_queued(4, 0));
+    disks.answer(0, 1, 0x200, &[]);
+    assert_eq!(disks.result().1, StatusCode::Ok);
+}
+
+#[test]
+fn a_reset_drops_the_commands_and_waits_for_their_transfers() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().stop_result = Err(STUCK);
+    let quiesces = disks.rig.bus().quiesces;
+    disks.rig.soft_reset();
+    assert_eq!(disks.rig.engine.state(), FwState::Fault(0x13));
+    // The DMA engine is not reset under the transfers of the disk.
+    assert_eq!((disks.rig.bus().doorbell, disks.rig.bus().quiesces), (0x04, quiesces));
+
+    disks.chip.borrow_mut().stop_result = Ok(());
+    disks.rig.engine.poll();
+    assert_eq!(disks.rig.bus().states(), (Some(READY), READY, 0));
+    disks.rig.configure();
+    disks.answer(0, 0, 0x200, &[]);
+    // The first completion after the reset is the one of the next command.
+    assert_eq!(disks.rig.execute(&nop(7)), Cqe { tag: 7, sq_head: 1, status: 0x0001, residual: 0, detail: 0 });
+}
+
+#[test]
+fn a_phy_that_does_not_stop_keeps_its_commands() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().stop_result = Err(STUCK);
+    disks.submit(&phy_control(0, 1));
+    disks.pass(1);
+    assert_eq!(disks.result(), (0x11, StatusCode::Timeout, 0, 0));
+    assert_eq!(disks.status(&identify_device()), StatusCode::Busy);
+    disks.chip.borrow_mut().stop_result = Ok(());
+    disks.pass(1);
+    assert_eq!(disks.result(), (0x20, StatusCode::Aborted, 0, 0));
+    // Only the command itself has waited; the later looks do not hold the controller up.
+    assert_eq!(disks.chip.borrow().stops, 1);
+}
+
+#[test]
+fn a_board_without_microcode_has_no_disks_and_still_works() {
+    // What the start finds in the payload when nobody has filled the place.
+    assert_eq!(WcsImage::parse(&[0; WCS_SIZE], Some(AsicRevision::RevC)), Err(WcsError::Empty));
+    let mut rig = Disks::waiting(2).rig;
+    // MSIX, ECHO_DMA, LOG_RING, LOAD_WCS and FLASH_OPS.
+    assert_eq!(rig.bus().table_word(0x18), 0x386);
+    for sqe in [phy_info(), phy_control(0, 1), identify_device(), inquiry(1), abort_task(1), report_general(0)] {
+        assert_eq!(rig.execute(&sqe).code(), Some(StatusCode::Unsupported), "{:#x}", sqe.opcode);
+    }
+    rig.bus().write(SOURCE, b"123456789");
+    assert_eq!(rig.execute(&echo(9)).residual, 0xcbf4_3926);
+}
+
+#[test]
+fn the_microcode_of_the_host_brings_the_disks_up() {
+    let mut disks = Disks::waiting(2);
+    disks.rig.bus().take_log();
+    disks.submit(&load_wcs());
+    let crc = crc32(&microcode());
+    assert_eq!(disks.result(), (4, StatusCode::Ok, crc, 0));
+    // The host sees the capabilities before the completion.
+    let expected = [
+        Event::Table(TableWord::CapabilitiesLo, 0x3fe),
+        Event::Table(TableWord::CapabilitiesHi, 0),
+        Event::Write(cq_addr(0), 16),
+        Event::Irq(0),
+    ];
+    assert_eq!(disks.rig.bus().take_log(), expected);
+    assert_eq!((disks.rig.bus().table_word(0x18), disks.rig.bus().table_word(0x1c)), (0x3fe, 0));
+    assert_eq!(disks.chip.borrow().loaded, [crc]);
+    assert_eq!(disks.chip.borrow().starts.len(), 8);
+
+    disks.attach_sata();
+    assert_eq!(disks.phy_info(0)[..4], [0, 2, 0x0a, 1]);
+}
+
+#[test]
+fn microcode_that_comes_late_leaves_the_phys_their_time_for_a_link() {
+    let mut disks = Disks::waiting(2);
+    disks.pass(5000);
+    assert_eq!(disks.status(&load_wcs()), StatusCode::Ok);
+    disks.pass(1);
+    disks.pass(1999);
+    assert_eq!(disks.chip.borrow().starts.len(), 8);
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().starts.len(), 16);
+}
+
+#[test]
+fn the_microcode_is_loaded_once_and_outlives_a_reset() {
+    let mut disks = Disks::waiting(2);
+    assert_eq!(disks.status(&load_wcs()), StatusCode::Ok);
+    disks.rig.soft_reset();
+    disks.rig.configure();
+    assert_eq!(disks.status(&load_wcs()), StatusCode::Busy);
+    assert_eq!(disks.chip.borrow().loaded.len(), 1);
+    assert_eq!(disks.status(&identify()), StatusCode::Ok);
+    assert_eq!(disks.rig.bus().bytes(DESTINATION + 0x10, 8), [0xfe, 3, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(disks.status(&phy_info()), StatusCode::Ok);
+}
+
+#[test]
+fn a_microcode_that_cannot_run_is_refused_with_the_reason() {
+    type Case = (u32, fn(&mut Sqe), u32);
+    let cases: [Case; 7] = [
+        (0, |_| {}, 1),
+        (2, |sqe| sqe.data_len = 2044, 2),
+        (2, |sqe| sqe.data_len = 4096, 2),
+        // The memory after the table is zeros.
+        (2, |sqe| sqe.sgl_addr = SOURCE + 0x1000, 3),
+        // A wrong field of the command itself has no reason.
+        (2, |sqe| sqe.flags = 2, 0),
+        (2, |sqe| sqe.aux_addr = SOURCE, 0),
+        (2, |sqe| sqe.cmd[0] = 1, 0),
+    ];
+    for (index, (asic_rev, change, detail)) in cases.into_iter().enumerate() {
+        let mut disks = Disks::waiting(asic_rev);
+        let mut sqe = load_wcs();
+        change(&mut sqe);
+        disks.submit(&sqe);
+        assert_eq!(disks.result(), (4, StatusCode::InvalidParam, 0, detail), "case {index}");
+        assert!(disks.chip.borrow().loaded.is_empty(), "case {index}");
+        assert_eq!(disks.rig.bus().table_word(0x18), 0x386, "case {index}");
+    }
+}
+
+#[test]
+fn a_failed_setup_leaves_the_controller_without_disks_until_the_next_try() {
+    let mut disks = Disks::waiting(2);
+    disks.chip.borrow_mut().set_up_result = Err(SasHwError::Timeout("a word of the microcode"));
+    assert_eq!(disks.status(&load_wcs()), StatusCode::DeviceError);
+    assert_eq!(disks.status(&phy_info()), StatusCode::Unsupported);
+    assert_eq!(disks.rig.bus().table_word(0x18), 0x386);
+
+    disks.chip.borrow_mut().set_up_result = Ok(());
+    assert_eq!(disks.status(&load_wcs()), StatusCode::Ok);
+    assert_eq!(disks.status(&phy_info()), StatusCode::Ok);
+}
+
+#[test]
+fn a_controller_that_cannot_carry_the_stack_takes_no_microcode() {
+    let transport: Transport = DeferredTransport::Missing;
+    let mut rig = Rig::with_transport(identity(0x103c, 0x3241), transport);
+    rig.configure();
+    assert_eq!(rig.bus().table_word(0x18), 0x286);
+    assert_eq!(rig.execute(&load_wcs()).code(), Some(StatusCode::Unsupported));
+}

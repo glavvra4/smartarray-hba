@@ -1,0 +1,263 @@
+//! The commands `bmic-dump` and `bmic-flash`: the files and the text for the human around [`crate::bmic`].
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::{error, fmt};
+
+use pm8011_image::checksum::ila_image_checksum8;
+use pm8011_image::{BankSelector, BankState, FlashDump, sha256};
+
+use crate::bmic::{self, BmicError, BmicTransport, IlaPolicy, SgBmicDevice};
+
+/// Why a command fails. The cause is part of the text, so [`error::Error::source`] does not repeat it.
+#[derive(Debug)]
+pub(crate) enum FlashCommandError {
+    /// The file of the device cannot be opened.
+    Device { path: PathBuf, source: io::Error },
+    /// The image cannot be read.
+    Read { path: PathBuf, source: io::Error },
+    /// The dump cannot be created or written; most often the file already exists.
+    Write { path: PathBuf, source: io::Error },
+    /// The text cannot be printed.
+    Output(io::Error),
+    /// The controller refuses, or the flash or the image is not as it must be.
+    Bmic(BmicError),
+    /// The dump cannot be described.
+    Dump(pm8011_image::Error),
+}
+
+impl fmt::Display for FlashCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Device { path, source } => write!(f, "failed to open device {path:?}: {source}"),
+            Self::Read { path, source } => write!(f, "failed to read {path:?}: {source}"),
+            Self::Write { path, source } => write!(f, "failed to write {path:?}: {source}"),
+            Self::Output(source) => write!(f, "output error: {source}"),
+            Self::Bmic(error) => write!(f, "{error}"),
+            Self::Dump(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl error::Error for FlashCommandError {}
+
+impl From<BmicError> for FlashCommandError {
+    fn from(error: BmicError) -> Self {
+        Self::Bmic(error)
+    }
+}
+
+/// Opens the controller.
+pub(crate) fn open(path: &Path) -> Result<SgBmicDevice, FlashCommandError> {
+    SgBmicDevice::open(path).map_err(|source| FlashCommandError::Device { path: path.to_owned(), source })
+}
+
+/// Writes the whole flash to a new file and describes it.
+///
+/// The file is created before the flash is read, so an existing one costs no time. After a failure there is no file.
+pub(crate) fn dump<T: BmicTransport>(
+    transport: &mut T,
+    output: &Path,
+    out: &mut impl Write,
+) -> Result<(), FlashCommandError> {
+    let failed = |source| FlashCommandError::Write { path: output.to_owned(), source };
+    let mut file = File::options().write(true).create_new(true).open(output).map_err(failed)?;
+    let dumped = bmic::dump_flash_8mib(transport).map_err(FlashCommandError::from).and_then(|(running, bytes)| {
+        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(failed)?;
+        Ok((running, bytes))
+    });
+    let (running, bytes) = dumped.inspect_err(|_| {
+        // The failure to report is the first one.
+        let _ = fs::remove_file(output);
+    })?;
+
+    let summary = describe_dump(&bytes).map_err(FlashCommandError::Dump)?;
+    let digest = hex(&sha256(&bytes));
+    let lines = [
+        format!("Dump:          {output:?}, {} B", bytes.len()),
+        format!("SHA-256:       {digest}"),
+        format!("Running bank:  {running}"),
+        summary,
+    ];
+    print(out, &lines.join("\n"))
+}
+
+/// Writes the image to the bank the firmware does not run from. The plan is printed before the first write.
+pub(crate) fn flash<T: BmicTransport>(
+    transport: &mut T,
+    image: &Path,
+    ila: IlaPolicy,
+    out: &mut impl Write,
+) -> Result<(), FlashCommandError> {
+    let bytes = fs::read(image).map_err(|source| FlashCommandError::Read { path: image.to_owned(), source })?;
+    let running = bmic::detect_active_bank(transport)?;
+    let (target, range) = (running.other(), running.other().written_range());
+    let last = range.end - 1;
+    let boot_block = match ila {
+        IlaPolicy::Keep => "preserved, mismatching bootblock will be rejected",
+        IlaPolicy::AllowChange => "MAY BE OVERWRITTEN, no backup copy exists",
+    };
+    let digest = hex(&sha256(&bytes));
+    let plan = [
+        format!("Image:         {image:?}, {} B, SHA-256 {digest}", bytes.len()),
+        format!("Running bank:  {running}"),
+        format!("Writing:       bank {target}, {:#08x}..{last:#08x}", range.start),
+        format!("ILA bootblock: {boot_block}"),
+        "Do not interrupt or power off until complete (up to 3 minutes)".to_owned(),
+    ];
+    print(out, &plan.join("\n"))?;
+
+    let report = bmic::flash_inactive_bank(transport, &bytes, ila)?;
+    let (before, after) = (report.active_bank_before, report.active_bank_after);
+    print(
+        out,
+        &format!("Wrote bank {}, selected bank: {before} -> {after} (effective on next start)", report.target_bank),
+    )
+}
+
+/// Returns the lines about the selector and both banks.
+fn describe_dump(bytes: &[u8]) -> Result<String, pm8011_image::Error> {
+    let dump = FlashDump::parse(bytes)?;
+    let (first, second) = FlashDump::split_banks(bytes)?;
+    let selector = match dump.selector() {
+        BankSelector::First => "0x01 (bank 1)".to_owned(),
+        BankSelector::Second => "0x02 (bank 2)".to_owned(),
+        BankSelector::Other(byte) => format!("{byte:#04x} (neither 1 nor 2)"),
+    };
+    let [first_state, second_state] = dump.banks();
+    let (first, second) = (describe_bank(first, first_state), describe_bank(second, second_state));
+    Ok(format!("Bank selector: {selector}\nBank 1:        {first}\nBank 2:        {second}"))
+}
+
+fn describe_bank(bytes: &[u8], state: &BankState<'_>) -> String {
+    match state {
+        BankState::Valid(image) => {
+            let [header, _] = image.sandman();
+            let sum = ila_image_checksum8(bytes);
+            format!("image BB={} FW={}, ILA checksum {sum:#04x}", header.boot_block, header.firmware)
+        }
+        // The second bank never has a boot block after a write of the stock firmware: the selector is in its place.
+        BankState::SecondBank(bank) => {
+            let header = bank.header();
+            let sum = ila_image_checksum8(bytes);
+            format!("image without ILA BB={} FW={}, ILA checksum {sum:#04x}", header.boot_block, header.firmware)
+        }
+        BankState::Erased => "erased".to_owned(),
+        BankState::Invalid(error) => {
+            format!("not a full image: {error}; ILA checksum {:#04x}", ila_image_checksum8(bytes))
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn print(out: &mut impl Write, text: &str) -> Result<(), FlashCommandError> {
+    writeln!(out, "{text}").and_then(|()| out.flush()).map_err(FlashCommandError::Output)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::{env, fs, process};
+
+    use super::{FlashCommandError, dump, flash};
+    use crate::bmic::mock::{MockBmicDevice, image};
+    use crate::bmic::{Bank, BmicError, IlaPolicy};
+
+    /// A directory of one test, removed with it.
+    struct Workdir(PathBuf);
+
+    impl Workdir {
+        fn new(test: &str) -> Self {
+            let path = env::temp_dir().join(format!("pm8011-vfio-{test}-{}", process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Workdir {
+        fn drop(&mut self) {
+            // A leftover in the temporary directory is no reason to fail.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn text(out: Vec<u8>) -> String {
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_dump_is_written_to_a_new_file_and_described() {
+        let dir = Workdir::new("dump");
+        let path = dir.0.join("dump.bin");
+        let mut device = MockBmicDevice::new(Bank::First);
+        let mut out = Vec::new();
+        dump(&mut device, &path, &mut out).unwrap();
+        assert!(fs::read(&path).unwrap() == device.flash);
+        let digest = super::hex(&pm8011_image::sha256(&device.flash));
+        let expected = format!(
+            "Dump:          {path:?}, 8388608 B\nSHA-256:       {digest}\nRunning bank:  1\n\
+             Bank selector: 0x01 (bank 1)\nBank 1:        image BB=2.00 FW=6.63, ILA checksum 0x00\n\
+             Bank 2:        not a full image: missing SANDMAN header with BB and FW versions @ 0x010000; \
+             ILA checksum 0x00\n"
+        );
+        assert_eq!(text(out), expected);
+
+        let commands = device.commands.len();
+        fs::write(&path, b"mine").unwrap();
+        let error = dump(&mut device, &path, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, FlashCommandError::Write { .. }), "{error}");
+        assert_eq!((fs::read(&path).unwrap().as_slice(), device.commands.len()), (&b"mine"[..], commands));
+    }
+
+    #[test]
+    fn a_second_bank_with_the_selector_in_place_of_the_ila_is_an_image() {
+        let mut flash = image().repeat(2);
+        flash[0x40_0000..0x41_0000].fill(0xff);
+        flash[0x40_0000] = 2;
+        let expected = "Bank selector: 0x02 (bank 2)\nBank 1:        image BB=2.00 FW=6.63, ILA checksum 0x00\n\
+                        Bank 2:        image without ILA BB=2.00 FW=6.63, ILA checksum 0x00";
+        assert_eq!(super::describe_dump(&flash), Ok(expected.to_owned()));
+    }
+
+    #[test]
+    fn a_failed_dump_leaves_no_file() {
+        let dir = Workdir::new("failed-dump");
+        let path = dir.0.join("dump.bin");
+        let mut device = MockBmicDevice::new(Bank::First);
+        device.failing = vec![100];
+        let error = dump(&mut device, &path, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, FlashCommandError::Bmic(BmicError::Command { .. })), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_plan_comes_before_the_result() {
+        let dir = Workdir::new("flash");
+        let path = dir.0.join("image.bin");
+        fs::write(&path, image()).unwrap();
+        let mut device = MockBmicDevice::new(Bank::Second);
+        let mut out = Vec::new();
+        flash(&mut device, &path, IlaPolicy::Keep, &mut out).unwrap();
+        let expected = format!(
+            "Image:         {path:?}, 4194304 B, SHA-256 \
+             a2f53747f16d7508e99ce95d310c0cd3115d28b0714bb34aba94cd0278f70352\n\
+             Running bank:  2\nWriting:       bank 1, 0x010000..0x38ffff\n\
+             ILA bootblock: preserved, mismatching bootblock will be rejected\n\
+             Do not interrupt or power off until complete (up to 3 minutes)\n\
+             Wrote bank 1, selected bank: 2 -> 1 (effective on next start)\n"
+        );
+        assert_eq!(text(out), expected);
+    }
+
+    #[test]
+    fn an_absent_image_gets_no_command() {
+        let mut device = MockBmicDevice::new(Bank::First);
+        let error = flash(&mut device, Path::new("/nonexistent"), IlaPolicy::Keep, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, FlashCommandError::Read { .. }), "{error}");
+        assert!(device.commands.is_empty());
+    }
+}

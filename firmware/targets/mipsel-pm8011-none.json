@@ -1,0 +1,23 @@
+{
+  "arch": "mips",
+  "cpu": "mips32r2",
+  "data-layout": "e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64",
+  "emit-debug-gdb-scripts": false,
+  "features": "+mips32r2,+soft-float,+noabicalls",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "o32",
+  "llvm-target": "mipsel-unknown-none",
+  "max-atomic-width": 32,
+  "metadata": {
+    "description": "PMC-Sierra PM8011 (MIPS 34K, MIPS32r2 little-endian, soft float), bare metal",
+    "host_tools": false,
+    "std": false,
+    "tier": null
+  },
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-c-int-width": 32,
+  "target-endian": "little",
+  "target-pointer-width": 32
+}
