@@ -700,7 +700,10 @@ static int pm8011_queue_sata(struct pm8011_queue *q, struct scsi_cmnd *scmd)
 	return pm8011_refuse(scmd, ret);
 }
 
-static int pm8011_queuecommand(struct Scsi_Host *shost, struct scsi_cmnd *scmd)
+/* Return type of scsi_host_template.queuecommand: int on Linux < 6.19, enum scsi_qc_status on >= 6.19 / 7.0. */
+typedef typeof(((struct scsi_host_template *)0)->queuecommand(NULL, NULL)) pm8011_qc_ret_t;
+
+static pm8011_qc_ret_t pm8011_queuecommand(struct Scsi_Host *shost, struct scsi_cmnd *scmd)
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
 	struct pm8011_hba *hba = pm8011_shost_hba(shost);
