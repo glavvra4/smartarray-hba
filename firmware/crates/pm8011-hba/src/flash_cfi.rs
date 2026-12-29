@@ -398,7 +398,7 @@ impl<B: NorBus> NorFlash<B> {
                 self.bus.delay_us(ERASE_SETTLE_US);
             }
             FlashProtocol::Intel => {
-                self.unlock_block(sector);
+                self.unlock_block(sector, on_wait)?;
                 self.write_cycles(&[(sector, INTEL_ERASE_SETUP), (sector, INTEL_CONFIRM)]);
             }
         }
@@ -416,17 +416,17 @@ impl<B: NorBus> NorFlash<B> {
                 self.write_cycles(&[UNLOCK_1, UNLOCK_2, (COMMAND, 0xa0), (offset, value)]);
             }
             FlashProtocol::Intel => {
-                self.unlock_block(offset);
                 self.write_cycles(&[(offset, INTEL_PROGRAM), (offset, value)]);
             }
         }
         self.finish(offset, value, (PROGRAM_POLL_US, PROGRAM_LIMIT_US), on_wait)
     }
 
-    /// Takes the lock off the block of an offset: the blocks of Intel may be locked after the power-on. The stock
-    /// driver does it before every operation, also of a word (`0x80896b24`).
-    fn unlock_block(&mut self, offset: u32) {
+    /// Takes the lock off the block of an offset and waits for completion: Intel blocks may be locked after power-on,
+    /// and StrataFlash J3 clears lock bits asynchronously.
+    fn unlock_block(&mut self, offset: u32, on_wait: &mut dyn FnMut()) -> Result<(), ChipError> {
         self.write_cycles(&[(offset, INTEL_LOCK_SETUP), (offset, INTEL_CONFIRM)]);
+        self.finish(offset, 0xffff, (ERASE_POLL_US, ERASE_LIMIT_US), on_wait)
     }
 
     /// Erases [`SECTOR_SIZE`] bytes from an offset, writes the data and compares every byte.
@@ -781,8 +781,27 @@ mod tests {
         let bus = flash.bus();
         assert!(bus.flash[0x41_0000..0x42_0000] == data[..], "the sector differs");
         assert_eq!((bus.flash[0x40_ffff], bus.flash[0x42_0000]), (0, 0));
-        assert_eq!((bus.erased.as_slice(), bus.programmed), (&[SECTOR][..], 0x8000 - 256));
+        assert_eq!((bus.erased.as_slice(), bus.programmed, bus.unlocks), (&[SECTOR][..], 0x8000 - 256, 1));
         assert!(bus.returns_data());
+    }
+
+    #[test]
+    fn intel_unlock_waits_for_ready_and_reports_failures() {
+        let mut flash = intel_flash();
+        flash.bus().unlock_delay_us = 300;
+        let mut looks = 0;
+        assert_eq!(flash.unlock_block(SECTOR, &mut || looks += 1), Ok(()));
+        assert_eq!((looks, flash.bus().unlocks), (3, 1));
+        assert!(flash.bus().returns_data());
+
+        for (breakdown, fault) in [(Breakdown::Report, FlashFault::Failed), (Breakdown::Hang, FlashFault::Timeout)] {
+            let mut flash = intel_flash();
+            flash.bus().unlock_delay_us = 100;
+            flash.bus().unlock_breakdown = Some(breakdown);
+            assert_eq!(flash.erase_sector(SECTOR, &mut || ()), Err(ChipError { fault, offset: SECTOR }));
+            assert!(flash.bus().returns_data(), "{breakdown:?}");
+            assert!(flash.bus().erased.is_empty(), "{breakdown:?}");
+        }
     }
 
     #[test]
@@ -855,11 +874,13 @@ mod tests {
     #[test]
     fn the_wait_for_the_chip_has_a_limit() {
         // The cycles, the start of the erase of AMD, the limit, the clear of the status of Intel and the two resets.
+        let mut intel_program = intel_flash();
+        assert_eq!(intel_program.unlock_block(SECTOR, &mut || ()), Ok(()));
         for (mut flash, operation, time_us) in [
             (flash(), ERASE, 5_000_108),
             (flash(), PROGRAM, 5_006),
-            (intel_flash(), ERASE, 5_000_007),
-            (intel_flash(), PROGRAM, 5_007),
+            (intel_flash(), ERASE, 5_000_010),
+            (intel_program, PROGRAM, 5_005),
         ] {
             flash.bus().time_us = 0;
             flash.bus().breakdown = Some((SECTOR, Breakdown::Hang));

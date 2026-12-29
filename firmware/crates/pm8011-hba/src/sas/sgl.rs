@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn a_list_that_breaks_a_rule_is_refused() {
         type Case = (&'static str, &'static [(u64, u32, u32)], u32);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             ("empty", &[], 0),
             ("no last entry", &[(0x1000, 8, 0)], 8),
             ("two last entries", &[(0x1000, 8, LAST), (0x2000, 8, LAST)], 16),
@@ -139,6 +139,7 @@ mod tests {
             ("an empty entry", &[(0x1000, 0, 0), (0x2000, 8, LAST)], 8),
             ("a long entry", &[(0x1000, 0x0100_0000, LAST)], 0x0100_0000),
             ("another length of the data", &[(0x1000, 8, LAST)], 9),
+            ("null host address", &[(0, 8, LAST)], 8),
             ("the reserved address", &[(u64::MAX, 1, LAST)], 1),
             ("an unknown flag", &[(0x1000, 8, LAST | 1)], 8),
         ];
@@ -153,7 +154,7 @@ mod tests {
     #[test]
     fn a_list_has_at_most_64_entries() {
         for (count, is_right) in [(64, true), (65, false)] {
-            let mut entries = Vec::from_iter((0..count).map(|index| (0x1000 * index, 1, 0)));
+            let mut entries = Vec::from_iter((1..=count).map(|index| (0x1000 * index, 1, 0)));
             entries[count as usize - 1].2 = LAST;
             let parsed = SglList::parse(&list(&entries), count as u32, AddressLimit::HOST_64_BIT).is_some();
             assert_eq!(parsed, is_right, "{count}");

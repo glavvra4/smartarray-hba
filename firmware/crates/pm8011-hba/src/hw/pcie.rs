@@ -6,7 +6,7 @@ use core::fmt;
 
 use pm8011_boot::handoff::Handoff;
 use pm8011_boot::line::LineBuf;
-use pm8011_boot::overrides::{KEY_PCIE, TABLE_OFFSET, for_each_register_write};
+use pm8011_boot::overrides::{KEY_PCIE, TABLE_OFFSET, for_each_streamed_register_write};
 use pm8011_boot::{flash, time};
 use pm8011_pac::pcie::{
     CONTROL_START_DONE, INBOUND_CLOSED, INBOUND_ENABLE, LTSSM_L0, LTSSM_MASK, LinkStatus, MSI_WINDOW, QUEUE_AXI_HI,
@@ -26,8 +26,6 @@ use crate::pcie_cfg::{PCIE_CONFIG_SIZE, PcieConfig, expansion_rom_axi_for_bank};
 const LINK_TIMEOUT_US: u32 = 1_000_000;
 /// The pause between two steps of the reset.
 const SETTLE_US: u32 = 10;
-/// The part of the register table in the `boot_cfg` that is read; the stock one has 0x208 bytes.
-const REGISTER_TABLE_SIZE: usize = 0x400;
 /// The attributes of BAR0 to BAR5: two memory BARs of 64 bits and one of I/O. The `boot_cfg` does not have them.
 const BAR_ATTRIBUTES: [u32; 6] = [4, 0, 4, 0, 1, 0];
 /// The bit of `control` that is clear during the reset of the core.
@@ -89,12 +87,16 @@ impl fmt::Display for PcieError {
 
 impl core::error::Error for PcieError {}
 
-/// Makes the endpoint work and waits for the link; the offset is that of the `boot_cfg` in the flash.
-pub(super) fn bring_up(boot_cfg_offset: u32) -> Result<Start, PcieError> {
+/// Makes the endpoint work and waits for the link; `boot_cfg_offset` is the `boot_cfg` offset in flash, and
+/// `booted_bank` selects the Expansion ROM bank before `CONTROL_RUN` on cold start (and immediately on warm start).
+pub(super) fn bring_up(boot_cfg_offset: u32, booted_bank: Option<FlashBank>) -> Result<Start, PcieError> {
     let start = if is_set_up() {
+        if let Some(bank) = booted_bank {
+            select_expansion_rom_bank(bank);
+        }
         Start::Warm
     } else {
-        cold_start(boot_cfg_offset)?;
+        cold_start(boot_cfg_offset, booted_bank)?;
         Start::Cold
     };
     let dbi = periph::pcie_dbi();
@@ -108,15 +110,19 @@ pub(super) fn link() -> LinkStatus {
     LinkStatus::from_register(periph::pcie_dbi().link_control_status.read())
 }
 
+/// Returns the current Expansion ROM AXI window address.
+pub(super) fn expansion_rom_axi() -> u64 {
+    let wrapper = periph::pcie_wrapper();
+    (u64::from(wrapper.expansion_rom_axi.hi.read()) << 32) | u64::from(wrapper.expansion_rom_axi.lo.read())
+}
+
 /// Points the PCIe Expansion ROM window to the Option ROM inside `bank` and returns the resulting AXI address.
 ///
 /// The stock ILA always leaves `expansion_rom_axi` pointing to bank 1 (`0x18_40340000`). Shifting it on both warm and
 /// cold starts ensures BIOS/UEFI always reads the Option ROM of the currently executing bank.
-pub(super) fn select_expansion_rom_bank(bank: FlashBank) -> u64 {
+fn select_expansion_rom_bank(bank: FlashBank) -> u64 {
     let wrapper = periph::pcie_wrapper();
-    let current =
-        (u64::from(wrapper.expansion_rom_axi.hi.read()) << 32) | u64::from(wrapper.expansion_rom_axi.lo.read());
-    let updated = expansion_rom_axi_for_bank(current, bank.base());
+    let updated = expansion_rom_axi_for_bank(expansion_rom_axi(), bank.base());
     let (lo, hi) = halves(updated);
     wrapper.expansion_rom_axi.lo.write(lo);
     wrapper.expansion_rom_axi.hi.write(hi);
@@ -166,7 +172,7 @@ const fn id_word(device: u16, vendor: u16) -> u32 {
 /// Resets the core and its SERDES and sets them up from the `boot_cfg` at an offset in the flash.
 ///
 /// The capabilities stay as the reset leaves them: how the ILA chains them is not established.
-fn cold_start(boot_cfg_offset: u32) -> Result<(), PcieError> {
+fn cold_start(boot_cfg_offset: u32, booted_bank: Option<FlashBank>) -> Result<(), PcieError> {
     let mut boot_cfg = [0; PCIE_CONFIG_SIZE];
     flash::read(boot_cfg_offset, &mut boot_cfg);
     let config = PcieConfig::parse(&boot_cfg).ok_or(PcieError::NoBootCfg)?;
@@ -181,16 +187,15 @@ fn cold_start(boot_cfg_offset: u32) -> Result<(), PcieError> {
     spc.reset.modify(|reset| reset | RESET_PCIE);
     time::udelay(SETTLE_US);
     set_core_up(&config);
-    set_windows_up(&config);
+    set_windows_up(&config, booted_bank);
     wrapper.control.modify(|control| (control & !(CONTROL_HOLD | CONTROL_BIT16)) | CONTROL_RUN);
     Ok(())
 }
 
 /// Writes the records of the `boot_cfg` for the SERDES.
 fn set_serdes_up(boot_cfg_offset: u32) {
-    let mut table = [0; REGISTER_TABLE_SIZE];
-    flash::read(boot_cfg_offset + TABLE_OFFSET, &mut table);
-    for_each_register_write(&table, KEY_PCIE, &mut |write| {
+    let base = boot_cfg_offset + TABLE_OFFSET;
+    for_each_streamed_register_write(|offset, dst| flash::read(base + offset, dst), KEY_PCIE, &mut |write| {
         let Some(register) = periph::pcie_serdes_parameter(write.address) else { return };
         register.write(write.value);
         let lanes = periph::pcie_serdes_parameter(SERDES_LANES);
@@ -225,7 +230,7 @@ fn set_core_up(config: &PcieConfig) {
 }
 
 /// Writes the address windows and the masks of the wrapper.
-fn set_windows_up(config: &PcieConfig) {
+fn set_windows_up(config: &PcieConfig, booted_bank: Option<FlashBank>) {
     let wrapper = periph::pcie_wrapper();
     for (index, window) in config.outbound.iter().enumerate() {
         let ((axi_lo, axi_hi), (pci_lo, pci_hi)) = (halves(window.axi), halves(window.pci));
@@ -246,7 +251,11 @@ fn set_windows_up(config: &PcieConfig) {
         wrapper.inbound_mask_hi[index].write(0);
         wrapper.inbound_mask_lo[index].write(window.mask);
     }
-    let (rom_lo, rom_hi) = halves(config.expansion_rom.axi);
+    let rom_axi = match booted_bank {
+        Some(bank) => expansion_rom_axi_for_bank(config.expansion_rom.axi, bank.base()),
+        None => config.expansion_rom.axi,
+    };
+    let (rom_lo, rom_hi) = halves(rom_axi);
     wrapper.expansion_rom_axi.lo.write(rom_lo);
     wrapper.expansion_rom_axi.hi.write(rom_hi);
     wrapper.expansion_rom_mask.write(config.expansion_rom.mask);

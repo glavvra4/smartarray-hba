@@ -88,13 +88,14 @@ impl Slot {
         slot
     }
 
-    /// Returns a command to a SATA device; `reads_error_log` marks READ LOG EXT after an error of NCQ.
+    /// Returns a command to a SATA device; `ncq_recovery` marks `READ LOG EXT` or `SRST` deassert after an error of
+    /// NCQ (`re/registers/pm8011-sas-phy.md`, 7.5).
     pub fn stp_command(
         tags: Tags,
         fis: &[u8; FIS_SIZE],
         protocol: StpProtocol,
         ncq_tag: u8,
-        reads_error_log: bool,
+        ncq_recovery: bool,
     ) -> Self {
         let (flags, ncq_tag) = match protocol {
             StpProtocol::SrstAssert => (0x0080_0000, 0),
@@ -102,15 +103,15 @@ impl Slot {
             StpProtocol::NonData | StpProtocol::Pio | StpProtocol::Dma => (0, 0),
             StpProtocol::Ncq => (0x0020_0000, u32::from(ncq_tag) << 16),
         };
-        let recovery = if reads_error_log { NCQ_RECOVERY } else { 0 };
+        let recovery = if ncq_recovery { NCQ_RECOVERY } else { 0 };
         Self::new(STP_FIS | flags | recovery, tags, ncq_tag | FIS_SIZE as u32, fis)
     }
 
     /// Returns the command that reads the log of the errors of NCQ, after which the device takes commands again.
     pub fn stp_read_log(tags: Tags) -> Self {
         let mut fis = [0; FIS_SIZE];
-        // READ LOG EXT, the page 10h, one sector.
-        (fis[0], fis[1], fis[2], fis[4], fis[12]) = (FIS_REG_H2D, 0x80, READ_LOG_EXT, 0x10, 1);
+        // READ LOG EXT, page 10h, LBA bit (Device = 0x40), one sector.
+        (fis[0], fis[1], fis[2], fis[4], fis[7], fis[12]) = (FIS_REG_H2D, 0x80, READ_LOG_EXT, 0x10, 0x40, 1);
         Self::new(STP_FIS | NCQ_RECOVERY, tags, FIS_SIZE as u32, &fis)
     }
 
@@ -313,12 +314,15 @@ pub struct IdentifiedDevice {
 }
 
 impl IdentifiedDevice {
-    /// Reads an IDENTIFY frame, `None` when nothing is attached or the frame is too short.
+    /// Reads an IDENTIFY frame, `None` when nothing is attached, an end device is not an SSP target, or the frame is
+    /// too short.
     pub fn parse(frame: &[u8]) -> Option<Self> {
         let address = frame.get(0x0c..)?.first_chunk()?;
         let device_type = (frame[0] >> 4) & 0x7;
         let is_expander = matches!(device_type, 2 | 3);
-        (device_type == 1 || is_expander).then_some(Self { sas_address: u64::from_be_bytes(*address), is_expander })
+        // Byte 3 bit 3 is SSP TARGET PORT (SPL-4).
+        let is_ssp_target = device_type == 1 && frame[3] & 0x08 != 0;
+        (is_ssp_target || is_expander).then_some(Self { sas_address: u64::from_be_bytes(*address), is_expander })
     }
 }
 
@@ -438,13 +442,16 @@ mod tests {
             assert_eq!(words(&slot)[..4], [kind, 0x4003_0008, length, 0x4003], "{protocol:?}");
             assert_eq!((&slot.bytes()[0x10..0x24], &slot.bytes()[0x24..]), (&fis[..], &[0; 28][..]), "{protocol:?}");
         }
+        // SRST deassert during NCQ error recovery sets bit 0x800 in word 0.
+        let srst_ncq = Slot::stp_command(tags(), &fis, StpProtocol::SrstDeassert, 0, true);
+        assert_eq!(words(&srst_ncq)[0], 0xb00a_0a00);
     }
 
     #[test]
     fn the_log_of_ncq_is_read_with_the_bits_of_the_recovery() {
         let slot = Slot::stp_read_log(tags());
         assert_eq!(words(&slot)[..5], [0xb00a_0a00, 0x4003_0008, 0x14, 0x4003, 0x002f_8027]);
-        assert_eq!(words(&slot)[5..9], [0x10, 0, 1, 0]);
+        assert_eq!(words(&slot)[5..9], [0x4000_0010, 0, 1, 0]);
     }
 
     #[test]
@@ -537,12 +544,20 @@ mod tests {
     fn an_identify_frame_names_an_end_device_or_an_expander() {
         let mut frame = [0; 0x1c];
         frame[0x0c..0x14].copy_from_slice(&0x5000_c500_1234_5678_u64.to_be_bytes());
-        for (first, expected) in [(0x00, None), (0x10, Some(false)), (0x20, Some(true)), (0x40, None)] {
-            frame[0] = first;
+        for (first, target_bits, expected) in [
+            (0x00, 0x08, None),
+            (0x10, 0x08, Some(false)),
+            // End device without SSP TARGET bit (e.g. another initiator) is refused.
+            (0x10, 0x00, None),
+            (0x20, 0x00, Some(true)),
+            (0x30, 0x00, Some(true)),
+            (0x40, 0x08, None),
+        ] {
+            (frame[0], frame[3]) = (first, target_bits);
             let device = |is_expander| IdentifiedDevice { sas_address: 0x5000_c500_1234_5678, is_expander };
-            assert_eq!(IdentifiedDevice::parse(&frame), expected.map(device), "{first:#x}");
+            assert_eq!(IdentifiedDevice::parse(&frame), expected.map(device), "{first:#x} {target_bits:#x}");
         }
-        frame[0] = 0x10;
+        (frame[0], frame[3]) = (0x10, 0x08);
         assert_eq!(IdentifiedDevice::parse(&frame[..0x13]), None);
     }
 

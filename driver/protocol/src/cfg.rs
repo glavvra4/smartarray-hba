@@ -1,7 +1,7 @@
 //! The configuration: what the firmware offers, what the host chooses and how the firmware checks the choice.
 
 use crate::flash::{EMERGENCY_SWITCH_MAGIC, EmergencySwitchError, FlashBank};
-use crate::queue::QueueDepth;
+use crate::queue::{Cqe, QueueDepth, Sqe};
 use crate::wire::wire_struct;
 use crate::{MAX_QUEUES, PROTO_MAJOR};
 
@@ -307,6 +307,9 @@ impl CfgTable {
         if self.host_proto_major != PROTO_MAJOR || self.host_proto_minor > self.proto_minor {
             return Err(ConfigError::ProtoVersion);
         }
+        if self.reserved2 != 0 || self.reserved3 != 0 || self.reserved4 != [0; 72] {
+            return Err(ConfigError::Features);
+        }
         let notification = Notification::from_features(self.host_features).ok_or(ConfigError::Features)?;
         let has_msix = Capabilities::from_raw(self.capabilities).contains(Capabilities::MSIX);
         if notification == Notification::Msix && !has_msix {
@@ -322,7 +325,8 @@ impl CfgTable {
         if self.host_page_size != HOST_PAGE_SIZE {
             return Err(ConfigError::PageSize);
         }
-        if !is_ring_address(self.queue_desc_addr) {
+        let desc_bytes = u64::from(self.num_queues) * QueueDesc::SIZE as u64;
+        if !is_ring_address(self.queue_desc_addr) || self.queue_desc_addr.checked_add(desc_bytes).is_none() {
             return Err(ConfigError::QueueDesc);
         }
         Ok(HostConfig {
@@ -385,10 +389,15 @@ impl HostConfig {
         }
         let vector_limit = if self.notification == Notification::Msix { MAX_QUEUES } else { 1 };
         let has_irq = queue.flags & QueueDesc::IRQ_ENABLE != 0;
+        let depth = u64::from(self.depth.get());
+        let sq_bytes = depth * Sqe::SIZE as u64;
+        let cq_bytes = depth * Cqe::SIZE as u64;
         let valid = queue.flags & !(QueueDesc::ENABLE | QueueDesc::IRQ_ENABLE) == 0
             && !(has_irq && self.notification == Notification::Polling)
             && is_ring_address(queue.sq_dma_addr)
+            && queue.sq_dma_addr.checked_add(sq_bytes).is_some()
             && is_ring_address(queue.cq_dma_addr)
+            && queue.cq_dma_addr.checked_add(cq_bytes).is_some()
             && queue.depth == self.depth.get()
             && queue.msix_vector < vector_limit
             && queue.reserved == 0;
@@ -585,6 +594,20 @@ mod tests {
             (CfgTable { host_page_size: 8192, ..table() }, ConfigError::PageSize),
             (CfgTable { queue_desc_addr: 0, ..table() }, ConfigError::QueueDesc),
             (CfgTable { queue_desc_addr: 0x20, ..table() }, ConfigError::QueueDesc),
+            (CfgTable { queue_desc_addr: u64::MAX - 0x3f, num_queues: 3, ..table() }, ConfigError::QueueDesc),
+            (CfgTable { reserved2: 1, ..table() }, ConfigError::Features),
+            (CfgTable { reserved3: 1, ..table() }, ConfigError::Features),
+            (
+                CfgTable {
+                    reserved4: {
+                        let mut r = [0; 72];
+                        r[71] = 1;
+                        r
+                    },
+                    ..table()
+                },
+                ConfigError::Features,
+            ),
         ] {
             assert_eq!(table.host_config(), Err(error), "{table:?}");
         }
@@ -614,7 +637,9 @@ mod tests {
         assert_eq!(config.check_queue(&QueueDesc { depth: 0, flags: 2, ..queue() }), Ok(()));
         for wrong in [
             QueueDesc { sq_dma_addr: 0x1020, ..queue() },
+            QueueDesc { sq_dma_addr: u64::MAX - 0x3f, ..queue() },
             QueueDesc { cq_dma_addr: 0, ..queue() },
+            QueueDesc { cq_dma_addr: u64::MAX - 0x3f, ..queue() },
             QueueDesc { depth: 64, ..queue() },
             QueueDesc { msix_vector: 16, ..queue() },
             QueueDesc { flags: 7, ..queue() },

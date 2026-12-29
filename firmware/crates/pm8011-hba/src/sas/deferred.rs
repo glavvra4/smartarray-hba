@@ -8,7 +8,7 @@ use pm8011_proto::queue::StatusCode;
 use super::phy::SasHwError;
 use super::wcs::WcsImage;
 use crate::bus::{DmaEngine, DmaError};
-use crate::transport::{Finished, LoadError, Request, Transport, TransportOutcome};
+use crate::transport::{Finished, LoadError, PhyEvents, Request, Transport, TransportOutcome};
 
 /// Everything the SAS stack is made of, except the microcode.
 pub trait SasSetup {
@@ -85,9 +85,9 @@ impl<S: SasSetup> Transport for DeferredTransport<S> {
         }
     }
 
-    fn take_phy_events(&mut self) -> u16 {
+    fn take_phy_events(&mut self) -> PhyEvents {
         match self {
-            Self::Missing | Self::Waiting(_) => 0,
+            Self::Missing | Self::Waiting(_) => PhyEvents::default(),
             Self::Running(transport) => transport.take_phy_events(),
         }
     }

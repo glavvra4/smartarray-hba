@@ -279,6 +279,10 @@ pub const EVENT_LINK_LOST: u32 = 1 << 3;
 pub const EVENT_SIGNAL: u32 = 1 << 10;
 /// The bits of `event_status` that ask for the adaptation of the receiver (DFE).
 pub const EVENT_DFE: u32 = (1 << 9) | (1 << 30);
+/// The bit of `sspa_status2` for a received SAS BROADCAST primitive.
+pub const SSPA_BROADCAST: u32 = 1 << 16;
+/// The second bit of `sspa_status2` enabled by the stock firmware (`sspa_mask2 = 0x9_0000`).
+pub const SSPA_STATUS2_OTHER: u32 = 1 << 19;
 /// The bit of `link_status` that is set when the link is ready.
 pub const LINK_READY: u32 = 1 << 3;
 /// The mask of the number of BDMA requests in flight in `bdma_state`.

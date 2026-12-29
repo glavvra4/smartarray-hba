@@ -43,6 +43,9 @@ impl AddressLimit {
 
     /// Returns whether a range ends below the limit and touches no window of the controller itself.
     pub fn reaches(self, host_addr: u64, length: u64) -> bool {
+        if host_addr == 0 && length > 0 {
+            return false;
+        }
         let Some(end) = host_addr.checked_add(length) else { return false };
         for (window_start, window_end) in RESERVED_WINDOWS {
             if host_addr < window_end && window_start < end {
@@ -183,6 +186,10 @@ mod tests {
             (0x1b0_0000_0000, 0x20_0000_0000, false),
             // The end does not fit into 64 bits.
             (u64::MAX - 0xfff, 0x1000, false),
+            // Address 0 is refused for non-empty ranges, allowed for length 0.
+            (0, 1, false),
+            (0, 0x1000, false),
+            (0, 0, true),
         ] {
             assert_eq!(AddressLimit::HOST_64_BIT.reaches(host_addr, length), is_reached, "{host_addr:#x} {length:#x}");
         }

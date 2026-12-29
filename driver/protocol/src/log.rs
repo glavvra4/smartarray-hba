@@ -47,7 +47,7 @@ pub fn extract_log(header: &LogRingHeader, data: &[u8], out: &mut [u8]) -> usize
     let written = header.write_pos as usize;
     let is_full = header.flags & LOG_FLAG_WRAPPED != 0 || written >= capacity;
     let len = if is_full { capacity } else { written }.min(out.len());
-    let start = (written % capacity + capacity - len) % capacity;
+    let start = (written % capacity + (capacity - len)) % capacity;
     let until_end = len.min(capacity - start);
     out[..until_end].copy_from_slice(&ring[start..start + until_end]);
     out[until_end..len].copy_from_slice(&ring[..len - until_end]);

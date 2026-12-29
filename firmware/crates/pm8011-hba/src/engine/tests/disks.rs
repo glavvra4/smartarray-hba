@@ -50,6 +50,16 @@ enum Transfers {
     Take(u16),
     /// The PHY starts transfers again.
     Resume(u8),
+    /// `ITCT+0x10` recovery bit was set or cleared.
+    SetRecovery(bool),
+}
+
+/// Phase ordering trace for reset verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetOp {
+    Stop(u8),
+    DrainEvent,
+    Start(u8),
 }
 
 /// What the SAS block has been told and what it will answer.
@@ -59,9 +69,13 @@ struct Chip {
     loaded: Vec<u32>,
     links: [Option<LinkRate>; 8],
     lost: [bool; 8],
+    broadcast: [bool; 8],
+    bdma_busy: [bool; 8],
     /// The starts of the PHYs with their rates.
     starts: Vec<(u8, u8)>,
     hard_resets: Vec<u8>,
+    released: Vec<u8>,
+    reset_ops: Vec<ResetOp>,
     stop_result: Result<(), SasHwError>,
     /// How many times a PHY was stopped with a wait.
     stops: usize,
@@ -82,6 +96,7 @@ struct Chip {
     /// The entries of the commands and the bytes that were transferred.
     commands: BTreeMap<u16, [u32; 8]>,
     transferred: u32,
+    transferred_by_iost: BTreeMap<u16, u32>,
     lists: BTreeMap<u16, Vec<u32>>,
     sent: Vec<(u8, Vec<u32>)>,
     events: VecDeque<[u32; 4]>,
@@ -96,8 +111,12 @@ impl Chip {
             loaded: Vec::new(),
             links: [None; 8],
             lost: [false; 8],
+            broadcast: [false; 8],
+            bdma_busy: [false; 8],
             starts: Vec::new(),
             hard_resets: Vec::new(),
+            released: Vec::new(),
+            reset_ops: Vec::new(),
             stop_result: Ok(()),
             stops: 0,
             pause_result: true,
@@ -110,6 +129,7 @@ impl Chip {
             devices: BTreeMap::new(),
             commands: BTreeMap::new(),
             transferred: 0,
+            transferred_by_iost: BTreeMap::new(),
             lists: BTreeMap::new(),
             sent: Vec::new(),
             events: VecDeque::new(),
@@ -135,16 +155,22 @@ fn index(phy: PhyId) -> usize {
 impl SasHw for MockSasHw {
     fn start_phy(&mut self, phy: PhyId, rates: u8) {
         self.chip().starts.push((phy.number(), rates));
+        self.chip().reset_ops.push(ResetOp::Start(phy.number()));
     }
 
     fn stop_phy(&mut self, phy: PhyId) -> Result<(), SasHwError> {
         self.chip().links[index(phy)] = None;
         self.chip().stops += 1;
+        self.chip().reset_ops.push(ResetOp::Stop(phy.number()));
         self.chip().stop_result
     }
 
     fn poll_stop_phy(&mut self, _phy: PhyId) -> bool {
         self.chip().stop_result.is_ok()
+    }
+
+    fn is_bdma_idle(&mut self, phy: PhyId) -> bool {
+        !self.chip().bdma_busy[index(phy)]
     }
 
     fn pause_phy_bdma(&mut self, phy: PhyId) -> bool {
@@ -161,7 +187,12 @@ impl SasHw for MockSasHw {
     }
 
     fn take_link_events(&mut self, phy: PhyId) -> LinkEvents {
-        LinkEvents { is_lost: core::mem::take(&mut self.chip().lost[index(phy)]), has_signal: false }
+        let mut chip = self.chip();
+        LinkEvents {
+            is_lost: core::mem::take(&mut chip.lost[index(phy)]),
+            has_signal: false,
+            has_broadcast: core::mem::take(&mut chip.broadcast[index(phy)]),
+        }
     }
 
     fn accept_link(&mut self, phy: PhyId) -> Option<LinkRate> {
@@ -184,9 +215,12 @@ impl SasHw for MockSasHw {
 
     fn set_recovery(&mut self, _tag: ItctTag, is_on: bool) {
         self.chip().recovery.push(is_on);
+        self.chip().transfers.push(Transfers::SetRecovery(is_on));
     }
 
-    fn release_connection(&mut self, _phy: PhyId) {}
+    fn release_connection(&mut self, phy: PhyId) {
+        self.chip().released.push(phy.number());
+    }
 
     fn write_iost(&mut self, index: u16, entry: &IostEntry) -> Result<(), SasHwError> {
         self.chip().commands.insert(index, *entry.words());
@@ -194,8 +228,9 @@ impl SasHw for MockSasHw {
     }
 
     fn take_iost(&mut self, index: u16) -> Result<u32, SasHwError> {
-        self.chip().transfers.push(Transfers::Take(index));
-        Ok(self.chip().transferred)
+        let mut chip = self.chip();
+        chip.transfers.push(Transfers::Take(index));
+        Ok(chip.transferred_by_iost.get(&index).copied().unwrap_or(chip.transferred))
     }
 
     fn write_list(&mut self, slot: u16, list: &SglList<'_>) -> Result<u16, SasHwError> {
@@ -209,7 +244,11 @@ impl SasHw for MockSasHw {
     }
 
     fn next_event(&mut self) -> Option<[u32; 4]> {
-        self.chip().events.pop_front()
+        let event = self.chip().events.pop_front();
+        if event.is_some() {
+            self.chip().reset_ops.push(ResetOp::DrainEvent);
+        }
+        event
     }
 
     fn take_frame(&mut self, header: u32, frame: &mut ReceivedFrame) -> bool {
@@ -381,6 +420,9 @@ fn load_wcs() -> Sqe {
 fn identify_frame(first: u8) -> [u8; 28] {
     let mut frame = [0; 28];
     frame[0] = first;
+    if first == 0x10 {
+        frame[3] = 0x08;
+    }
     frame[0x0c..0x14].copy_from_slice(&0x5000_c500_1234_5678_u64.to_be_bytes());
     frame
 }
@@ -678,12 +720,12 @@ fn recovering() -> Disks {
     disks.submit(&read_queued(3, 2));
     disks.submit(&read_queued(5, 2));
     disks.chip.borrow_mut().transfers.clear();
-    disks.chip.borrow_mut().transferred = 0x200;
+    disks.chip.borrow_mut().transferred = 0x300;
     disks.answer(0, 1, 0x100, &DEVICE_BITS);
     disks.chip.borrow_mut().log[..4].copy_from_slice(&[5, 0, 0x41, 0x40]);
     disks.chip.borrow_mut().log[511] = 0x7a;
-    // A second look at the entry of the failed command would find another count.
-    disks.chip.borrow_mut().transferred = 0;
+    // ReadLog transfers 512 bytes (residual == 0); a second look at command 1 would get 0xe00 instead of 0xd00.
+    disks.chip.borrow_mut().transferred = 0x200;
     disks
 }
 
@@ -691,11 +733,18 @@ fn recovering() -> Disks {
 fn the_entry_of_the_failed_command_is_taken_back_once() {
     let mut disks = recovering();
     disks.answer(0, 2, 0x200, &[]);
-    let expected =
-        [Transfers::Take(1), Transfers::Take(2), Transfers::Pause(0), Transfers::Take(0), Transfers::Resume(0)];
+    let expected = [
+        Transfers::Take(1),
+        Transfers::SetRecovery(true),
+        Transfers::Take(2),
+        Transfers::Pause(0),
+        Transfers::Take(0),
+        Transfers::Resume(0),
+        Transfers::SetRecovery(false),
+    ];
     assert_eq!(disks.chip.borrow().transfers, expected);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
-    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xe00, 0x0014_4041));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
 }
 
 #[test]
@@ -707,7 +756,9 @@ fn a_recovery_whose_data_does_not_stop_is_logged_as_failed() {
         ["IMQ: AtaError phy=0 detail=0x100", "NCQ recovery phy=0 start", "NCQ recovery phy=0 fail", "PHY 0: reset"];
     assert_eq!(disks.chip.borrow().lines[4..], expected);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
-    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xe00, 0x0014_4041));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
+    // set_recovery(false) is NOT called when pause_phy_bdma failed and restarted the PHY.
+    assert_eq!(disks.chip.borrow().recovery, [true]);
 }
 
 #[test]
@@ -717,6 +768,7 @@ fn a_broken_log_restarts_the_link_and_fails_the_first_command() {
     disks.submit(&read_queued(5, 2));
     disks.answer(0, 1, 0x100, &[0xa1, 0, 0x41, 0x40, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     disks.chip.borrow_mut().log[0] = 5;
+    disks.chip.borrow_mut().transferred = 0x200;
     disks.answer(0, 2, 0x200, &[]);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
@@ -732,6 +784,7 @@ fn an_error_that_names_no_command_goes_only_to_the_one_in_the_log() {
     disks.answer(0, 0xffff, 0x100, &DEVICE_BITS);
     disks.chip.borrow_mut().log[..4].copy_from_slice(&[5, 0, 0x41, 0x40]);
     disks.chip.borrow_mut().log[511] = 0x7a;
+    disks.chip.borrow_mut().transferred_by_iost.insert(2, 0x200);
     disks.answer(0, 2, 0x200, &[]);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
@@ -1012,9 +1065,10 @@ fn a_reset_drops_the_commands_and_waits_for_their_transfers() {
 }
 
 #[test]
-fn a_reset_drops_the_disks_that_no_command_uses() {
+fn a_reset_drops_ncq_error_phys_and_preserves_clean_idle_disks() {
     let mut disks = Disks::attached();
-    // The host leaves without a look at the log of an error.
+    // PHY 0: the host leaves without a look at the log of an NCQ error -> must be reset.
+    // PHY 1: clean idle SAS disk -> preserved across DB_SOFT_RESET with its ITCT intact.
     disks.submit(&read_queued(3, 0));
     disks.answer(0, 0, 0x100, &DEVICE_BITS);
     assert_eq!(disks.result().1, StatusCode::DeviceError);
@@ -1025,21 +1079,62 @@ fn a_reset_drops_the_disks_that_no_command_uses() {
         chip.events.push_back([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
         chip.slots.insert(SLOT, StuckSlot { space: 2, iost: IostTag::from_raw(0) });
         chip.events.push_back([6 << 1, SLOT, 1, 0]);
+        chip.reset_ops.clear();
     }
     disks.rig.soft_reset();
     {
         let chip = disks.chip.borrow();
-        assert!(chip.devices.is_empty() && chip.events.is_empty() && chip.frames.is_empty());
-        assert_eq!((&chip.starts[starts..], &chip.freed[..]), (&[(0, 3), (1, 3)][..], &[(SLOT, 2)][..]));
+        assert!(chip.events.is_empty() && chip.frames.is_empty());
+        // PHY 1's ITCT (handle 9) is preserved; PHY 0 (handle 8) was detached and restarted.
+        assert_eq!(chip.devices.keys().copied().collect::<Vec<_>>(), [9]);
+        assert_eq!((&chip.starts[starts..], &chip.freed[..]), (&[(0, 3)][..], &[(SLOT, 2)][..]));
+        // Strict 2-phase ordering: Stop(0) -> DrainEvent(s) -> Start(0).
+        assert_eq!(chip.reset_ops, [ResetOp::Stop(0), ResetOp::DrainEvent, ResetOp::DrainEvent, ResetOp::Start(0)]);
     }
 
     disks.rig.configure();
+    // PHY 0 is down (reset), PHY 1 is immediately Attached with its handle 9.
     assert_eq!(disks.phy_info(0)[1], 1);
+    assert_eq!(disks.phy_info(1)[..8], [1, 2, 9, 2, 3, 0, 9, 0]);
     disks.attach_sata();
     let mut read_log = identify_device();
     (read_log.cmd[2], read_log.cmd[4]) = (0x2f, 0x10);
     disks.submit(&read_log);
     assert_eq!(disks.last_sent().1[0], 0xb002_0200, "the error of the last host is over");
+}
+
+#[test]
+fn a_reset_restarts_busy_bdma_up_and_disabled_present_phys_after_draining_imq() {
+    let mut disks = Disks::attached();
+    // PHY 0: idle SATA -> preserved.
+    // PHY 1: attached SAS with BDMA in flight -> must stop and restart.
+    disks.chip.borrow_mut().bdma_busy[1] = true;
+    // PHY 2: Up (no IDENTIFY yet) -> must stop and restart.
+    disks.chip.borrow_mut().links[2] = Some(LinkRate::Gen2);
+    disks.pass(1);
+    // PHY 3: Disabled with custom rate_mask -> must be re-enabled with DEFAULT_RATES (3).
+    assert_eq!(disks.status_after_poll(&phy_control(3, 3)), StatusCode::Ok);
+    // Queue a stale event to verify drain happens strictly between stops and starts.
+    disks.chip.borrow_mut().events.push_back([0, 0, 1, 0]);
+    disks.chip.borrow_mut().reset_ops.clear();
+    let starts = disks.chip.borrow().starts.len();
+
+    disks.rig.soft_reset();
+    let chip = disks.chip.borrow();
+    // PHY 0 ITCT (handle 8) preserved; PHY 1 ITCT (handle 9) detached.
+    assert_eq!(chip.devices.keys().copied().collect::<Vec<_>>(), [8]);
+    assert_eq!(chip.starts[starts..], [(1, 3), (2, 3), (3, 3)]);
+    assert_eq!(
+        chip.reset_ops,
+        [
+            ResetOp::Stop(1),
+            ResetOp::Stop(2),
+            ResetOp::DrainEvent,
+            ResetOp::Start(1),
+            ResetOp::Start(2),
+            ResetOp::Start(3),
+        ]
+    );
 }
 
 #[test]
@@ -1055,6 +1150,8 @@ fn a_reset_asks_again_for_a_first_frame_that_it_drops() {
 #[test]
 fn the_time_for_a_link_after_a_reset_starts_with_the_reset() {
     let mut disks = Disks::attached();
+    // Active command forces PHY 0 to stop and restart on soft reset.
+    disks.submit(&identify_device());
     let starts = |disks: &Disks| disks.chip.borrow().starts.iter().filter(|(phy, _)| *phy == 0).count();
     // No round of the engine has seen this time before the reset.
     disks.rig.bus().now_ms += 5000;
@@ -1224,4 +1321,154 @@ fn a_controller_that_cannot_carry_the_stack_takes_no_microcode() {
     rig.configure();
     assert_eq!(rig.bus().table_word(0x18), 0x286);
     assert_eq!(rig.execute(&load_wcs()).code(), Some(StatusCode::Unsupported));
+}
+
+#[test]
+fn a_broadcast_event_completes_async_event_with_broadcast_flag() {
+    let mut disks = Disks::with_limit(0);
+    disks.connect(2, LinkRate::Gen3, true, &identify_frame(0x20));
+    // Drain initial attach event.
+    assert_eq!(disks.status(&async_event(1)), StatusCode::Ok);
+
+    disks.submit(&async_event(2));
+    disks.chip.borrow_mut().broadcast[2] = true;
+    disks.pass(1);
+    // EVENT_BROADCAST (0x02 << 16) with PHY 2 (bit 2 = 0x0004).
+    assert_eq!(disks.result(), (2, StatusCode::Ok, 0, 0x0002_0004));
+}
+
+#[test]
+fn device_reset_and_srst_deassert_abort_other_commands_and_clear_ncq_state() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(1, 0));
+    disks.submit(&read_queued(2, 0));
+    disks.submit(&ata(8, 0x50)); // StpProtocol::DeviceReset
+    disks.chip.borrow_mut().transfers.clear();
+    disks.answer(0, 2, 0x200, &[]);
+    // Other active commands are aborted BEFORE the reset command completes, and ITCT+0x10 is cleared after Pause/Resume.
+    assert_eq!(disks.result(), (0x101, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x102, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x50, StatusCode::Ok, 0, 0));
+    assert_eq!(
+        disks.chip.borrow().transfers,
+        [
+            Transfers::Take(2),
+            Transfers::Pause(0),
+            Transfers::Take(0),
+            Transfers::Take(1),
+            Transfers::Resume(0),
+            Transfers::SetRecovery(false),
+        ]
+    );
+
+    // Trigger NCQ error (host recovery path -> ncq_error_pending = true), then issue SrstDeassert.
+    disks.submit(&read_queued(3, 0));
+    disks.answer(0, 3, 0x100, &DEVICE_BITS);
+    assert_eq!(disks.result().1, StatusCode::DeviceError);
+
+    disks.submit(&ata(2, 0x51)); // StpProtocol::SrstDeassert
+    // Slot word 0 must have bit 0x800 set (0xb00a_0a00) because ncq_error_pending is true.
+    assert_eq!(disks.last_sent().1[0], 0xb00a_0a00);
+    disks.chip.borrow_mut().transfers.clear();
+    disks.answer(0, 4, 0x200, &[]);
+    assert_eq!(disks.result(), (0x51, StatusCode::Ok, 0, 0));
+    assert_eq!(
+        disks.chip.borrow().transfers,
+        [Transfers::Take(4), Transfers::Pause(0), Transfers::Resume(0), Transfers::SetRecovery(false)]
+    );
+
+    // ncq_error_pending was cleared, so a subsequent READ LOG EXT does not carry NCQ_RECOVERY.
+    let mut read_log = identify_device();
+    (read_log.cmd[2], read_log.cmd[4]) = (0x2f, 0x10);
+    disks.submit(&read_log);
+    assert_eq!(disks.last_sent().1[0], 0xb002_0200);
+}
+
+#[test]
+fn phy_control_while_stopping_preserves_failed_command_outcome() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().stop_result = Err(STUCK);
+    // Transfer error tries to stop PHY 0 with failed = Some((tag, DmaError)), which times out.
+    disks.event([1 << 1, 0, 0x1124, 0]);
+    // Host disables PHY 0 while still stopping.
+    disks.submit(&phy_control(0, 3));
+    disks.pass(0);
+    assert_eq!(disks.result(), (0x11, StatusCode::Timeout, 0, 0));
+
+    // Once transfers end, command 0x20 must still complete with DmaError (NOT Aborted), and PHY 0 stays Disabled.
+    disks.chip.borrow_mut().stop_result = Ok(());
+    disks.pass(1);
+    assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x1000_1124));
+    assert_eq!(disks.phy_info(0)[1], 0);
+}
+
+#[test]
+fn unsolicited_set_device_bits_with_df_bit_fails_ncq_queue() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 0));
+    disks.submit(&read_queued(5, 0));
+    // Status 0x60 has DF (0x20) without ERR (0x01).
+    disks.set_device_bits([0xa1, 0, 0x60, 0, 0, 0, 0, 0]);
+    assert_eq!(disks.result(), (0x105, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0, 0x0000_0060));
+}
+
+#[test]
+fn short_read_log_transfer_gives_up_recovery() {
+    let mut disks = recovering();
+    // Only 256 of 512 bytes transferred -> residual != 0 -> must give up recovery and restart PHY.
+    disks.chip.borrow_mut().transferred = 256;
+    disks.answer(0, 2, 0x200, &[]);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+}
+
+#[test]
+fn read_log_timeout_and_launch_failure_pass_fis_to_named_command() {
+    // Case 1: ReadLog times out after 5000 ms.
+    let mut disks = recovering();
+    disks.pass(5000);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 4), [0x34, 0, 0x41, 0x40]);
+
+    // Case 2: ReadLog fails to launch (NoSlot).
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 2));
+    disks.submit(&read_queued(5, 2));
+    disks.chip.borrow_mut().send_result = Err(SasHwError::NoSlot);
+    disks.answer(0, 1, 0x100, &DEVICE_BITS);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 4), [0x34, 0, 0x41, 0x40]);
+}
+
+#[test]
+fn phy_control_preserves_rates_on_clear_disable_or_rejected_reset_and_hard_resets_up_phy() {
+    let mut disks = Disks::attached();
+    // ClearCounters (0x20) with rate_mask = 1 must not change rates.
+    let mut clear = phy_control(0, 0x20);
+    clear.cmd[1] = 1;
+    assert_eq!(disks.status(&clear), StatusCode::Ok);
+    // Disable with rate_mask = 1 must not change rates.
+    let mut disable = phy_control(0, 3);
+    disable.cmd[1] = 1;
+    assert_eq!(disks.status_after_poll(&disable), StatusCode::Ok);
+    // Rejected LinkReset on Disabled PHY with rate_mask = 1 must not change rates.
+    let mut link_reset = phy_control(0, 1);
+    link_reset.cmd[1] = 1;
+    assert_eq!(disks.status(&link_reset), StatusCode::LinkDown);
+    // Re-enable with rate_mask = 0 uses original DEFAULT_RATES (3).
+    assert_eq!(disks.status(&phy_control(0, 0x12)), StatusCode::Ok);
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+
+    // HardReset on a PHY in PhyState::Up (no IDENTIFY yet) sends HARD_RESET primitive.
+    disks.chip.borrow_mut().links[2] = Some(LinkRate::Gen2);
+    disks.pass(1);
+    assert_eq!(disks.status_after_poll(&phy_control(2, 2)), StatusCode::Ok);
+    assert_eq!(disks.chip.borrow().hard_resets, [2]);
+    // Detach called release_connection on PHY 0 when it was disabled above.
+    assert!(disks.chip.borrow().released.contains(&0));
 }

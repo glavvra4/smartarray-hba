@@ -14,7 +14,7 @@ use crate::flash_bank::{BankedFlash, FlashError};
 use crate::flash_cfi::{NorBus, Sector};
 use crate::identity::{Identity, MAX_TRANSFER_BYTES};
 use crate::sas::wcs::{WcsError, WcsImage};
-use crate::transport::{CommandId, Request, Transport, TransportOutcome};
+use crate::transport::{CommandId, PhyEvents, Request, Transport, TransportOutcome};
 
 /// The size of [`Staging`]: `ECHO_DMA` moves its data in pieces of this length.
 pub const STAGING_SIZE: usize = 0x1_0000;
@@ -54,13 +54,16 @@ pub(crate) struct AsyncEvents {
     /// The tag of the command; its queue is [`EVENT_QUEUE`].
     waiting: Option<u32>,
     /// The PHYs that have changed since the last completion, one bit for each.
-    phys: u16,
+    phy_change_mask: u16,
+    /// The PHYs that have received a SAS BROADCAST primitive since the last completion, one bit for each.
+    broadcast_mask: u16,
 }
 
 impl AsyncEvents {
-    /// Adds the PHYs to the ones that have changed.
-    pub(crate) const fn add(&mut self, phys: u16) {
-        self.phys |= phys;
+    /// Adds the pending PHY change and broadcast masks.
+    pub(crate) const fn add(&mut self, events: PhyEvents) {
+        self.phy_change_mask |= events.phy_change_mask;
+        self.broadcast_mask |= events.broadcast_mask;
     }
 
     /// Forgets the command that waits, and keeps the changes for the next one.
@@ -78,9 +81,21 @@ impl AsyncEvents {
 
     /// Returns the result with everything that has happened and forgets it, `None` when there is nothing.
     fn take(&mut self) -> Option<TransportOutcome> {
-        let phy_mask = mem::take(&mut self.phys);
-        let detail = AsyncEventDetail { phy_mask, event_flags: AsyncEventDetail::EVENT_PHY_CHANGE };
-        (phy_mask != 0).then_some(TransportOutcome { status: StatusCode::Ok, residual: 0, detail: detail.to_raw() })
+        let phy_change = mem::take(&mut self.phy_change_mask);
+        let broadcast = mem::take(&mut self.broadcast_mask);
+        let phy_mask = phy_change | broadcast;
+        if phy_mask == 0 {
+            return None;
+        }
+        let mut event_flags = 0;
+        if phy_change != 0 {
+            event_flags |= AsyncEventDetail::EVENT_PHY_CHANGE;
+        }
+        if broadcast != 0 {
+            event_flags |= AsyncEventDetail::EVENT_BROADCAST;
+        }
+        let detail = AsyncEventDetail { phy_mask, event_flags };
+        Some(TransportOutcome { status: StatusCode::Ok, residual: 0, detail: detail.to_raw() })
     }
 }
 

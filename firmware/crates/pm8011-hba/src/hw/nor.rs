@@ -13,7 +13,7 @@ use pm8011_boot::arch::mips;
 use pm8011_boot::handoff::Handoff;
 use pm8011_boot::{flash, time};
 use pm8011_pac::addr;
-use pm8011_proto::flash::FlashBank;
+use pm8011_proto::flash::{FlashBank, SELECTOR_OFFSET};
 
 use crate::flash_cfi::NorBus;
 
@@ -22,6 +22,15 @@ const _: () = assert!(addr::FLASH_SIZE == pm8011_proto::flash::FLASH_SIZE);
 /// Returns the bank of the handoff, `None` for a number that is no bank.
 pub(super) fn booted_bank(handoff: &Handoff) -> Option<FlashBank> {
     FlashBank::from_raw(u8::try_from(handoff.bank).ok()?)
+}
+
+/// Resolves the running bank: from the ILA handoff when valid, otherwise from the flash selector at `0x400000`.
+pub(super) fn effective_booted_bank(handoff: Option<&Handoff>) -> Option<FlashBank> {
+    handoff.and_then(booted_bank).or_else(|| {
+        let mut selector = [0_u8; 4];
+        flash::read(SELECTOR_OFFSET, &mut selector);
+        FlashBank::from_raw(selector[0])
+    })
 }
 
 /// The window of the flash. Only one exists: two drivers would mix their commands.

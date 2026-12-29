@@ -60,6 +60,11 @@ pub(super) fn init_queues(plan: &QueuePlan) -> Start {
         // 1.
         log::keep_across(reset_gsm);
     }
+    if start == Start::Open {
+        // Close the host inbound port while rewriting descriptors and clearing stale ring pointers.
+        periph::pcie_wrapper().inbound_control.modify(|control| control & !INBOUND_ENABLE);
+        mips::sync();
+    }
     // 2 to 4. The host may have written to its queue already, so the one of the ILA is not touched.
     for (number, descriptor) in plan.descriptors().iter().enumerate() {
         if start == Start::Warm && number == host {
@@ -68,6 +73,11 @@ pub(super) fn init_queues(plan: &QueuePlan) -> Start {
         rings.descriptors[number].word.write(descriptor.raw());
         for state in &rings.state[number][..USED_OPS] {
             state.word.write(0);
+        }
+        if start == Start::Open {
+            for pointer in &rings.pointers[number][..USED_OPS] {
+                pointer.word.write(0);
+            }
         }
     }
     // 5.

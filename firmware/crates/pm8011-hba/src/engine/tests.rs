@@ -21,7 +21,7 @@ use crate::command::STAGING_SIZE;
 use crate::flash_bank::BankedFlash;
 use crate::flash_cfi::mock::MockNor;
 use crate::identity::Identity;
-use crate::transport::{Finished, Request, StubTransport, Transport, TransportOutcome};
+use crate::transport::{Finished, PhyEvents, Request, StubTransport, Transport, TransportOutcome};
 
 mod disks;
 mod flash;
@@ -804,9 +804,10 @@ fn a_command_the_firmware_does_not_have_is_told_from_an_unknown_one() {
     }
 }
 
-/// A transport without disks whose PHYs change when the test says so.
+/// A transport without disks whose PHYs change or broadcast when the test says so.
 struct EventTransport {
-    phys: u16,
+    phy_change: u16,
+    broadcast: u16,
 }
 
 impl Transport for EventTransport {
@@ -826,8 +827,8 @@ impl Transport for EventTransport {
         None
     }
 
-    fn take_phy_events(&mut self) -> u16 {
-        mem::take(&mut self.phys)
+    fn take_phy_events(&mut self) -> PhyEvents {
+        PhyEvents { phy_change_mask: mem::take(&mut self.phy_change), broadcast_mask: mem::take(&mut self.broadcast) }
     }
 
     fn reset(&mut self, _now_ms: u64) -> Result<(), DmaError> {
@@ -837,7 +838,7 @@ impl Transport for EventTransport {
 
 /// Returns a controller with two queue pairs that work and an empty log.
 fn with_events() -> Rig<EventTransport> {
-    let mut rig = Rig::with_transport(identity(0x103c, 0x3241), EventTransport { phys: 0 });
+    let mut rig = Rig::with_transport(identity(0x103c, 0x3241), EventTransport { phy_change: 0, broadcast: 0 });
     rig.configure();
     rig.bus().take_log();
     rig
@@ -846,7 +847,13 @@ fn with_events() -> Rig<EventTransport> {
 impl Rig<EventTransport> {
     /// Lets the PHYs change and the engine see it.
     fn change_phys(&mut self, phys: u16) {
-        self.engine.controller.transport.phys = phys;
+        self.engine.controller.transport.phy_change = phys;
+        self.engine.poll();
+    }
+
+    /// Lets the PHYs report a broadcast and the engine see it.
+    fn broadcast_phys(&mut self, phys: u16) {
+        self.engine.controller.transport.broadcast = phys;
         self.engine.poll();
     }
 }
@@ -884,6 +891,16 @@ fn events_without_a_command_add_up_for_the_next_one() {
     assert!(rig.bus().log.is_empty());
     let cqe = rig.execute(&async_event(1));
     assert_eq!((cqe.tag, cqe.code(), cqe.detail), (1, Some(StatusCode::Ok), 0x0001_0005));
+
+    // Broadcast alone sets EVENT_BROADCAST (bit 17); combined sets both flags.
+    rig.broadcast_phys(0x0008);
+    let cqe = rig.execute(&async_event(2));
+    assert_eq!((cqe.tag, cqe.code(), cqe.detail), (2, Some(StatusCode::Ok), 0x0002_0008));
+
+    rig.change_phys(0x0001);
+    rig.broadcast_phys(0x0004);
+    let cqe = rig.execute(&async_event(3));
+    assert_eq!((cqe.tag, cqe.code(), cqe.detail), (3, Some(StatusCode::Ok), 0x0003_0005));
 }
 
 #[test]
@@ -923,7 +940,8 @@ fn an_async_event_waits_longer_than_the_time_of_the_configuration() {
 fn a_soft_reset_forgets_the_events_and_the_command_that_waits() {
     let mut rig = with_events();
     rig.submit_in(0, &async_event(1));
-    rig.engine.controller.transport.phys = 0x0001;
+    rig.engine.controller.transport.phy_change = 0x0001;
+    rig.engine.controller.transport.broadcast = 0x0004;
     rig.soft_reset();
     rig.configure();
     rig.bus().take_log();

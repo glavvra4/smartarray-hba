@@ -58,10 +58,10 @@ const ALL_PHYS: u32 = 0xff;
 pub fn run(console: &mut Console) -> ! {
     // The ILA has left its data in the GSM, and the setup of the queues may reset it: everything is read before.
     let handoff = Handoff::read().ok();
-    let booted_bank = handoff.as_ref().and_then(nor::booted_bank);
+    let booted_bank = nor::effective_booted_bank(handoff.as_ref());
     let sas_wwn = handoff.as_ref().and_then(Handoff::read_sas_wwn);
     let boot_cfg_offset = find_boot_cfg(console, handoff.as_ref());
-    match pcie::bring_up(boot_cfg_offset) {
+    match pcie::bring_up(boot_cfg_offset, booted_bank) {
         Ok(start) => {
             let link = pcie::link();
             let mut line = LineBuf::new();
@@ -69,7 +69,7 @@ pub fn run(console: &mut Console) -> ! {
             line.put_u32_dec(link.speed).put_str(", x").put_u32_dec(link.width);
             console.write_line(&mut line);
             if let Some(bank) = booted_bank {
-                let rom_axi = pcie::select_expansion_rom_bank(bank);
+                let rom_axi = pcie::expansion_rom_axi();
                 let mut line = LineBuf::new();
                 line.put_str("ExpROM  : bank ").put_u32_dec(u32::from(bank as u8));
                 line.put_str(", AXI 0x").put_hex_u64(rom_axi);

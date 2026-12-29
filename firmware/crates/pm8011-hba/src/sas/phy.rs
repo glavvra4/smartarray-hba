@@ -63,6 +63,8 @@ pub struct LinkEvents {
     pub is_lost: bool,
     /// There is a signal on the line.
     pub has_signal: bool,
+    /// A SAS BROADCAST primitive was received on the link.
+    pub has_broadcast: bool,
 }
 
 /// The error counters of a PHY.
@@ -92,6 +94,9 @@ pub trait SasHw {
 
     /// Returns whether the transfers of a PHY that [`SasHw::stop_phy`] has left in reset have ended. It does not wait.
     fn poll_stop_phy(&mut self, phy: PhyId) -> bool;
+
+    /// Returns whether the PHY has no BDMA transfers currently in flight (`bdma_state & BDMA_IN_FLIGHT == 0`).
+    fn is_bdma_idle(&mut self, phy: PhyId) -> bool;
 
     /// Lets a PHY start no transfer and waits a short time for those that run; `false` when they have not ended.
     ///

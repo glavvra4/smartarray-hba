@@ -376,13 +376,12 @@ impl QueueFrame {
 /// The register of the SERDES with a nibble for each lane, which repeats the bits 25:22 of [`serdes_lane`].
 pub const SERDES_LANES: u32 = addr::PCIE_SERDES + 0x940;
 
-/// Returns whether the `initstring` may write the register: a SERDES one, without the first register of each lane,
-/// which the ILA excludes as well.
+/// Returns whether the `initstring` may write the register: a SERDES register in `PCIE_SERDES..PCIE_SERDES + 0x1000`,
+/// excluding the first register of each of the 8 lanes (`0xbf81_4100..=0xbf81_4800` at offset `0x00`), as the ILA does.
 pub const fn is_serdes_parameter(address: u32) -> bool {
-    address.is_multiple_of(4)
-        && address > addr::PCIE_SERDES + 0x100
-        && address < addr::PCIE_SERDES + 0x1000
-        && address & 0xff != 0
+    let is_lane_base =
+        address >= addr::PCIE_SERDES + 0x100 && address <= addr::PCIE_SERDES + 0x800 && address & 0xff == 0;
+    address.is_multiple_of(4) && address >= addr::PCIE_SERDES && address < addr::PCIE_SERDES + 0x1000 && !is_lane_base
 }
 
 /// Returns the lane, 0 to 7, whose register `0x008` is at the address: its bits 25:22 are repeated in [`SERDES_LANES`].
@@ -464,10 +463,20 @@ mod tests {
 
     #[test]
     fn the_initstring_reaches_only_the_serdes_past_the_first_register_of_a_lane() {
-        for address in [0xbf81_4104, 0xbf81_4108, 0xbf81_4808, 0xbf81_4940] {
+        for address in [
+            0xbf81_4000,
+            0xbf81_4010,
+            0xbf81_405c,
+            0xbf81_4104,
+            0xbf81_4108,
+            0xbf81_4808,
+            0xbf81_4900,
+            0xbf81_4940,
+            0xbf81_4ffc,
+        ] {
             assert!(is_serdes_parameter(address), "{address:#x}");
         }
-        for address in [0, 0xbf81_4004, 0xbf81_4100, 0xbf81_4800, 0xbf81_4106, 0xbf81_5004, 0xbf81_8004] {
+        for address in [0, 0xbf81_3ffc, 0xbf81_4100, 0xbf81_4800, 0xbf81_4106, 0xbf81_5000, 0xbf81_5004, 0xbf81_8004] {
             assert!(!is_serdes_parameter(address), "{address:#x}");
         }
     }

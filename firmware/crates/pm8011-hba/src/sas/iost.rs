@@ -177,6 +177,8 @@ pub enum CommandKind {
         recovers: bool,
         /// The host itself reads the log of an error of NCQ, after which the device works again.
         reads_error_log: bool,
+        /// `DEVICE RESET` or `SRST` deassert: completion aborts all other commands on the PHY and clears NCQ state.
+        resets_device: bool,
     },
     /// `SSP_EXEC` to a logical unit.
     Ssp {

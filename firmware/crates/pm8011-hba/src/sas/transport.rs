@@ -24,12 +24,12 @@ use super::iost::{
     Access, ActiveCommand, AnswerBuffer, CommandKind, Data, IOST_COUNT, IostEntry, IostKind, IostPool, IostTag, Place,
 };
 use super::itct::{ItctDevice, ItctEntry, ItctPool};
-use super::phy::{Device, DeviceKind, PhyRuntime, PhyState, Recovery, SasHw, SasHwError, StopReason};
+use super::phy::{DEFAULT_RATES, Device, DeviceKind, PhyRuntime, PhyState, Recovery, SasHw, SasHwError, StopReason};
 use super::sgl::{LIST_SIZE, ListPool, SglList};
 use crate::bus::{AlignedBuf, DmaEngine, DmaError};
 use crate::command::bare;
 use crate::identity::{MAX_DEPTH, MAX_QUEUE_PAIRS, MAX_TRANSFER_BYTES};
-use crate::transport::{CommandId, Finished, Request, Transport, TransportOutcome};
+use crate::transport::{CommandId, Finished, PhyEvents, Request, Transport, TransportOutcome};
 
 /// How long a PHY may be without a link before it is started again; the first of the hot-plug times of the stock
 /// firmware.
@@ -45,8 +45,6 @@ const MAX_EVENTS: usize = 64;
 const EVENTS_IN_CHIP: usize = 0x400 + 0x20;
 /// The bits ERR and DF of the status of a SATA device.
 const ATA_FAILED: u8 = 0x21;
-/// The bit ERR alone.
-const ATA_ERR: u8 = 0x01;
 /// The status of the event of a stuck slot that the stock firmware handles.
 const SLOT_IS_STUCK: u32 = 1;
 /// The most results that wait for the host: one for each command it may have unfinished.
@@ -132,6 +130,8 @@ pub struct SasTransport<'a, H> {
     last_tick_ms: u64,
     /// The PHYs whose state has changed since [`Transport::take_phy_events`], one bit for each.
     pending_phy_events: u16,
+    /// The PHYs that have received a SAS BROADCAST since [`Transport::take_phy_events`], one bit for each.
+    pending_broadcast_events: u16,
 }
 
 impl<'a, H: SasHw> SasTransport<'a, H> {
@@ -146,7 +146,18 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             }
         }
         let (itct, lists, frame) = (ItctPool::new(), ListPool::default(), ReceivedFrame::new());
-        Self { hw, present, phys, itct, lists, memory, frame, last_tick_ms: 0, pending_phy_events: 0 }
+        Self {
+            hw,
+            present,
+            phys,
+            itct,
+            lists,
+            memory,
+            frame,
+            last_tick_ms: 0,
+            pending_phy_events: 0,
+            pending_broadcast_events: 0,
+        }
     }
 
     /// Writes the state of all PHYs to the host.
@@ -175,30 +186,42 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let phy = u8::try_from(sqe.target_id).ok().and_then(PhyId::new).ok_or(INVALID)?;
 
         let runtime = &mut self.phys[index(phy)];
-        let has_new_rates = command.rate_mask != 0 && command.rate_mask != runtime.rates;
-        if has_new_rates {
-            runtime.rates = command.rate_mask;
-        }
         let is_disabled = runtime.state == PhyState::Disabled;
+        let has_new_rates = command.rate_mask != 0 && command.rate_mask != runtime.rates;
         let restarts = match action {
             PhyAction::ClearCounters => {
                 self.hw.clear_counters(phy);
                 return Ok(Started::Ended(OK));
             }
-            // The rates of a PHY that works change only with a new link.
-            PhyAction::Enable if has_new_rates && !is_disabled && runtime.stopping.is_none() => true,
             PhyAction::Enable => {
-                if let Some(reason) = &mut runtime.stopping {
-                    reason.restarts = true;
-                } else if is_disabled {
-                    self.start_phy(phy, request.now_ms);
+                if has_new_rates {
+                    runtime.rates = command.rate_mask;
                 }
-                return Ok(Started::Ended(OK));
+                // The rates of a PHY that works change only with a new link.
+                if has_new_rates && !is_disabled && runtime.stopping.is_none() {
+                    true
+                } else {
+                    if let Some(reason) = &mut runtime.stopping {
+                        reason.restarts = true;
+                    } else if is_disabled {
+                        self.start_phy(phy, request.now_ms);
+                    }
+                    return Ok(Started::Ended(OK));
+                }
             }
             PhyAction::LinkReset | PhyAction::HardReset if is_disabled => return Err(LINK_DOWN),
-            PhyAction::LinkReset => true,
+            PhyAction::LinkReset => {
+                if has_new_rates {
+                    runtime.rates = command.rate_mask;
+                }
+                true
+            }
             PhyAction::HardReset => {
-                if runtime.device().is_some_and(|device| !matches!(device.kind, DeviceKind::Sata(_))) {
+                if has_new_rates {
+                    runtime.rates = command.rate_mask;
+                }
+                let is_sata = runtime.device().is_some_and(|device| matches!(device.kind, DeviceKind::Sata(_)));
+                if !is_sata && matches!(runtime.state, PhyState::Up(_) | PhyState::Attached(..)) {
                     self.hw.send_hard_reset(phy);
                 }
                 true
@@ -237,10 +260,12 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let returns_fis = command.stp_flags & StpExecCmd::RETURN_D2H_ALWAYS != 0;
         let recovers = command.stp_flags & StpExecCmd::READ_LOG_EXT_RECOVERY != 0;
         let reads_error_log = device.ncq_error_pending && has_data && command.fis[2] == READ_LOG_EXT;
-        let kind = CommandKind::Stp { ncq_tag, returns_fis, recovers, reads_error_log };
+        let ncq_recovery = reads_error_log || (device.ncq_error_pending && protocol == StpProtocol::SrstDeassert);
+        let resets_device = matches!(protocol, StpProtocol::DeviceReset | StpProtocol::SrstDeassert);
+        let kind = CommandKind::Stp { ncq_tag, returns_fis, recovers, reads_error_log, resets_device };
         let iost_kind = if returns_fis { IostKind::StpWithFis } else { IostKind::Stp };
         let active = ActiveCommand { list, answer, ..new_command(request, phy, kind) };
-        self.launch(&device, active, iost_kind, data, &Outgoing::Stp { command: &command, protocol, reads_error_log })
+        self.launch(&device, active, iost_kind, data, &Outgoing::Stp { command: &command, protocol, ncq_recovery })
     }
 
     /// Sends a SCSI command to a SAS device.
@@ -395,6 +420,11 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         Ok(Started::Runs)
     }
 
+    /// Returns whether the PHY has any active command in the IOST.
+    fn has_commands(&self, phy: PhyId) -> bool {
+        self.memory.iost.iter().any(|(_, command)| command.phy == phy)
+    }
+
     /// Returns the queued commands of a PHY.
     fn queued(&self, phy: PhyId) -> impl Iterator<Item = (IostTag, &ActiveCommand)> {
         self.memory.iost.iter().filter(move |(_, command)| command.phy == phy && command.ncq_tag().is_some())
@@ -481,7 +511,12 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
 
     /// Stops a PHY, forgets its device and ends its commands. When its transfers do not end, the commands stay and
     /// [`SasTransport::tick`] looks again.
-    fn stop(&mut self, phy: PhyId, reason: StopReason, now_ms: u64) -> Result<(), SasHwError> {
+    fn stop(&mut self, phy: PhyId, mut reason: StopReason, now_ms: u64) -> Result<(), SasHwError> {
+        if reason.failed.is_none()
+            && let Some(prev) = self.phys[index(phy)].stopping
+        {
+            reason.failed = prev.failed;
+        }
         if let Err(error) = self.hw.stop_phy(phy) {
             self.phys[index(phy)].stopping = Some(reason);
             return Err(error);
@@ -497,6 +532,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         self.phys[index(phy)].stopping = None;
         self.set_state(phy, PhyState::Disabled);
         if let Some(device) = device {
+            self.hw.release_connection(phy);
             self.hw.detach(phy, device.tag);
             self.itct.free(device.tag);
         }
@@ -532,7 +568,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
     }
 
     /// Looks after the links and the limits of time.
-    fn tick(&mut self, now_ms: u64) {
+    fn tick(&mut self, now_ms: u64, dma: &mut impl DmaEngine) {
         for phy in PhyId::ALL {
             let runtime = &self.phys[index(phy)];
             if let Some(reason) = runtime.stopping {
@@ -551,15 +587,26 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
                 PhyState::Up(_) => now_ms.saturating_sub(runtime.up_since_ms) >= IDENTIFY_TIMEOUT_MS,
                 PhyState::Attached(..) => false,
             };
-            if self.hw.take_link_events(phy).is_lost || is_silent {
-                self.restart(phy, StatusCode::LinkDown, None, now_ms);
+            let events = self.hw.take_link_events(phy);
+            if events.is_lost || is_silent {
+                if self.phys[index(phy)].device().is_some_and(|device| device.recovery.is_some()) {
+                    self.give_recovery_up(phy, StatusCode::LinkDown, now_ms, dma);
+                } else {
+                    self.restart(phy, StatusCode::LinkDown, None, now_ms);
+                }
+            } else if events.has_broadcast {
+                self.pending_broadcast_events |= 1 << phy.number();
             }
         }
         let expired = self.memory.iost.iter().filter(|(_, command)| command.is_expired(now_ms));
         let expired = expired.fold(0_u8, |phys, (_, command)| phys | (1 << command.phy.number()));
         for phy in PhyId::ALL {
             if expired & (1 << phy.number()) != 0 {
-                self.restart(phy, StatusCode::Aborted, None, now_ms);
+                if self.phys[index(phy)].device().is_some_and(|device| device.recovery.is_some()) {
+                    self.give_recovery_up(phy, StatusCode::Aborted, now_ms, dma);
+                } else {
+                    self.restart(phy, StatusCode::Aborted, None, now_ms);
+                }
             }
         }
     }
@@ -655,7 +702,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let Some(fis) = fis.filter(|fis| is_sata && fis[0] == FIS_SET_DEVICE_BITS) else {
             return self.attach(phy, now_ms);
         };
-        let has_failed = fis[2] & ATA_ERR != 0;
+        let has_failed = fis[2] & ATA_FAILED != 0;
         let name = if has_failed { "AtaError" } else { "SetDeviceBits" };
         self.log_error(name, phy, u32::from(u16::from_le_bytes([fis[2], fis[3]])));
         if has_failed {
@@ -706,21 +753,33 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         let result = if is_failed { Err(failure) } else { self.answer(event, has_frame, tag, &command, dma) };
         match result {
             Ok(Answer::Done(outcome)) => {
-                let has_read_log = matches!(command.kind, CommandKind::Stp { reads_error_log: true, .. });
-                if has_read_log
-                    && outcome.status == StatusCode::Ok
-                    && let Some(device) = self.phys[index(phy)].device_mut()
-                {
-                    device.ncq_error_pending = false;
+                if matches!(command.kind, CommandKind::Stp { resets_device: true, .. }) {
+                    if self.abort(phy, &Dropped::All, (tag, outcome), &[tag], now_ms)
+                        && let Some(device) = self.phys[index(phy)].device_mut()
+                    {
+                        let itct_tag = device.tag;
+                        device.ncq_error_pending = false;
+                        self.hw.set_recovery(itct_tag, false);
+                    }
+                } else {
+                    let has_read_log = matches!(command.kind, CommandKind::Stp { reads_error_log: true, .. });
+                    if has_read_log
+                        && outcome.status == StatusCode::Ok
+                        && let Some(device) = self.phys[index(phy)].device_mut()
+                    {
+                        device.ncq_error_pending = false;
+                    }
+                    self.finish(tag, outcome);
                 }
-                self.finish(tag, outcome);
             }
             Ok(Answer::TasksAborted(outcome)) => self.abort_managed(tag, &command, outcome, now_ms),
             Ok(Answer::QueueFailed { fis, residual }) => {
                 self.fail_queue(phy, Some((tag, residual)), fis, now_ms, dma);
             }
             Ok(Answer::LogRead) => self.end_recovery(phy, tag, event.detail, now_ms, dma),
-            Err(_) if command.kind == CommandKind::ReadLog => self.give_recovery_up(phy, now_ms, dma),
+            Err(_) if command.kind == CommandKind::ReadLog => {
+                self.give_recovery_up(phy, StatusCode::Aborted, now_ms, dma);
+            }
             Err(outcome) => self.restart(phy, StatusCode::Aborted, Some((tag, outcome)), now_ms),
         }
     }
@@ -785,7 +844,10 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
                 Ok(Answer::Done(outcome))
             }
             CommandKind::Smp => Err(failure),
-            CommandKind::ReadLog => require_event(event, EventKind::Good).map(|()| Answer::LogRead),
+            CommandKind::ReadLog => {
+                require_event(event, EventKind::Good)?;
+                if residual == 0 { Ok(Answer::LogRead) } else { Err(failure) }
+            }
         }
     }
 
@@ -845,18 +907,21 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
         self.hw.release_connection(phy);
         if !recovers {
             // The link stays: its reset would erase the log, which the host is going to read.
+            let itct_tag = device.tag;
             device.ncq_error_pending = true;
-            self.hw.set_recovery(device.tag, false);
-            match command {
+            let aborted = match command {
                 Some((tag, residual, command)) => {
                     let outcome = pass_fis(&command, StatusCode::DeviceError, residual, &fis, dma);
-                    self.abort(phy, &Dropped::Queue, (tag, outcome), &[tag], now_ms);
+                    self.abort(phy, &Dropped::Queue, (tag, outcome), &[tag], now_ms)
                 }
                 // The host has to learn of the error, and the length 0 of the FIS says that the command is not known.
                 None => {
                     let outcome = fis_outcome(&fis, StatusCode::DeviceError, 0, 0);
-                    self.abort(phy, &Dropped::Queue, (first, outcome), &[], now_ms);
+                    self.abort(phy, &Dropped::Queue, (first, outcome), &[], now_ms)
                 }
+            };
+            if aborted {
+                self.hw.set_recovery(itct_tag, false);
             }
             return;
         }
@@ -877,7 +942,7 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             deadline_ms: Some(now_ms + READ_LOG_TIMEOUT_MS),
         };
         if self.launch(&device, read_log, IostKind::Stp, data, &Outgoing::ReadLog).is_err() {
-            self.restart(phy, StatusCode::Aborted, None, now_ms);
+            self.give_recovery_up(phy, StatusCode::Aborted, now_ms, dma);
         }
     }
 
@@ -889,7 +954,9 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             let (tag, command) = self.queued(phy).find(|(_, command)| command.ncq_tag() == Some(ncq_tag))?;
             Some((tag, *command, fis))
         });
-        let Some((blamed, command, fis)) = blamed else { return self.give_recovery_up(phy, now_ms, dma) };
+        let Some((blamed, command, fis)) = blamed else {
+            return self.give_recovery_up(phy, StatusCode::Aborted, now_ms, dma);
+        };
         // The entry of the command that the event has named came back with the event.
         let named = self.phys[index(phy)].device().and_then(|device| device.recovery?.named);
         let residual = match named {
@@ -901,14 +968,13 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             Err(outcome) => return self.restart(phy, StatusCode::Aborted, Some((blamed, outcome)), now_ms),
         };
         self.finish(tag, OK);
-        if let Some(device) = self.phys[index(phy)].device() {
-            self.hw.set_recovery(device.tag, false);
-        }
         let taken = [blamed, named.map_or(blamed, |(tag, _)| tag)];
         // A restart of the PHY ends the recovery as failed.
         if self.abort(phy, &Dropped::Queue, (blamed, outcome), &taken, now_ms) {
             if let Some(device) = self.phys[index(phy)].device_mut() {
+                let itct_tag = device.tag;
                 device.recovery = None;
+                self.hw.set_recovery(itct_tag, false);
             }
             self.log_recovery(phy, "ok");
         }
@@ -916,21 +982,22 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
 
     /// Restarts a PHY whose device has not told which command has failed. The command that the event has named, if
     /// there is one, gets the FIS of the event.
-    fn give_recovery_up(&mut self, phy: PhyId, now_ms: u64, dma: &mut impl DmaEngine) {
+    fn give_recovery_up(&mut self, phy: PhyId, status: StatusCode, now_ms: u64, dma: &mut impl DmaEngine) {
         let recovery = self.phys[index(phy)].device().and_then(|device| device.recovery);
         let failed = recovery.and_then(|Recovery { fis, named }| {
             let (tag, outcome) = named?;
             let command = self.memory.iost.get(tag)?;
             Some((tag, pass_fis(command, outcome.status, outcome.residual, &fis, dma)))
         });
-        self.restart(phy, StatusCode::Aborted, failed, now_ms);
+        self.restart(phy, status, failed, now_ms);
     }
 
-    /// Takes the events that are left after a reset without a look at the commands, and gives their frames and slots
-    /// back. `stopped` has the PHYs that the reset has started again.
+    /// Drains the events that are left in IMQ without handling commands, and returns their frames and stuck slots.
     ///
-    /// The first frame of a device may be among them, and no device sends it twice: its PHY starts again too.
-    fn drop_events(&mut self, mut stopped: u8, now_ms: u64) {
+    /// Returns the bitmask of `Down` PHYs whose frame was dropped: no device sends its initial frame twice, so the
+    /// caller restarts those PHYs after draining.
+    fn drop_events(&mut self) -> u8 {
+        let mut dropped_down = 0_u8;
         for _ in 0..EVENTS_IN_CHIP {
             let Some(words) = self.hw.next_event() else { break };
             let event = Event::parse(words);
@@ -940,12 +1007,11 @@ impl<'a, H: SasHw> SasTransport<'a, H> {
             {
                 self.hw.free_stuck_slot(element, slot.space);
             }
-            let bit = 1_u8 << event.phy.number();
-            if has_frame && stopped & bit == 0 && self.phys[index(event.phy)].state == PhyState::Down {
-                self.start_phy(event.phy, now_ms);
-                stopped |= bit;
+            if has_frame && self.phys[index(event.phy)].state == PhyState::Down {
+                dropped_down |= 1_u8 << event.phy.number();
             }
         }
+        dropped_down
     }
 }
 
@@ -996,32 +1062,64 @@ impl<H: SasHw> Transport for SasTransport<'_, H> {
         }
         if self.last_tick_ms != now_ms {
             self.last_tick_ms = now_ms;
-            self.tick(now_ms);
+            self.tick(now_ms, dma);
         }
         self.memory.finished.pop()
     }
 
-    fn take_phy_events(&mut self) -> u16 {
-        mem::take(&mut self.pending_phy_events)
+    fn take_phy_events(&mut self) -> PhyEvents {
+        PhyEvents {
+            phy_change_mask: mem::take(&mut self.pending_phy_events),
+            broadcast_mask: mem::take(&mut self.pending_broadcast_events),
+        }
     }
 
     fn reset(&mut self, now_ms: u64) -> Result<(), DmaError> {
         let mut result = Ok(());
-        let mut stopped = 0_u8;
+        let mut to_restart = 0_u8;
+        // Phase 1: preserve clean idle Attached PHYs (fast Option ROM -> OS handoff); stop all other active PHYs
+        // leaving them held in PHY_HOLD (restarts: false) until stale IMQ frames are drained.
         for phy in PhyId::ALL {
+            let bit = 1_u8 << phy.number();
             let runtime = &self.phys[index(phy)];
-            let stopping = runtime.stopping;
-            // A PHY without a link has no device, no command and nothing that the last host has left.
-            if stopping.is_none() && matches!(runtime.state, PhyState::Disabled | PhyState::Down) {
-                continue;
+            let needs_stop = if runtime.stopping.is_some() {
+                true
+            } else {
+                match runtime.state {
+                    PhyState::Disabled | PhyState::Down => false,
+                    PhyState::Up(_) => true,
+                    PhyState::Attached(_, device) => {
+                        device.recovery.is_some()
+                            || device.ncq_error_pending
+                            || self.has_commands(phy)
+                            || !self.hw.is_bdma_idle(phy)
+                    }
+                }
+            };
+            if needs_stop {
+                let reason = StopReason { status: StatusCode::Aborted, failed: None, restarts: false };
+                if self.stop(phy, reason, now_ms).is_ok() {
+                    to_restart |= bit;
+                } else {
+                    result = Err(DmaError::Timeout);
+                }
             }
-            let reason = StopReason { status: StatusCode::Aborted, failed: None, restarts: true };
-            if self.stop(phy, stopping.unwrap_or(reason), now_ms).is_err() {
-                result = Err(DmaError::Timeout);
-            }
-            stopped |= 1 << phy.number();
         }
-        self.drop_events(stopped, now_ms);
+        if result.is_ok() {
+            // Phase 2: drain stale IMQ events while stopped PHYs are still held in PHY_HOLD.
+            to_restart |= self.drop_events();
+            // Phase 3: start stopped PHYs and re-enable any Disabled present PHYs after IMQ is drained.
+            for phy in PhyId::ALL {
+                let bit = 1_u8 << phy.number();
+                let is_disabled_present = self.phys[index(phy)].state == PhyState::Disabled
+                    && self.phys[index(phy)].stopping.is_none()
+                    && (self.present & bit != 0);
+                if to_restart & bit != 0 || is_disabled_present {
+                    self.phys[index(phy)].rates = DEFAULT_RATES;
+                    self.start_phy(phy, now_ms);
+                }
+            }
+        }
         self.memory.finished.clear();
         result
     }
@@ -1030,7 +1128,7 @@ impl<H: SasHw> Transport for SasTransport<'_, H> {
 /// A frame that starts a command.
 enum Outgoing<'a> {
     /// A FIS of the host.
-    Stp { command: &'a StpExecCmd, protocol: StpProtocol, reads_error_log: bool },
+    Stp { command: &'a StpExecCmd, protocol: StpProtocol, ncq_recovery: bool },
     /// A SCSI command.
     Ssp(&'a SspExecCmd),
     /// A task management function.
@@ -1045,8 +1143,8 @@ impl Outgoing<'_> {
     /// Returns the slot with the frame, `None` for a request that does not fit.
     fn slot(&self, tags: Tags) -> Option<Slot> {
         match *self {
-            Self::Stp { command, protocol, reads_error_log } => {
-                Some(Slot::stp_command(tags, &command.fis, protocol, command.ncq_tag, reads_error_log))
+            Self::Stp { command, protocol, ncq_recovery } => {
+                Some(Slot::stp_command(tags, &command.fis, protocol, command.ncq_tag, ncq_recovery))
             }
             Self::Ssp(command) => Some(Slot::ssp_command(tags, command)),
             Self::Task { lun, function, managed } => Some(Slot::ssp_task(tags, lun, function, managed)),
@@ -1058,6 +1156,8 @@ impl Outgoing<'_> {
 
 /// The commands that a device has dropped.
 enum Dropped {
+    /// All commands on the PHY, after `DEVICE RESET` or `SRST` deassert.
+    All,
     /// All that are queued, after an error of NCQ.
     Queue,
     /// Those that a task management function is about.
@@ -1068,6 +1168,7 @@ impl Dropped {
     /// Returns whether a command of the device is one of them.
     fn contains(&self, tag: IostTag, command: &ActiveCommand) -> bool {
         match (self, command.kind) {
+            (Self::All, _) => true,
             (Self::Queue, _) => command.ncq_tag().is_some(),
             (Self::Tasks { function, lun, managed }, CommandKind::Ssp { lun: other }) => match function {
                 TmfFunction::AbortTask => *managed == Some(tag),

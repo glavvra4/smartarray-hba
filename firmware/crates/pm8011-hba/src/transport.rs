@@ -101,6 +101,15 @@ impl From<LoadError> for TransportOutcome {
     }
 }
 
+/// Pending asynchronous events accumulated across all PHYs since the last [`Transport::take_phy_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhyEvents {
+    /// PHYs whose link state or attached device changed, one bit per PHY.
+    pub phy_change_mask: u16,
+    /// PHYs that received a SAS BROADCAST primitive, one bit per PHY.
+    pub broadcast_mask: u16,
+}
+
 /// The SAS and SATA side of the controller.
 ///
 /// It works on many commands at a time: a command to abort another one, or the reset of a PHY, is of no use when it has
@@ -138,8 +147,8 @@ pub trait Transport {
     /// Does what is due and returns a command that has ended. No transfer of that command runs any more.
     fn poll(&mut self, now_ms: u64, dma: &mut impl DmaEngine) -> Option<Finished>;
 
-    /// Returns the PHYs whose link or device has changed since the last call, one bit for each, and forgets them.
-    fn take_phy_events(&mut self) -> u16;
+    /// Returns the PHY change and broadcast masks accumulated since the last call and forgets them.
+    fn take_phy_events(&mut self) -> PhyEvents;
 
     /// Drops all commands without a result, and the devices with them: their PHYs start again. `now_ms` is the time of
     /// [`crate::bus::HostBus::now_ms`].
@@ -171,8 +180,8 @@ impl Transport for StubTransport {
         None
     }
 
-    fn take_phy_events(&mut self) -> u16 {
-        0
+    fn take_phy_events(&mut self) -> PhyEvents {
+        PhyEvents::default()
     }
 
     fn reset(&mut self, _now_ms: u64) -> Result<(), DmaError> {

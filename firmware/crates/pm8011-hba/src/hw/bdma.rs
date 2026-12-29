@@ -129,6 +129,20 @@ impl Bdma {
         bdma.interrupt_enable.write(0);
         bdma.config.modify(|config| config & !BDMA_CONFIG_INTERRUPTS);
 
+        // Drain stale posted descriptors and completions while BDMA_CONTROL_HOLD is asserted and groups are disabled,
+        // before re-enabling BDMA_GROUP_ENABLE.
+        for queue in QUEUES {
+            for op in [QueueOp::Post, QueueOp::Complete] {
+                let port = periph::gsm_queue(queue, op);
+                for _ in 0..MAX_OLD_COMPLETIONS {
+                    if port.read() == QUEUE_EMPTY {
+                        break;
+                    }
+                }
+            }
+        }
+        mips::sync();
+
         let pool0 = Endpoint::Ddr(self.bst).address() as u32;
         let pool2 = Endpoint::Gsm(addr::GSM + GSM_BST).address() as u32;
         for (pool, base) in [(&bdma.pool1, 0), (&bdma.pool0, pool0), (&bdma.pool2, pool2)] {
@@ -160,14 +174,6 @@ impl Bdma {
         bdma.control.modify(|control| (control & !BDMA_CONTROL_MODE_MASK) | BDMA_CONTROL_MODE);
         mips::sync();
 
-        for queue in QUEUES {
-            let port = periph::gsm_queue(queue, QueueOp::Complete);
-            for _ in 0..MAX_OLD_COMPLETIONS {
-                if port.read() == QUEUE_EMPTY {
-                    break;
-                }
-            }
-        }
         self.stalled = false;
         Ok(())
     }

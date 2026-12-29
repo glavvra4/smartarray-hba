@@ -122,6 +122,12 @@ pub(crate) struct MockNor {
     pub(crate) erased: Vec<u32>,
     /// The number of words that were written.
     pub(crate) programmed: usize,
+    /// Intel: how many block unlocks were issued.
+    pub(crate) unlocks: usize,
+    /// Intel: optional duration of a block unlock (models StrataFlash J3 asynchronous unlock).
+    pub(crate) unlock_delay_us: u64,
+    /// Intel: optional failure injected into a block unlock.
+    pub(crate) unlock_breakdown: Option<Breakdown>,
     /// The codes that were written to bring the data back.
     pub(crate) resets: Vec<u16>,
     /// How long the driver has waited.
@@ -167,6 +173,9 @@ impl MockNor {
             breakdown: None,
             erased: Vec::new(),
             programmed: 0,
+            unlocks: 0,
+            unlock_delay_us: 0,
+            unlock_breakdown: None,
             resets: Vec::new(),
             time_us: 0,
             protocol,
@@ -308,11 +317,17 @@ impl MockNor {
         self.state = match (self.state, value) {
             (State::Program, _) => return self.program(offset, value),
             (State::LockSetup, 0xd0) => {
+                self.unlocks += 1;
                 let start = self.sector_of(offset).start;
                 if !self.unlocked.contains(&start) {
                     self.unlocked.push(start);
                 }
-                State::Status
+                if self.unlock_delay_us > 0 || self.unlock_breakdown.is_some() {
+                    let (status_us, until_us) = (self.time_us + T_CMD_US, self.time_us + self.unlock_delay_us);
+                    State::Busy { value: 0xffff, status_us, until_us, breakdown: self.unlock_breakdown }
+                } else {
+                    State::Status
+                }
             }
             (State::EraseSetup, 0xd0) => return self.erase(offset),
             (_, 0xff) => State::Data,

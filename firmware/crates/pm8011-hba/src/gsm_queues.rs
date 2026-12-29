@@ -40,13 +40,12 @@ pub const BOOT_CFG_SIZE: usize = BOOT_CFG_DEPTHS.end;
 /// The lowest depth of the queue of the host: every command of the host may bring an element
 /// ([`crate::identity::MAX_QUEUE_PAIRS`]).
 const MIN_HOST_DEPTH: u16 = 0x400;
-/// The queues whose depth the program or the SAS block relies on, the first and the last of each range: the frames to
-/// send and the descriptors of a PHY, whose numbers `hw::sas` writes to the registers, the events, and the rings with
-/// the received frames.
-const FIXED_QUEUES: [(u8, u8); 4] = [(0x50, 0x57), (0x61, 0x62), (0x63, 0x72), (0x7b, 0x7f)];
-/// The queues that have to exist with any depth: those of the BDMA engine that the program uses, and the other SAS
-/// ones, which get free elements.
-const NEEDED_QUEUES: [(u8, u8); 5] = [(0x42, 0x42), (0x45, 0x45), (0x4b, 0x4b), (0x58, 0x60), (0x73, 0x7a)];
+/// The queues whose depth the SAS block hardcodes in its registers: the frames to send and the per-PHY BDMA
+/// descriptors (`hw::sas` writes `SEND_SLOTS` and `DESCRIPTORS_PER_PHY`).
+const FIXED_QUEUES: [(u8, u8); 2] = [(0x50, 0x57), (0x63, 0x72)];
+/// The queues that have to exist with any non-zero depth: the BDMA queues, the event queues (`0x61..=0x62`), the
+/// remaining SAS queues, and the received frame rings (`0x7b..=0x7f`).
+const NEEDED_QUEUES: [(u8, u8); 5] = [(0x42, 0x42), (0x45, 0x45), (0x4b, 0x4b), (0x58, 0x62), (0x73, 0x7f)];
 
 /// Why the depths make no plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +297,9 @@ impl Iterator for ElementPools<'_> {
         }
         let queue = QueueId::new(number)?;
         let depth = u32::from(self.plan.descriptor(queue).depth());
+        if queue == QueueId::SAS_BUFFERS {
+            self.start = self.start.next_multiple_of(size);
+        }
         let pool = ElementPool { queue, depth, start: self.start, size, format };
         self.start += depth * size;
         Some(pool)
@@ -359,38 +361,54 @@ mod tests {
 
     #[test]
     fn a_board_may_have_other_depths_where_nothing_relies_on_them() {
-        let bytes = boot_cfg(&[(0x01, 0x200), (0x09, 0x600), (0x0b, 0), (0x42, 0x20), (0x60, 0x20)]);
+        let bytes = boot_cfg(&[
+            (0x01, 0x200),
+            (0x09, 0x600),
+            (0x0b, 0),
+            (0x42, 0x20),
+            (0x60, 0x18),
+            (0x61, 0x200),
+            (0x62, 0x40),
+            (0x7b, 0x80),
+            (0x7f, 0x80),
+        ]);
         let plan = QueuePlan::from_boot_cfg(&bytes).unwrap();
         assert_eq!(plan.descriptor(queue(0x09)).raw(), 0x0600_0250);
         assert_eq!(plan.descriptor(queue(0x0b)), RingDescriptor::DISABLED);
-        assert_eq!(plan.descriptor(queue(0x60)).depth(), 0x20);
+        assert_eq!(plan.descriptor(queue(0x60)).depth(), 0x18);
+        assert_eq!(plan.descriptor(queue(0x61)).depth(), 0x200);
+        assert_eq!(plan.descriptor(queue(0x7f)).depth(), 0x80);
+        // Changing 0x60/0x61/0x7b shifts offsets, and SAS_BUFFERS (0x7f) is aligned upward to 0x400.
+        let buffers = sas_pools(&plan).find(|pool| pool.queue == QueueId::SAS_BUFFERS).unwrap();
+        assert_eq!(buffers.element(0) % 0x400, 0);
+        let headers = sas_pools(&plan).find(|pool| pool.queue == QueueId::SAS_HEADERS).unwrap();
+        assert!(buffers.element(0) >= headers.element(headers.depth - 1) + 0x60);
     }
 
     #[test]
     fn depths_that_the_program_cannot_work_with_make_no_plan() {
         type Case<'a> = (&'a [(u8, u16)], PlanError);
-        let cases: [Case<'_>; 18] = [
+        let cases: [Case<'_>; 17] = [
             (&[(0x09, 0x3ff)], PlanError::Depth(0x09)),
             (&[(0x09, 0)], PlanError::Depth(0x09)),
             (&[(0x02, 7)], PlanError::Depth(0x02)),
             // The rings whose depth is fixed, at both ends of each range.
             (&[(0x50, 0x40)], PlanError::Depth(0x50)),
             (&[(0x57, 0x10)], PlanError::Depth(0x57)),
-            (&[(0x61, 0x200)], PlanError::Depth(0x61)),
-            (&[(0x62, 0x40)], PlanError::Depth(0x62)),
             (&[(0x63, 0x40)], PlanError::Depth(0x63)),
             (&[(0x72, 0x10)], PlanError::Depth(0x72)),
-            (&[(0x7b, 0x80)], PlanError::Depth(0x7b)),
-            (&[(0x7f, 0x80)], PlanError::Depth(0x7f)),
-            // The rings that only have to exist.
+            // The rings that only have to exist (non-zero depth).
             (&[(0x42, 0)], PlanError::Depth(0x42)),
             (&[(0x45, 0)], PlanError::Depth(0x45)),
             (&[(0x4b, 0)], PlanError::Depth(0x4b)),
             (&[(0x58, 0)], PlanError::Depth(0x58)),
+            (&[(0x61, 0)], PlanError::Depth(0x61)),
+            (&[(0x62, 0)], PlanError::Depth(0x62)),
             (&[(0x7a, 0)], PlanError::Depth(0x7a)),
-            // 0xa00 more elements of 0x40 bytes, and 8 more: the buffers move by half of their size.
+            (&[(0x7b, 0)], PlanError::Depth(0x7b)),
+            (&[(0x7f, 0)], PlanError::Depth(0x7f)),
+            // 0xa00 more elements of 0x40 bytes exceed SAS_ELEMENTS_END.
             (&[(0x16, 0), (0x60, 0xa10)], PlanError::Elements(0x10_2800)),
-            (&[(0x60, 0x18)], PlanError::Misaligned(0x9_aa00)),
         ];
         for (changes, error) in cases {
             assert_eq!(QueuePlan::from_boot_cfg(&boot_cfg(changes)), Err(error), "{changes:x?}");

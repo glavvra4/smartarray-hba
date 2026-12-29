@@ -10,7 +10,7 @@
 
 use pm8011_boot::arch::mips;
 use pm8011_boot::line::LineBuf;
-use pm8011_boot::overrides::{KEY_SAS, TABLE_OFFSET, for_each_register_write};
+use pm8011_boot::overrides::{KEY_SAS, TABLE_OFFSET, for_each_streamed_register_write};
 use pm8011_boot::{flash, time};
 use pm8011_pac::addr::{GSM_DEVICE_OFFSET, GSM_IOST};
 use pm8011_pac::mmio::ReadWrite;
@@ -18,12 +18,12 @@ use pm8011_pac::pcie::{QUEUE_EMPTY, QueueId, QueueOp, SG_COMMAND_BUSY, queue_axi
 use pm8011_pac::periph;
 use pm8011_pac::sas::{
     BDMA_IN_FLIGHT, BDMA_PAUSE, EVENT_DFE, EVENT_HOTPLUG_TIMEOUT, EVENT_LINK_LOST, EVENT_SIGNAL, IOST_FLUSH,
-    LINK_READY, PHY_HOLD, PHY_RATES_SHIFT, PHY_RESET, PhyId, PhyRegisters, SERDES_POWER_DOWN, WCS_BUSY, WCS_MODE_LOAD,
-    WCS_MODE_RUN,
+    LINK_READY, PHY_HOLD, PHY_RATES_SHIFT, PHY_RESET, PhyId, PhyRegisters, SERDES_POWER_DOWN, SSPA_BROADCAST,
+    SSPA_STATUS2_OTHER, WCS_BUSY, WCS_MODE_LOAD, WCS_MODE_RUN,
 };
 use pm8011_pac::spc::AsicRevision;
 use pm8011_proto::flash::FlashBank;
-use pm8011_proto::flash_wcs::{FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, extract_flash_wcs};
+use pm8011_proto::flash_wcs::{FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FlashWcsError, extract_flash_wcs};
 use pm8011_proto::sas::LinkRate;
 #[cfg(feature = "embedded-wcs")]
 use pm8011_proto::sas::WCS_SIZE;
@@ -47,8 +47,6 @@ use crate::sas::wcs::{WcsError, WcsImage};
 #[unsafe(link_section = ".data.wcs")]
 static PM8011_WCS: [u8; WCS_SIZE] = [0; WCS_SIZE];
 
-/// The part of the register table in the `boot_cfg` that is read; the stock one has 0x208 bytes.
-const REGISTER_TABLE_SIZE: usize = 0x400;
 /// The limit for a register to follow a command.
 const COMMAND_TIMEOUT_US: u32 = 10_000;
 /// The limit for the transfers of a PHY to end after it was stopped.
@@ -79,16 +77,43 @@ pub(super) enum WcsSource {
     Flash(u32),
 }
 
+/// Why startup microcode could not be loaded automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupWcsError {
+    /// Table validation failed (ASIC revision, length, or empty table).
+    Wcs(WcsError),
+    /// Flash WCS package at `offset` failed validation.
+    Flash { offset: u32, error: FlashWcsError },
+}
+
+impl StartupWcsError {
+    /// Appends the specific error reason to a console line.
+    pub(super) fn describe(&self, line: &mut LineBuf) {
+        match *self {
+            Self::Wcs(error) => error.describe(line),
+            Self::Flash { offset, error } => {
+                let reason = match error {
+                    FlashWcsError::NotPresent => "not present",
+                    FlashWcsError::BadHeader => "bad header",
+                    FlashWcsError::MissingRevision => "missing revision",
+                    FlashWcsError::BadChecksum => "bad CRC-32 checksum",
+                };
+                line.put_str("flash WCS at 0x").put_hex_u32(offset).put_str(": ").put_str(reason);
+            }
+        }
+    }
+}
+
 /// Checks and returns startup microcode: first from the debugger's `PM8011_WCS` (when built with `embedded-wcs`),
 /// then from the flash-resident `PM8011WC` package in the running bank.
 ///
 /// # Errors
 ///
-/// The first rule that the table breaks; [`WcsError::Empty`] when neither source supplies a valid table.
+/// Returns the specific [`StartupWcsError`] describing why neither source supplied a valid table.
 pub(super) fn supplied_wcs(
     revision: Option<AsicRevision>,
     booted_bank: Option<FlashBank>,
-) -> Result<(WcsImage, WcsSource), WcsError> {
+) -> Result<(WcsImage, WcsSource), StartupWcsError> {
     #[cfg(feature = "embedded-wcs")]
     {
         // SAFETY: the pointer comes from a static. The read is volatile, so the zeros of the program are not taken for it.
@@ -101,15 +126,17 @@ pub(super) fn supplied_wcs(
     let rev_num = match revision {
         Some(AsicRevision::RevB) => 1u8,
         Some(AsicRevision::RevC) => 2u8,
-        Some(AsicRevision::RevA) | None => return Err(WcsError::Revision),
+        Some(AsicRevision::RevA) | None => return Err(StartupWcsError::Wcs(WcsError::Revision)),
     };
     let bank_base = booted_bank.map_or(0, FlashBank::base);
     let flash_offset = bank_base + FLASH_WCS_OFFSET;
     let mut pkg = [0u8; FLASH_WCS_PACKAGE_SIZE];
     flash::read(flash_offset, &mut pkg);
     match extract_flash_wcs(&pkg, rev_num) {
-        Ok(table) => WcsImage::parse(table, revision).map(|image| (image, WcsSource::Flash(flash_offset))),
-        Err(_) => Err(WcsError::Empty),
+        Ok(table) => WcsImage::parse(table, revision)
+            .map(|image| (image, WcsSource::Flash(flash_offset)))
+            .map_err(StartupWcsError::Wcs),
+        Err(error) => Err(StartupWcsError::Flash { offset: flash_offset, error }),
     }
 }
 
@@ -194,9 +221,8 @@ impl Pm8011SasHw {
 
 /// Writes the records of the `boot_cfg` for the analog part of the PHYs. The filter of the addresses is in the PAC.
 fn apply_initstring(boot_cfg_offset: u32) {
-    let mut table = [0; REGISTER_TABLE_SIZE];
-    flash::read(boot_cfg_offset + TABLE_OFFSET, &mut table);
-    for_each_register_write(&table, KEY_SAS, &mut |write| {
+    let base = boot_cfg_offset + TABLE_OFFSET;
+    for_each_streamed_register_write(|offset, dst| flash::read(base + offset, dst), KEY_SAS, &mut |write| {
         if let Some(register) = periph::sas_parameter(write.address) {
             register.write(write.value);
         }
@@ -289,6 +315,10 @@ impl SasHw for Pm8011SasHw {
         periph::sas_phy(phy).bdma_state.read() & BDMA_IN_FLIGHT == 0
     }
 
+    fn is_bdma_idle(&mut self, phy: PhyId) -> bool {
+        periph::sas_phy(phy).bdma_state.read() & BDMA_IN_FLIGHT == 0
+    }
+
     fn pause_phy_bdma(&mut self, phy: PhyId) -> bool {
         let state = &periph::sas_phy(phy).bdma_state;
         state.modify(|value| value | BDMA_PAUSE);
@@ -310,13 +340,21 @@ impl SasHw for Pm8011SasHw {
     }
 
     fn take_link_events(&mut self, phy: PhyId) -> LinkEvents {
-        let status = &periph::sas_phy(phy).event_status;
+        let registers = periph::sas_phy(phy);
         // Nobody adapts the receiver, but its events are cleared as well: they are in the mask and would stay for ever.
-        let seen = status.read() & (EVENT_LINK_LOST | EVENT_SIGNAL | EVENT_HOTPLUG_TIMEOUT | EVENT_DFE);
+        let seen = registers.event_status.read() & (EVENT_LINK_LOST | EVENT_SIGNAL | EVENT_HOTPLUG_TIMEOUT | EVENT_DFE);
         if seen != 0 {
-            status.write(seen);
+            registers.event_status.write(seen);
         }
-        LinkEvents { is_lost: seen & EVENT_LINK_LOST != 0, has_signal: seen & EVENT_SIGNAL != 0 }
+        let sspa2 = registers.sspa_status2.read() & (SSPA_BROADCAST | SSPA_STATUS2_OTHER);
+        if sspa2 != 0 {
+            registers.sspa_status2.write(sspa2);
+        }
+        LinkEvents {
+            is_lost: seen & EVENT_LINK_LOST != 0,
+            has_signal: seen & EVENT_SIGNAL != 0,
+            has_broadcast: sspa2 & SSPA_BROADCAST != 0,
+        }
     }
 
     fn accept_link(&mut self, phy: PhyId) -> Option<LinkRate> {
@@ -370,6 +408,7 @@ impl SasHw for Pm8011SasHw {
     }
 
     fn detach(&mut self, phy: PhyId, tag: ItctTag) {
+        self.release_connection(phy);
         periph::hsst().phy_port[usize::from(phy.number())].write(0);
         periph::sas_phy(phy).sata_itct.write(0);
         for cell in itct_cells(tag) {
