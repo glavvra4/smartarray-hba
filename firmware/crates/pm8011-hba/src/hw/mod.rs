@@ -43,9 +43,9 @@ use nor::Pm8011NorBus;
 use sas::Pm8011SasHw;
 
 /// The version of the firmware.
-const FW_VERSION: FwVersion = FwVersion { major: 0, minor: 2, patch: 0 };
+const FW_VERSION: FwVersion = FwVersion { major: 0, minor: 2, patch: 1 };
 /// The name of the build.
-const FW_BUILD: &str = "pm8011-hba 0.2.0";
+const FW_BUILD: &str = "pm8011-hba 0.2.1";
 /// The SAS address of a board whose own one is not known: a locally assigned one (NAA 3), the same on every board. Two
 /// such boards must not be on one expander.
 const LOCAL_SAS_ADDRESS: u64 = 0x3000_0000_8011_0001;

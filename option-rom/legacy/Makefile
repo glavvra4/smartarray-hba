@@ -5,7 +5,7 @@ CC		?= gcc
 LD		?= ld
 OBJCOPY		?= objcopy
 PYTHON		?= python3
-VERSION		?= 0.2.0
+VERSION		?= 0.2.1
 
 GCC_INC		:= $(shell $(CC) -print-file-name=include)
 

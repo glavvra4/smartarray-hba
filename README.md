@@ -4,8 +4,8 @@ Open-source **bare-metal Rust HBA firmware**, **Linux SCSI kernel driver**, **fl
 
 The goal of this project is to turn legacy hardware-RAID Smart Array cards (such as the P212 and embedded P410i) into clean, transparent **IT-mode SAS/SATA Host Bus Adapters (HBAs)** with direct drive pass-through (JBOD / ZFS / Linux mdraid / SMART / TRIM), without external hardware programmers or destructive motherboard mods.
 
-> **Status: Active development / hardware bring-up (`v0.2.0`).**
-> The custom Rust firmware (`pm8011-hba 0.2.0`), dual-bank in-OS NOR flashing, autonomous Flash WCS microcode loading, active-bank Expansion ROM (`45,056 B` combined Legacy BIOS + UEFI x86_64 Option ROM), BDMA host transfers (`fw_dma_mask_bits=40`), `AEN` across `controller_reset`, SAS/SATA PHY engine, and DKMS Linux kernel driver (`pm8011_hba.ko 0.2.0`) boot and run live on a real **Smart Array P212** from both **Bank 1 and Bank 2**. End-to-end live SATA/SAS disk I/O stress testing, OS boot from attached drives, and embedded **P410i** bring-up are the next milestones. **Do not use on production storage or irreplaceable data.**
+> **Status: Active development / hardware bring-up (`v0.2.1`).**
+> The custom Rust firmware (`pm8011-hba 0.2.1`), dual-bank in-OS NOR flashing, autonomous Flash WCS microcode loading, active-bank Expansion ROM (`45,056 B` combined Legacy BIOS + UEFI x86_64 Option ROM), BDMA host transfers (`fw_dma_mask_bits=40`), `AEN` across `controller_reset`, SAS/SATA PHY engine, and DKMS Linux kernel driver (`pm8011_hba.ko 0.2.1`) boot and run live on a real **Smart Array P212** from both **Bank 1 and Bank 2**. End-to-end live SATA/SAS disk I/O stress testing, OS boot from attached drives, and embedded **P410i** bring-up are the next milestones. **Do not use on production storage or irreplaceable data.**
 
 ---
 
@@ -169,12 +169,12 @@ make option-rom
 
 # Build Linux kernel module or DKMS packages:
 #   driver/linux/pm8011_hba.ko
-#   dist/pm8011-hba-dkms_0.2.0_all.deb
+#   dist/pm8011-hba-dkms_0.2.1_all.deb
 make driver
 make dkms
 
-# Build a complete release bundle + SHA256SUMS into dist/release-0.2.0/
-make release VERSION=0.2.0
+# Build a complete release bundle + SHA256SUMS into dist/release-0.2.1/
+make release VERSION=0.2.1
 ```
 
 Optional: if you have a local copy of the stock HPE 6.64 4 MiB firmware image, you can also run the stock-image integration tests by setting `PM8011_STOCK_FW`:
@@ -220,7 +220,7 @@ In summary:
      ```
 5. **Install the DKMS driver package** (rebuilds automatically on kernel upgrades — `Recommends` includes `linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers`, configures `softdep hpsa pre: pm8011_hba` without blacklisting `hpsa`, and installs `/usr/share/initramfs-tools/hooks/pm8011-hba` to bundle `/lib/firmware/pm8011/wcs_rev*.bin` into `initrd`):
    ```sh
-   sudo dpkg -i pm8011-hba-dkms_0.2.0_all.deb
+   sudo dpkg -i pm8011-hba-dkms_0.2.1_all.deb
    # Reboot, then verify:
    sudo pm8011-vfio drv /dev/pm8011_hba0 probe
    sudo pm8011-vfio drv /dev/pm8011_hba0 identify
