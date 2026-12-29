@@ -7,12 +7,18 @@
 
 # Build artifacts (Rust firmware, host tools, Linux kernel module, release bundles)
 /dist/
+/target/
 /firmware/target/
 /firmware/out/
 /tools/rust/target/
 /driver/protocol/target/
 /driver/vfio/target/
 /driver/build/
+/option-rom/uefi/target/
+/option-rom/legacy/*.elf
+/option-rom/legacy/*.rom
+/option-rom/legacy/*.bin
+/option-rom/legacy/tests/test_legacy_proto
 *.ko
 *.mod
 *.mod.c

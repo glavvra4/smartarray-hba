@@ -2,8 +2,8 @@
 
 use crate::checksum::ILA_REGION;
 use crate::{
-    BootCfg, ContainerName, CpqLzhContainer, Error, OptionRomImage, PcieConfig, WcsSet, extract_wcs_from_aap2_elf,
-    ghs_lzss, option_rom, read,
+    BootCfg, ContainerName, CpqLzhContainer, Error, FlashWcsInfo, OptionRomImage, PcieConfig, WcsSet,
+    extract_wcs_from_aap2_elf, ghs_lzss, option_rom, parse_flash_wcs, read,
 };
 
 /// The size of the flash image: 4 MiB.
@@ -24,7 +24,7 @@ pub(crate) const SANDMAN: [usize; 2] = [0x1_0000, 0x3f_0000];
 /// The length of a `SANDMAN` header with the copyright after the versions.
 pub(crate) const SANDMAN_SIZE: usize = 0x100;
 pub(crate) const BOOT_CFG: usize = 0x28_0000;
-const OPTION_ROM: usize = 0x34_0000;
+pub(crate) const OPTION_ROM: usize = 0x34_0000;
 /// The end of the flash window of the Option ROM.
 const OPTION_ROM_END: usize = 0x38_0000;
 
@@ -115,6 +115,8 @@ pub struct FirmwareImage<'a> {
     option_rom: Vec<OptionRomImage>,
     cinfo: [CinfoEntry<'a>; 3],
     containers: Vec<CpqLzhContainer<'a>>,
+    /// The flash-resident WCS microcode package at `0x300000`, if present.
+    pub flash_wcs: Option<FlashWcsInfo>,
 }
 
 impl<'a> FirmwareImage<'a> {
@@ -134,6 +136,7 @@ impl<'a> FirmwareImage<'a> {
             option_rom: option_rom::parse_chain(bytes, OPTION_ROM, OPTION_ROM_END)?,
             cinfo: [CinfoEntry::parse(bytes, 0)?, CinfoEntry::parse(bytes, 1)?, CinfoEntry::parse(bytes, 2)?],
             containers: CpqLzhContainer::find_all(bytes)?,
+            flash_wcs: parse_flash_wcs(bytes)?,
         })
     }
 
@@ -210,6 +213,8 @@ pub struct SecondBankImage<'a> {
     boot_cfg: BootCfg<'a>,
     option_rom: Vec<OptionRomImage>,
     containers: Vec<CpqLzhContainer<'a>>,
+    /// The flash-resident WCS microcode package at `0x300000`, if present.
+    pub flash_wcs: Option<FlashWcsInfo>,
 }
 
 impl<'a> SecondBankImage<'a> {
@@ -223,6 +228,7 @@ impl<'a> SecondBankImage<'a> {
             boot_cfg: BootCfg::parse(bytes, BOOT_CFG)?,
             option_rom: option_rom::parse_chain(bytes, OPTION_ROM, OPTION_ROM_END)?,
             containers: CpqLzhContainer::find_all(&bytes[..ILA_REGION.end])?,
+            flash_wcs: parse_flash_wcs(bytes)?,
         })
     }
 

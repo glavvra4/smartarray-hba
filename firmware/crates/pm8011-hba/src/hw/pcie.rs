@@ -15,11 +15,12 @@ use pm8011_pac::pcie::{
 use pm8011_pac::periph;
 use pm8011_pac::spc::{RESET_PCIE, RESET_PCIE_FIRST};
 use pm8011_proto::board::{PCI_DEVICE, PCI_VENDOR};
+use pm8011_proto::flash::FlashBank;
 use pm8011_proto::regs::CTCFG_BAR0;
 
 use super::memory::GSM_CFG_TABLE;
 use crate::bdma_desc::halves;
-use crate::pcie_cfg::{PCIE_CONFIG_SIZE, PcieConfig};
+use crate::pcie_cfg::{PCIE_CONFIG_SIZE, PcieConfig, expansion_rom_axi_for_bank};
 
 /// How long the link may take to come up.
 const LINK_TIMEOUT_US: u32 = 1_000_000;
@@ -105,6 +106,21 @@ pub(super) fn bring_up(boot_cfg_offset: u32) -> Result<Start, PcieError> {
 /// Returns the speed and the width of the link.
 pub(super) fn link() -> LinkStatus {
     LinkStatus::from_register(periph::pcie_dbi().link_control_status.read())
+}
+
+/// Points the PCIe Expansion ROM window to the Option ROM inside `bank` and returns the resulting AXI address.
+///
+/// The stock ILA always leaves `expansion_rom_axi` pointing to bank 1 (`0x18_40340000`). Shifting it on both warm and
+/// cold starts ensures BIOS/UEFI always reads the Option ROM of the currently executing bank.
+pub(super) fn select_expansion_rom_bank(bank: FlashBank) -> u64 {
+    let wrapper = periph::pcie_wrapper();
+    let current =
+        (u64::from(wrapper.expansion_rom_axi.hi.read()) << 32) | u64::from(wrapper.expansion_rom_axi.lo.read());
+    let updated = expansion_rom_axi_for_bank(current, bank.base());
+    let (lo, hi) = halves(updated);
+    wrapper.expansion_rom_axi.lo.write(lo);
+    wrapper.expansion_rom_axi.hi.write(hi);
+    updated
 }
 
 /// Tells the host where the table is and connects its ports with the queue 9, as AAP1 does.

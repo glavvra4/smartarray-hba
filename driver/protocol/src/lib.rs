@@ -14,6 +14,7 @@ pub mod board;
 pub mod cfg;
 pub mod crc32;
 pub mod flash;
+pub mod flash_wcs;
 pub mod log;
 pub mod queue;
 pub mod regs;

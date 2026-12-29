@@ -7,9 +7,9 @@ use std::fs;
 
 use pm8011_image::checksum::ila_image_checksum8;
 use pm8011_image::{
-    CodeType, ContainerName, CpqLzhContainer, Error, FIRMWARE_SLOTS, FirmwareImage, InboundAtuWindow, OptionRomImage,
-    OutboundAtuWindow, PcieConfig, SlotCrcReport, SlotLayout, build_hba_image, build_mips_park_elf, replace_container,
-    sha256, verify_checksums, verify_slot_crc,
+    CodeType, ContainerName, CpqLzhContainer, EfiMachine, Error, FIRMWARE_SLOTS, FirmwareImage, InboundAtuWindow,
+    OptionRomImage, OutboundAtuWindow, PcieConfig, SlotCrcReport, SlotLayout, build_hba_image, build_mips_park_elf,
+    replace_container, sha256, verify_checksums, verify_slot_crc,
 };
 
 #[path = "common/stock.rs"]
@@ -153,8 +153,30 @@ fn the_stock_image_is_unpacked_and_its_segments_fit_back() {
     assert_eq!(image.pcie(), &pcie);
     let (vendor_id, x86, efi) = (0x103c, CodeType::X86, CodeType::Efi);
     let roms = [
-        OptionRomImage { offset: 0x34_0000, length: 0x4000, vendor_id, device_id: 0x323a, code_type: x86 },
-        OptionRomImage { offset: 0x34_4000, length: 154_624, vendor_id, device_id: 0x3230, code_type: efi },
+        OptionRomImage {
+            offset: 0x34_0000,
+            length: 0x4000,
+            vendor_id,
+            device_id: 0x323a,
+            code_type: x86,
+            efi_machine: None,
+            efi_subsystem: None,
+            efi_compression: None,
+            checksum_ok: Some(true),
+            pnp_bcv: Some(0x0098),
+        },
+        OptionRomImage {
+            offset: 0x34_4000,
+            length: 154_624,
+            vendor_id,
+            device_id: 0x3230,
+            code_type: efi,
+            efi_machine: Some(EfiMachine::Ia64),
+            efi_subsystem: Some(11),
+            efi_compression: Some(1),
+            checksum_ok: None,
+            pnp_bcv: None,
+        },
     ];
     assert_eq!(image.option_rom(), roms);
 

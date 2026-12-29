@@ -22,6 +22,7 @@ use pm8011_boot::{dmc, flash};
 use pm8011_pac::periph;
 use pm8011_pac::spc::AsicRevision;
 use pm8011_proto::cfg::{Capabilities, FwVersion};
+use pm8011_proto::flash::FlashBank;
 use pm8011_proto::regs::FwState;
 
 use crate::bus::DmaEngine;
@@ -42,9 +43,9 @@ use nor::Pm8011NorBus;
 use sas::Pm8011SasHw;
 
 /// The version of the firmware.
-const FW_VERSION: FwVersion = FwVersion { major: 0, minor: 1, patch: 0 };
+const FW_VERSION: FwVersion = FwVersion { major: 0, minor: 2, patch: 0 };
 /// The name of the build.
-const FW_BUILD: &str = "pm8011-hba 0.1.0";
+const FW_BUILD: &str = "pm8011-hba 0.2.0";
 /// The SAS address of a board whose own one is not known: a locally assigned one (NAA 3), the same on every board. Two
 /// such boards must not be on one expander.
 const LOCAL_SAS_ADDRESS: u64 = 0x3000_0000_8011_0001;
@@ -57,6 +58,7 @@ const ALL_PHYS: u32 = 0xff;
 pub fn run(console: &mut Console) -> ! {
     // The ILA has left its data in the GSM, and the setup of the queues may reset it: everything is read before.
     let handoff = Handoff::read().ok();
+    let booted_bank = handoff.as_ref().and_then(nor::booted_bank);
     let sas_wwn = handoff.as_ref().and_then(Handoff::read_sas_wwn);
     let boot_cfg_offset = find_boot_cfg(console, handoff.as_ref());
     match pcie::bring_up(boot_cfg_offset) {
@@ -66,6 +68,13 @@ pub fn run(console: &mut Console) -> ! {
             line.put_str("PCIe    : ").put_str(start.name()).put_str(" start, speed ");
             line.put_u32_dec(link.speed).put_str(", x").put_u32_dec(link.width);
             console.write_line(&mut line);
+            if let Some(bank) = booted_bank {
+                let rom_axi = pcie::select_expansion_rom_bank(bank);
+                let mut line = LineBuf::new();
+                line.put_str("ExpROM  : bank ").put_u32_dec(u32::from(bank as u8));
+                line.put_str(", AXI 0x").put_hex_u64(rom_axi);
+                console.write_line(&mut line);
+            }
         }
         Err(error) => print_error(console, "PCIe    : ", |line| error.describe(line)),
     }
@@ -88,7 +97,7 @@ pub fn run(console: &mut Console) -> ! {
         console.write_line(LineBuf::new().put_str("HBA     : started twice"));
         mips::halt()
     };
-    let flash = BankedFlash::new(Pm8011NorBus::new(), handoff.as_ref().and_then(nor::booted_bank));
+    let flash = BankedFlash::new(Pm8011NorBus::new(), booted_bank);
     print_flash(console, &flash);
     let plan = queue_plan(console, boot_cfg_offset);
     match &plan {
@@ -116,7 +125,7 @@ pub fn run(console: &mut Console) -> ! {
             let address = if identity.sas_wwn == 0 { LOCAL_SAS_ADDRESS } else { identity.sas_wwn };
             let phys = identity.phy_present_mask as u8;
             let parts = SasParts { plan, buffers: sas, commands, address, phys, boot_cfg_offset };
-            start_sas(console, parts, identity.asic_rev)
+            start_sas(console, parts, identity.asic_rev, booted_bank)
         }
         // The queues of the GSM carry the frames.
         Err(_) => DeferredTransport::Missing,
@@ -217,12 +226,24 @@ impl SasSetup for SasParts {
     }
 }
 
-/// Starts the SAS stack with the microcode of the payload. Without one the host still has the commands to the controller
-/// itself, and it can load the microcode later.
-fn start_sas(console: &mut Console, parts: SasParts, asic_rev: u32) -> DeferredTransport<SasParts> {
+/// Starts the SAS stack with microcode from the debugger or the flash WCS package. Without one the host still has the
+/// commands to the controller itself, and it can load the microcode later via `LOAD_WCS`.
+fn start_sas(
+    console: &mut Console,
+    parts: SasParts,
+    asic_rev: u32,
+    booted_bank: Option<FlashBank>,
+) -> DeferredTransport<SasParts> {
     let mut transport = DeferredTransport::Waiting(parts);
-    match sas::supplied_wcs(AsicRevision::from_register(asic_rev)) {
-        Ok(wcs) => {
+    match sas::supplied_wcs(AsicRevision::from_register(asic_rev), booted_bank) {
+        Ok((wcs, source)) => {
+            let mut line = LineBuf::new();
+            match source {
+                #[cfg(feature = "embedded-wcs")]
+                sas::WcsSource::Embedded => line.put_str("SAS     : microcode from ELF"),
+                sas::WcsSource::Flash(off) => line.put_str("SAS     : microcode from flash 0x").put_hex_u32(off),
+            };
+            console.write_line(&mut line);
             // The setup has printed an error, and the host can try again.
             let _ = transport.load_wcs(&wcs);
         }

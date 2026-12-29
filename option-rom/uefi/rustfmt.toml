@@ -1,0 +1,3 @@
+# The line width of the whole repository; the width heuristics follow it, so a call that fits stays on one line.
+max_width = 120
+use_small_heuristics = "Max"

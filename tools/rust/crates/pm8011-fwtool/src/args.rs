@@ -6,12 +6,18 @@ use std::path::PathBuf;
 
 use pm8011_image::{Bank, ContainerName, IlaCore};
 
+/// Default PCI Vendor ID for HPE Smart Array PM8011.
+const DEFAULT_VENDOR_ID: u16 = 0x103c;
+/// Default PCI Device ID for HPE Smart Array PM8011.
+const DEFAULT_DEVICE_ID: u16 = 0x323a;
+
 /// The help text.
 pub(crate) const USAGE: &str = "\
 Usage: pm8011-fwtool <command>
 
   inspect <image_or_dump.bin>               headers, tables and containers of a 4 MiB image,
                                             or a two-bank summary of an 8 MiB flash dump
+  inspect-rom <option_rom.rom>              structure and headers of a standalone PCI Option ROM file
   verify <firmware.bin>                     check checksums, boot_cfg tables, decompression and segment contents
   extract <firmware.bin> <out_dir>          extract CPQ_LZH segments, option_rom.bin and cinfo_*.bin to a directory
   extract-wcs <firmware.bin> <out_dir>      extract PHY microcode from aap2.mem: wcs_rev1.bin and wcs_rev2.bin
@@ -30,7 +36,9 @@ Usage: pm8011-fwtool <command>
                                             write a 4 MiB copy with new payload in container <name>,
                                             updated slot CRC-32 and zero ILA checksum
   check-elf <file.elf> [aap1|aap2|iop]      run ILA ELF load checks for a core (default: aap1)
-  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin>
+  build-option-rom [--legacy <legacy.rom>] [--uefi <driver.efi>] [--vid <hex>] [--did <hex>] <out.rom>
+                                            build a PCI Option ROM chain (default 103c:323a)
+  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--option-rom <rom>]
                                             write a 4 MiB copy with pm8011-hba in aap1.mem and park stubs
                                             in aap2.mem and firmware.stp; ILA bootblock is preserved
   --help                                    show this help
@@ -43,6 +51,7 @@ Exit codes: 0 — success, 1 — data, verification or I/O error, 2 — invalid 
 pub(crate) enum Command {
     Help,
     Inspect { image: PathBuf },
+    InspectRom { rom: PathBuf },
     Verify { image: PathBuf },
     Extract { image: PathBuf, directory: PathBuf },
     ExtractWcs { image: PathBuf, directory: PathBuf },
@@ -54,7 +63,8 @@ pub(crate) enum Command {
     PatchBootblock { base: PathBuf, bootblock: PathBuf, output: PathBuf },
     ReplaceContainer { base: PathBuf, name: ContainerName, payload: PathBuf, output: PathBuf },
     CheckElf { elf: PathBuf, core: IlaCore },
-    BuildHbaImage { base: PathBuf, elf: PathBuf, output: PathBuf },
+    BuildOptionRom { legacy: Option<PathBuf>, uefi: Option<PathBuf>, vendor_id: u16, device_id: u16, output: PathBuf },
+    BuildHbaImage { base: PathBuf, elf: PathBuf, output: PathBuf, with_wcs: bool, option_rom: Option<PathBuf> },
 }
 
 /// Why the arguments make no command.
@@ -72,6 +82,16 @@ pub(crate) enum UsageError {
     UnknownCore(OsString),
     /// The flash has no such bank.
     UnknownBank(OsString),
+    /// An unrecognized option flag was passed.
+    UnknownOption(OsString),
+    /// An option taking a value was given without one.
+    MissingOptionValue(&'static str),
+    /// An option was repeated.
+    DuplicateOption(&'static str),
+    /// A hexadecimal 16-bit option value could not be parsed.
+    InvalidHex { option: &'static str, value: OsString },
+    /// `build-option-rom` was called with neither `--legacy` nor `--uefi`.
+    NoOptionRomInput,
 }
 
 impl fmt::Display for UsageError {
@@ -83,6 +103,13 @@ impl fmt::Display for UsageError {
             Self::Name(error) => write!(f, "{error}"),
             Self::UnknownCore(core) => write!(f, "unknown core {core:?}, expected aap1, aap2 or iop"),
             Self::UnknownBank(bank) => write!(f, "unknown bank {bank:?}, expected 1 or 2"),
+            Self::UnknownOption(option) => write!(f, "unknown option {option:?}"),
+            Self::MissingOptionValue(option) => write!(f, "option {option} requires a value"),
+            Self::DuplicateOption(option) => write!(f, "option {option} specified more than once"),
+            Self::InvalidHex { option, value } => {
+                write!(f, "invalid hexadecimal u16 value {value:?} for {option}")
+            }
+            Self::NoOptionRomInput => write!(f, "at least one flag is required: --legacy and/or --uefi"),
         }
     }
 }
@@ -97,6 +124,7 @@ impl Command {
         match (command.to_str(), rest) {
             (Some("--help" | "-h" | "help"), []) => Ok(Self::Help),
             (Some("inspect"), [image]) => Ok(Self::Inspect { image: image.into() }),
+            (Some("inspect-rom"), [rom]) => Ok(Self::InspectRom { rom: rom.into() }),
             (Some("verify"), [image]) => Ok(Self::Verify { image: image.into() }),
             (Some("extract"), [image, directory]) => {
                 Ok(Self::Extract { image: image.into(), directory: directory.into() })
@@ -126,20 +154,116 @@ impl Command {
             }),
             (Some("check-elf"), [elf]) => Ok(Self::CheckElf { elf: elf.into(), core: IlaCore::Aap1 }),
             (Some("check-elf"), [elf, core]) => Ok(Self::CheckElf { elf: elf.into(), core: ila_core(core)? }),
-            (Some("build-hba-image"), [base, elf, output]) => {
-                Ok(Self::BuildHbaImage { base: base.into(), elf: elf.into(), output: output.into() })
-            }
+            (Some("build-option-rom"), rest) => parse_build_option_rom(rest),
+            (Some("build-hba-image"), rest) => parse_build_hba_image(rest),
             (
                 Some(
-                    "--help" | "-h" | "help" | "inspect" | "verify" | "extract" | "extract-wcs" | "extract-bank"
-                    | "diff" | "pack-lzh" | "patch-ila-checksum" | "patch-bootblock" | "replace-container"
-                    | "check-elf" | "build-hba-image",
+                    "--help" | "-h" | "help" | "inspect" | "inspect-rom" | "verify" | "extract" | "extract-wcs"
+                    | "extract-bank" | "diff" | "pack-lzh" | "patch-ila-checksum" | "patch-bootblock"
+                    | "replace-container" | "check-elf",
                 ),
                 _,
             ) => Err(UsageError::ArgumentCount),
             _ => Err(UsageError::UnknownCommand(command.clone())),
         }
     }
+}
+
+fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
+    let mut positional = Vec::new();
+    let mut with_wcs = false;
+    let mut option_rom: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let arg = &rest[index];
+        match arg.to_str() {
+            Some("--with-wcs") => {
+                if with_wcs {
+                    return Err(UsageError::DuplicateOption("--with-wcs"));
+                }
+                with_wcs = true;
+            }
+            Some("--option-rom") => {
+                if option_rom.is_some() {
+                    return Err(UsageError::DuplicateOption("--option-rom"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--option-rom"))?;
+                option_rom = Some(value.into());
+            }
+            Some(flag) if flag.starts_with('-') => return Err(UsageError::UnknownOption(arg.clone())),
+            _ => positional.push(arg.into()),
+        }
+        index += 1;
+    }
+    let [base, elf, output]: [PathBuf; 3] = positional.try_into().map_err(|_| UsageError::ArgumentCount)?;
+    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, option_rom })
+}
+
+fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
+    let mut positional = Vec::new();
+    let mut legacy: Option<PathBuf> = None;
+    let mut uefi: Option<PathBuf> = None;
+    let mut vendor_id: Option<u16> = None;
+    let mut device_id: Option<u16> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let arg = &rest[index];
+        match arg.to_str() {
+            Some("--legacy") => {
+                if legacy.is_some() {
+                    return Err(UsageError::DuplicateOption("--legacy"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--legacy"))?;
+                legacy = Some(value.into());
+            }
+            Some("--uefi") => {
+                if uefi.is_some() {
+                    return Err(UsageError::DuplicateOption("--uefi"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--uefi"))?;
+                uefi = Some(value.into());
+            }
+            Some("--vid") => {
+                if vendor_id.is_some() {
+                    return Err(UsageError::DuplicateOption("--vid"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--vid"))?;
+                vendor_id = Some(hex_u16("--vid", value)?);
+            }
+            Some("--did") => {
+                if device_id.is_some() {
+                    return Err(UsageError::DuplicateOption("--did"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--did"))?;
+                device_id = Some(hex_u16("--did", value)?);
+            }
+            Some(flag) if flag.starts_with('-') => return Err(UsageError::UnknownOption(arg.clone())),
+            _ => positional.push(arg.into()),
+        }
+        index += 1;
+    }
+    let [output]: [PathBuf; 1] = positional.try_into().map_err(|_| UsageError::ArgumentCount)?;
+    if legacy.is_none() && uefi.is_none() {
+        return Err(UsageError::NoOptionRomInput);
+    }
+    Ok(Command::BuildOptionRom {
+        legacy,
+        uefi,
+        vendor_id: vendor_id.unwrap_or(DEFAULT_VENDOR_ID),
+        device_id: device_id.unwrap_or(DEFAULT_DEVICE_ID),
+        output,
+    })
+}
+
+fn hex_u16(option: &'static str, value: &OsStr) -> Result<u16, UsageError> {
+    let text = value.to_str().ok_or_else(|| UsageError::InvalidHex { option, value: value.to_owned() })?;
+    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    u16::from_str_radix(digits, 16).map_err(|_| UsageError::InvalidHex { option, value: value.to_owned() })
 }
 
 /// Parses the name of a container. What is not Unicode is no such name either.
@@ -187,11 +311,73 @@ mod tests {
     }
 
     #[test]
+    fn build_hba_image_accepts_optional_flags() {
+        let cmd = Command::parse(
+            ["build-hba-image", "base.bin", "hba.elf", "out.bin", "--with-wcs", "--option-rom", "opt.rom"]
+                .iter()
+                .map(Into::into),
+        );
+        assert_eq!(
+            cmd,
+            Ok(Command::BuildHbaImage {
+                base: "base.bin".into(),
+                elf: "hba.elf".into(),
+                output: "out.bin".into(),
+                with_wcs: true,
+                option_rom: Some("opt.rom".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn build_option_rom_parses_flags_and_defaults() {
+        let cmd = Command::parse(["build-option-rom", "--uefi", "drv.efi", "out.rom"].iter().map(Into::into));
+        assert_eq!(
+            cmd,
+            Ok(Command::BuildOptionRom {
+                legacy: None,
+                uefi: Some("drv.efi".into()),
+                vendor_id: 0x103c,
+                device_id: 0x323a,
+                output: "out.rom".into(),
+            })
+        );
+
+        let cmd = Command::parse(
+            [
+                "build-option-rom",
+                "--legacy",
+                "leg.rom",
+                "--uefi",
+                "drv.efi",
+                "--vid",
+                "0x1234",
+                "--did",
+                "abcd",
+                "out.rom",
+            ]
+            .iter()
+            .map(Into::into),
+        );
+        assert_eq!(
+            cmd,
+            Ok(Command::BuildOptionRom {
+                legacy: Some("leg.rom".into()),
+                uefi: Some("drv.efi".into()),
+                vendor_id: 0x1234,
+                device_id: 0xabcd,
+                output: "out.rom".into(),
+            })
+        );
+    }
+
+    #[test]
     fn wrong_arguments_are_told_apart() {
-        let cases: [(&[&str], UsageError); 18] = [
+        let cases: [(&[&str], UsageError); 26] = [
             (&[], UsageError::NoCommand),
             (&["flash"], UsageError::UnknownCommand("flash".into())),
             (&["inspect"], UsageError::ArgumentCount),
+            (&["inspect-rom"], UsageError::ArgumentCount),
             (&["verify", "a", "b"], UsageError::ArgumentCount),
             (&["extract", "a"], UsageError::ArgumentCount),
             (&["extract-wcs", "a"], UsageError::ArgumentCount),
@@ -205,6 +391,19 @@ mod tests {
             (&["check-elf", "a", "iop", "b"], UsageError::ArgumentCount),
             (&["check-elf", "a", "AAP1"], UsageError::UnknownCore("AAP1".into())),
             (&["build-hba-image", "a", "b"], UsageError::ArgumentCount),
+            (&["build-hba-image", "a", "b", "c", "--unknown"], UsageError::UnknownOption("--unknown".into())),
+            (&["build-hba-image", "a", "b", "c", "--option-rom"], UsageError::MissingOptionValue("--option-rom")),
+            (
+                &["build-hba-image", "a", "b", "c", "--with-wcs", "--with-wcs"],
+                UsageError::DuplicateOption("--with-wcs"),
+            ),
+            (&["build-option-rom", "out.rom"], UsageError::NoOptionRomInput),
+            (
+                &["build-option-rom", "--uefi", "a", "--vid", "zzzz", "out.rom"],
+                UsageError::InvalidHex { option: "--vid", value: "zzzz".into() },
+            ),
+            (&["build-option-rom", "--legacy"], UsageError::MissingOptionValue("--legacy")),
+            (&["build-option-rom", "--uefi", "a", "--uefi", "b", "out.rom"], UsageError::DuplicateOption("--uefi")),
             (&["pack-lzh", "../a", "in", "out"], UsageError::Name(pm8011_image::Error::BadContainerName)),
             (&["replace-container", "a", "", "b", "c"], UsageError::Name(pm8011_image::Error::BadContainerName)),
         ];

@@ -101,9 +101,19 @@ fn number(bytes: &[u8], offset: usize, size: usize) -> u64 {
     bytes[offset..][..size].iter().fold(0, |number, byte| (number << 8) | u64::from(*byte))
 }
 
+/// Returns the Expansion ROM AXI window address shifted for `bank` (Bank 1 → `+0`, Bank 2 → `+BANK_SIZE`).
+///
+/// Matches stock `aap1.mem` (`0x9c618d38`), which shifts the Expansion ROM window by `0x400000` when booting from the
+/// second flash bank so the host BIOS/UEFI always sees the Option ROM belonging to the running bank.
+pub const fn expansion_rom_axi_for_bank(current_axi: u64, bank_base: u32) -> u64 {
+    let bank_bit = pm8011_proto::flash::BANK_SIZE as u64;
+    (current_axi & !bank_bit) | (bank_base as u64 & bank_bit)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{InboundWindow, OutboundWindow, PCIE_CONFIG_SIZE, PcieConfig};
+    use super::{InboundWindow, OutboundWindow, PCIE_CONFIG_SIZE, PcieConfig, expansion_rom_axi_for_bank};
+    use pm8011_proto::flash::FlashBank;
 
     /// Returns a `boot_cfg` of zeros with the signature and some bytes at their offsets.
     fn boot_cfg(parts: &[(usize, &[u8])]) -> [u8; PCIE_CONFIG_SIZE] {
@@ -163,5 +173,15 @@ mod tests {
         let mut bytes = boot_cfg(&[]);
         bytes[1] = 0;
         assert_eq!(PcieConfig::parse(&bytes), None);
+    }
+
+    #[test]
+    fn expansion_rom_axi_shifts_between_flash_banks() {
+        let bank1_axi = 0x18_4034_0000;
+        let bank2_axi = 0x18_4074_0000;
+        assert_eq!(expansion_rom_axi_for_bank(bank1_axi, FlashBank::First.base()), bank1_axi);
+        assert_eq!(expansion_rom_axi_for_bank(bank1_axi, FlashBank::Second.base()), bank2_axi);
+        assert_eq!(expansion_rom_axi_for_bank(bank2_axi, FlashBank::First.base()), bank1_axi);
+        assert_eq!(expansion_rom_axi_for_bank(bank2_axi, FlashBank::Second.base()), bank2_axi);
     }
 }

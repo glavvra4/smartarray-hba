@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::checksum::crc32_ieee;
 use crate::elf::check_ident;
 use crate::error::{ElfDefect, WcsDefect};
 use crate::{Error, read, sha256};
@@ -13,6 +14,26 @@ use crate::{Error, read, sha256};
 pub const WCS_WORDS: usize = 512;
 /// The size of a table in bytes.
 pub const WCS_BYTES: usize = WCS_WORDS * 4;
+/// Bank-relative offset of the flash-resident WCS package inside a 4 MiB flash image (`0x300000`).
+pub const FLASH_WCS_OFFSET: usize = 0x30_0000;
+/// ASCII magic identifying a PM8011 flash WCS package (`"PM8011WC"`).
+pub const FLASH_WCS_MAGIC: [u8; 8] = *b"PM8011WC";
+/// Current flash WCS package format version.
+pub const FLASH_WCS_VERSION: u16 = 1;
+/// Size of the flash WCS package header in bytes.
+pub const FLASH_WCS_HEADER_SIZE: usize = 32;
+/// Total size of the fixed-layout flash WCS package (`header + rev1 + rev2`).
+pub const FLASH_WCS_PACKAGE_SIZE: usize = FLASH_WCS_HEADER_SIZE + 2 * WCS_BYTES;
+/// Flag indicating that the `rev1` (ASIC Rev B) table is present in the flash WCS package.
+pub const FLASH_WCS_FLAG_REV1: u16 = 1 << 0;
+/// Flag indicating that the `rev2` (ASIC Rev C) table is present in the flash WCS package.
+pub const FLASH_WCS_FLAG_REV2: u16 = 1 << 1;
+/// Mask of all defined header flags.
+const FLASH_WCS_KNOWN_FLAGS: u16 = FLASH_WCS_FLAG_REV1 | FLASH_WCS_FLAG_REV2;
+/// Offset of the `rev1` table inside the flash WCS package.
+const FLASH_WCS_REV1_OFFSET: usize = FLASH_WCS_HEADER_SIZE;
+/// Offset of the `rev2` table inside the flash WCS package.
+const FLASH_WCS_REV2_OFFSET: usize = FLASH_WCS_HEADER_SIZE + WCS_BYTES;
 /// A table with fewer different words is a pattern, not a program. The value is a cautious guess, far below what 512
 /// instructions need.
 const MIN_DISTINCT_WORDS: usize = 8;
@@ -104,6 +125,100 @@ pub struct WcsSet {
     pub rev_b: WcsTable,
     /// The table for revision C.
     pub rev_c: WcsTable,
+}
+
+/// Summary of a validated flash-resident WCS microcode package at [`FLASH_WCS_OFFSET`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashWcsInfo {
+    /// Whether the `rev1` (ASIC Rev B) table is present and valid.
+    pub has_rev1: bool,
+    /// Whether the `rev2` (ASIC Rev C) table is present and valid.
+    pub has_rev2: bool,
+    /// IEEE CRC-32 of the 2048-byte `rev1` table (0 when absent).
+    pub rev1_crc32: u32,
+    /// IEEE CRC-32 of the 2048-byte `rev2` table (0 when absent).
+    pub rev2_crc32: u32,
+}
+
+/// Encodes both WCS tables into the fixed-layout flash-resident WCS package (`driver/protocol/src/flash_wcs.rs`).
+pub fn encode_flash_wcs(wcs: &WcsSet) -> [u8; FLASH_WCS_PACKAGE_SIZE] {
+    let mut pkg = [0xff_u8; FLASH_WCS_PACKAGE_SIZE];
+    let rev1 = wcs.rev_b.to_le_bytes();
+    let rev2 = wcs.rev_c.to_le_bytes();
+    let rev1_crc32 = crc32_ieee(&rev1);
+    let rev2_crc32 = crc32_ieee(&rev2);
+    let flags = FLASH_WCS_FLAG_REV1 | FLASH_WCS_FLAG_REV2;
+
+    pkg[0x00..0x08].copy_from_slice(&FLASH_WCS_MAGIC);
+    pkg[0x08..0x0a].copy_from_slice(&FLASH_WCS_VERSION.to_le_bytes());
+    pkg[0x0a..0x0c].copy_from_slice(&flags.to_le_bytes());
+    pkg[0x0c..0x10].copy_from_slice(&(FLASH_WCS_HEADER_SIZE as u32).to_le_bytes());
+    pkg[0x10..0x14].copy_from_slice(&rev1_crc32.to_le_bytes());
+    pkg[0x14..0x18].copy_from_slice(&rev2_crc32.to_le_bytes());
+    pkg[0x18..0x20].fill(0);
+    pkg[FLASH_WCS_REV1_OFFSET..FLASH_WCS_REV1_OFFSET + WCS_BYTES].copy_from_slice(&rev1);
+    pkg[FLASH_WCS_REV2_OFFSET..FLASH_WCS_REV2_OFFSET + WCS_BYTES].copy_from_slice(&rev2);
+    pkg
+}
+
+/// Parses and validates a flash-resident WCS package at [`FLASH_WCS_OFFSET`] inside a 4 MiB flash image.
+///
+/// Returns `Ok(None)` when [`FLASH_WCS_MAGIC`] is not present (e.g. a stock image with erased bytes at `0x300000`).
+///
+/// # Errors
+///
+/// - [`Error::ImageSize`] when `image` does not cover the package region;
+/// - [`Error::BadFlashWcs`] when the magic is present, but the header, CRC-32 or microcode words are invalid.
+pub fn parse_flash_wcs(image: &[u8]) -> Result<Option<FlashWcsInfo>, Error> {
+    let Some(pkg) = image.get(FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE) else {
+        return Err(Error::ImageSize { actual: image.len() });
+    };
+    if !pkg.starts_with(&FLASH_WCS_MAGIC) {
+        return Ok(None);
+    }
+    let bad = |reason: String| Error::BadFlashWcs { reason };
+    let version = read::u16_le(pkg, 0x08).ok_or_else(|| bad("truncated header".to_owned()))?;
+    if version != FLASH_WCS_VERSION {
+        return Err(bad(format!("version {version}, expected {FLASH_WCS_VERSION}")));
+    }
+    let flags = read::u16_le(pkg, 0x0a).ok_or_else(|| bad("truncated header".to_owned()))?;
+    if flags & !FLASH_WCS_KNOWN_FLAGS != 0 {
+        return Err(bad(format!("unknown flags {flags:#06x}")));
+    }
+    let header_len = read::u32_le(pkg, 0x0c).ok_or_else(|| bad("truncated header".to_owned()))?;
+    if header_len != FLASH_WCS_HEADER_SIZE as u32 {
+        return Err(bad(format!("header length {header_len}, expected {FLASH_WCS_HEADER_SIZE}")));
+    }
+    let rev1_crc32 = read::u32_le(pkg, 0x10).ok_or_else(|| bad("truncated header".to_owned()))?;
+    let rev2_crc32 = read::u32_le(pkg, 0x14).ok_or_else(|| bad("truncated header".to_owned()))?;
+    let reserved = read::array::<8>(pkg, 0x18).ok_or_else(|| bad("truncated header".to_owned()))?;
+    if reserved != [0; 8] {
+        return Err(bad("reserved header bytes are not zero".to_owned()));
+    }
+
+    let has_rev1 = flags & FLASH_WCS_FLAG_REV1 != 0;
+    let has_rev2 = flags & FLASH_WCS_FLAG_REV2 != 0;
+    if has_rev1 {
+        verify_flash_wcs_table("rev1", &pkg[FLASH_WCS_REV1_OFFSET..FLASH_WCS_REV1_OFFSET + WCS_BYTES], rev1_crc32)?;
+    }
+    if has_rev2 {
+        verify_flash_wcs_table("rev2", &pkg[FLASH_WCS_REV2_OFFSET..FLASH_WCS_REV2_OFFSET + WCS_BYTES], rev2_crc32)?;
+    }
+    Ok(Some(FlashWcsInfo { has_rev1, has_rev2, rev1_crc32, rev2_crc32 }))
+}
+
+fn verify_flash_wcs_table(label: &str, bytes: &[u8], expected_crc: u32) -> Result<(), Error> {
+    let actual_crc = crc32_ieee(bytes);
+    if actual_crc != expected_crc {
+        return Err(Error::BadFlashWcs {
+            reason: format!("{label}: CRC-32 {actual_crc:#010x}, header has {expected_crc:#010x}"),
+        });
+    }
+    let mut words = [0_u32; WCS_WORDS];
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*chunk);
+    }
+    check_words(&words).map_err(|defect| Error::BadFlashWcs { reason: format!("{label}: not microcode: {defect}") })
 }
 
 /// Returns the microcode tables of an unpacked `aap2.mem`.

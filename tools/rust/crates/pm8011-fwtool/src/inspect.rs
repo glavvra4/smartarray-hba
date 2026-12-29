@@ -2,8 +2,8 @@
 
 use pm8011_image::checksum::{ILA_REGION, ila_image_checksum8};
 use pm8011_image::{
-    BankSelector, BankState, CinfoEncoding, CodeType, Error, FirmwareImage, FlashDump, IMAGE_SIZE, InboundAtuWindow,
-    OutboundAtuWindow, PcieConfig, sha256,
+    BankSelector, BankState, CinfoEncoding, CodeType, Error, FLASH_WCS_OFFSET, FirmwareImage, FlashDump, FlashWcsInfo,
+    IMAGE_SIZE, InboundAtuWindow, OptionRomImage, OutboundAtuWindow, PcieConfig, sha256,
 };
 
 use crate::summary::{self, Summary};
@@ -60,6 +60,9 @@ fn bank_with_image(summary: &Summary<'_, '_>) -> Result<String, Error> {
     }
     lines.push(subsystem(&summary.boot_cfg.pcie));
     lines.extend(summary::boot_cfg_tables(summary));
+    if let Some(wcs) = summary.flash_wcs {
+        lines.push(format!("  Flash WCS  {}", format_flash_wcs(wcs)));
+    }
     lines.push(format!("  CPQ_LZH containers: {}", summary.containers.len()));
     Ok(lines.join("\n"))
 }
@@ -112,13 +115,17 @@ pub(crate) fn describe<'a>(bytes: &'a [u8], image: &FirmwareImage<'a>) -> String
 
     lines.push("\nOption ROM".to_owned());
     for rom in image.option_rom() {
-        let code = match rom.code_type {
-            CodeType::X86 => "x86 Legacy".to_owned(),
-            CodeType::Efi => "EFI".to_owned(),
-            CodeType::Other(code) => format!("type {code:#04x}"),
-        };
-        let (vendor, device) = (rom.vendor_id, rom.device_id);
-        lines.push(format!("  {:#08x}  {:>7} B  {vendor:04x}:{device:04x}  {code}", rom.offset, rom.length));
+        lines.push(format_option_rom_line(rom));
+    }
+
+    if let Some(wcs) = image.flash_wcs {
+        lines.push(format!("\nFlash WCS @ {FLASH_WCS_OFFSET:#08x}"));
+        if wcs.has_rev1 {
+            lines.push(format!("  rev1 (Rev B)  CRC-32 {:#010x}", wcs.rev1_crc32));
+        }
+        if wcs.has_rev2 {
+            lines.push(format!("  rev2 (Rev C)  CRC-32 {:#010x}", wcs.rev2_crc32));
+        }
     }
 
     lines.push("\ncinfo @ 0x00ea20".to_owned());
@@ -137,6 +144,102 @@ pub(crate) fn describe<'a>(bytes: &'a [u8], image: &FirmwareImage<'a>) -> String
         lines.push(format!("  {offset:#08x}  {size:>7} B  {name:<12}  meta {}", hex(&container.meta())));
     }
     lines.join("\n")
+}
+
+/// Returns the text describing a standalone PCI Option ROM file.
+pub(crate) fn describe_option_rom(bytes: &[u8], chain: &[OptionRomImage]) -> String {
+    let mut lines = vec![
+        format!("Size:    {} B (images: {})", bytes.len(), chain.len()),
+        format!("SHA-256: {}", hex(&sha256(bytes))),
+        "\nOption ROM".to_owned(),
+    ];
+    for rom in chain {
+        lines.push(format_option_rom_line(rom));
+    }
+    lines.join("\n")
+}
+
+/// Formats one Option ROM image line for `inspect` and `inspect-rom`.
+pub(crate) fn format_option_rom_line(rom: &OptionRomImage) -> String {
+    let details = format_option_rom_details(rom);
+    let (vendor, device) = (rom.vendor_id, rom.device_id);
+    format!("  {:#08x}  {:>7} B  {vendor:04x}:{device:04x}  {details}", rom.offset, rom.length)
+}
+
+/// Formats a compact one-line summary of an Option ROM chain for `verify` and `build-hba-image`.
+pub(crate) fn option_rom_summary(chain: &[OptionRomImage]) -> String {
+    chain
+        .iter()
+        .map(|rom| {
+            format!(
+                "{} ({} B, {:04x}:{:04x})",
+                format_option_rom_details(rom),
+                rom.length,
+                rom.vendor_id,
+                rom.device_id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_option_rom_details(rom: &OptionRomImage) -> String {
+    match rom.code_type {
+        CodeType::X86 => {
+            let mut parts = Vec::new();
+            if let Some(ok) = rom.checksum_ok {
+                parts.push(if ok { "checksum OK".to_owned() } else { "checksum != 0x00".to_owned() });
+            }
+            if let Some(bcv) = rom.pnp_bcv {
+                parts.push(format!("$PnP BCV {bcv:#06x}"));
+            }
+            if parts.is_empty() { "x86 Legacy".to_owned() } else { format!("x86 Legacy ({})", parts.join(", ")) }
+        }
+        CodeType::Efi => {
+            let head = match rom.efi_machine {
+                Some(machine) => format!("EFI {machine}"),
+                None => "EFI".to_owned(),
+            };
+            let mut parts = Vec::new();
+            if let Some(subsystem) = rom.efi_subsystem {
+                parts.push(format!("subsystem {}", efi_subsystem_name(subsystem)));
+            }
+            if let Some(compression) = rom.efi_compression {
+                parts.push(efi_compression_name(compression));
+            }
+            if parts.is_empty() { head } else { format!("{head} ({})", parts.join(", ")) }
+        }
+        CodeType::Other(code) => format!("type {code:#04x}"),
+    }
+}
+
+fn efi_subsystem_name(subsystem: u16) -> String {
+    match subsystem {
+        10 => "10 (Application)".to_owned(),
+        11 => "11 (Boot Service Driver)".to_owned(),
+        12 => "12 (Runtime Driver)".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn efi_compression_name(compression: u16) -> String {
+    match compression {
+        0 => "uncompressed".to_owned(),
+        1 => "compressed (EFI 1.1)".to_owned(),
+        other => format!("compression {other}"),
+    }
+}
+
+/// Formats a compact one-line summary of a validated flash-resident WCS package.
+pub(crate) fn format_flash_wcs(wcs: FlashWcsInfo) -> String {
+    let mut parts = Vec::new();
+    if wcs.has_rev1 {
+        parts.push(format!("rev1 CRC-32 {:#010x}", wcs.rev1_crc32));
+    }
+    if wcs.has_rev2 {
+        parts.push(format!("rev2 CRC-32 {:#010x}", wcs.rev2_crc32));
+    }
+    if parts.is_empty() { "no tables".to_owned() } else { parts.join(", ") }
 }
 
 fn inbound(window: &InboundAtuWindow) -> String {

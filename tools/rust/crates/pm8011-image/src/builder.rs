@@ -4,10 +4,11 @@
 //! of the ILA checksum.
 
 use crate::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
-use crate::image::ERASED;
+use crate::image::{ERASED, OPTION_ROM};
 use crate::{
-    BOOTBLOCK_SIZE, ContainerName, CpqLzhContainer, Error, FirmwareImage, IMAGE_SIZE, IlaCore, SlotLayout,
-    build_mips_park_elf, update_slot_crc, validate_ila_elf, verify_checksums,
+    BOOTBLOCK_SIZE, ContainerName, CpqLzhContainer, Error, FLASH_WCS_MAGIC, FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE,
+    FirmwareImage, FlashWcsInfo, IMAGE_SIZE, IlaCore, OPTION_ROM_MAX_SIZE, SlotLayout, build_mips_park_elf,
+    encode_flash_wcs, parse_standalone_chain, update_slot_crc, validate_ila_elf, verify_checksums,
 };
 
 /// Where the parked program of AAP2 runs: the start of the DDR2 of the stock AAP2.
@@ -49,6 +50,15 @@ pub struct ReplacedContainer {
     pub usage: SlotUsage,
 }
 
+/// Options controlling extra payload injection when building an HBA flash image.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HbaBuildOptions<'a> {
+    /// Extract the card's WCS tables from `base_image`'s `aap2.mem` and embed them at `0x300000`.
+    pub embed_wcs: bool,
+    /// Optional standalone Option ROM chain to install into `0x340000..0x37ff00`.
+    pub option_rom: Option<&'a [u8]>,
+}
+
 /// An image with programs of one's own for all three cores.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HbaImage {
@@ -56,6 +66,8 @@ pub struct HbaImage {
     pub image: Vec<u8>,
     /// The slots of `aap1.mem`, `aap2.mem` and `firmware.stp`.
     pub slots: [SlotUsage; 3],
+    /// The flash-resident WCS microcode package at `0x300000`, if present.
+    pub flash_wcs: Option<FlashWcsInfo>,
 }
 
 /// Returns a copy of the image with another boot block; the rest of its 64 KiB is erased.
@@ -144,15 +156,64 @@ pub fn replace_container(
 /// - those of [`replace_container`], [`Error::SlotOverflow`] with the name of the slot above all;
 /// - [`Error::SlotChecksum`] when a slot that stays as it is does not match its CRC-32 in the base.
 pub fn build_hba_image(base_image: &[u8], hba_elf: &[u8]) -> Result<HbaImage, Error> {
+    build_hba_image_with_options(base_image, hba_elf, HbaBuildOptions::default())
+}
+
+/// Returns a copy of the image like [`build_hba_image`], with optional flash-resident WCS embedding and Option ROM
+/// replacement.
+///
+/// # Errors
+///
+/// - those of [`build_hba_image`];
+/// - those of [`FirmwareImage::extract_wcs`] and [`Error::BadFlashWcs`] when `embed_wcs` is set;
+/// - those of [`parse_standalone_chain`] and [`Error::OptionRomTooLarge`] when `option_rom` is set.
+pub fn build_hba_image_with_options(
+    base_image: &[u8],
+    hba_elf: &[u8],
+    options: HbaBuildOptions<'_>,
+) -> Result<HbaImage, Error> {
     validate_ila_elf(hba_elf, IlaCore::Aap1)?;
+
+    if let Some(rom) = options.option_rom {
+        parse_standalone_chain(rom)?;
+        if rom.len() > OPTION_ROM_MAX_SIZE {
+            return Err(Error::OptionRomTooLarge { size: rom.len(), max: OPTION_ROM_MAX_SIZE });
+        }
+    }
+
+    let wcs_pkg = if options.embed_wcs {
+        let base_parsed = FirmwareImage::parse(base_image)?;
+        let region = &base_image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE];
+        let is_erased = region.iter().all(|byte| *byte == ERASED);
+        let is_existing_pkg = region.starts_with(&FLASH_WCS_MAGIC);
+        if !is_erased && !is_existing_pkg {
+            return Err(Error::BadFlashWcs {
+                reason: "region 0x300000..0x30101f in base image is not erased (not 0xff)".to_owned(),
+            });
+        }
+        Some(encode_flash_wcs(&base_parsed.extract_wcs()?))
+    } else {
+        None
+    };
+
     let replace = |image: &[u8], core: IlaCore, elf: &[u8]| replace_container(image, core.container(), elf, None);
     let aap1 = replace(base_image, IlaCore::Aap1, hba_elf)?;
     let aap2 = replace(&aap1.image, IlaCore::Aap2, &build_mips_park_elf(AAP2_PARK))?;
     let iop = replace(&aap2.image, IlaCore::Iop, &build_mips_park_elf(IOP_PARK))?;
-    let image = iop.image;
+    let mut image = iop.image;
+
+    if let Some(pkg) = wcs_pkg {
+        image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE].copy_from_slice(&pkg);
+    }
+    if let Some(rom) = options.option_rom {
+        write_slot(&mut image[OPTION_ROM..OPTION_ROM + OPTION_ROM_MAX_SIZE], rom);
+    }
+
+    recalculate_checksum8(&mut image)?;
     verify_checksums(&image)?;
+    let flash_wcs = FirmwareImage::parse(&image)?.flash_wcs;
     debug_assert!(image[..BOOTBLOCK_SIZE] == base_image[..BOOTBLOCK_SIZE], "no slot is in the boot block");
-    Ok(HbaImage { image, slots: [aap1.usage, aap2.usage, iop.usage] })
+    Ok(HbaImage { image, slots: [aap1.usage, aap2.usage, iop.usage], flash_wcs })
 }
 
 /// Returns the offset of the first byte after a container without a trailer that something else may own.

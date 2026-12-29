@@ -2,10 +2,13 @@
 
 use pm8011_image::checksum::recalculate_checksum8;
 use pm8011_image::{
-    Bank, BankSelector, BankState, BoardModel, Error, FIRMWARE_SLOTS, FLASH_DUMP_SIZE, FlashDump, IMAGE_SIZE,
-    replace_container, verify_slot_crc,
+    Bank, BankSelector, BankState, BoardModel, Error, FIRMWARE_SLOTS, FLASH_DUMP_SIZE, FLASH_WCS_OFFSET,
+    FLASH_WCS_PACKAGE_SIZE, FlashDump, IMAGE_SIZE, encode_flash_wcs, extract_wcs_from_aap2_elf, replace_container,
+    verify_slot_crc,
 };
 
+#[path = "common/aap2.rs"]
+mod aap2;
 mod common;
 #[path = "common/live.rs"]
 mod live;
@@ -181,4 +184,21 @@ fn a_dump_of_another_size_is_refused() {
     for actual in [0, IMAGE_SIZE, FLASH_DUMP_SIZE - 1, FLASH_DUMP_SIZE + 1] {
         assert_eq!(FlashDump::parse(&bytes[..actual]).err(), Some(Error::DumpSize { actual }));
     }
+}
+
+#[test]
+fn second_bank_exposes_flash_wcs_when_present() {
+    let first = common::synthetic_image();
+    let mut second = first.clone();
+    let wcs = extract_wcs_from_aap2_elf(&aap2::elf()).unwrap();
+    let pkg = encode_flash_wcs(&wcs);
+    second[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE].copy_from_slice(&pkg);
+    recalculate_checksum8(&mut second).unwrap();
+    let dump_bytes = live::dump(&first, &second, 2);
+    let dump = FlashDump::parse(&dump_bytes).unwrap();
+    let [BankState::Valid(b1), BankState::SecondBank(b2)] = dump.banks() else {
+        panic!("expected valid bank 1 and second-bank bank 2");
+    };
+    assert_eq!(b1.flash_wcs, None);
+    assert!(b2.flash_wcs.is_some_and(|info| info.has_rev1 && info.has_rev2));
 }

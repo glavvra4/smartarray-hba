@@ -7,17 +7,21 @@ export LC_ALL=C
 umask 022
 
 readonly FIRMWARE_TARGET=mipsel-unknown-none
+readonly UEFI_TARGET=x86_64-unknown-uefi
 # The boot block of the flash.
 readonly BOOT_MAX_BYTES=65536
+# The 16-bit Legacy BIOS Option ROM budget.
+readonly LEGACY_ROM_MAX_BYTES=16384
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$script_dir/../.." && pwd -P)
 build_dir=$repo_root/target/release-build
 
-version=0.1.0
+version=0.2.0
 out_dir=$repo_root/dist
 target_arch=x86_64
 with_firmware=1
+with_option_rom=1
 with_cli=1
 with_dkms=1
 allow_dirty=0
@@ -32,15 +36,19 @@ Builds the release artifact bundle from repository sources:
   pm8011-hba-<version>.elf, .stripped.elf    HBA firmware with and without debug symbols
   pm8011-boot-<version>.bin                  ila-boot bootloader block
   pm8011-payload-<version>.elf               pm8011-boot payload for ILA boot (ila-payload)
+  pm8011-legacy-<version>.rom                16-bit Legacy BIOS Option ROM (INT 13h, <= 16 KiB)
+  pm8011-uefi-<version>.efi                  UEFI x86_64 Boot Service Driver (PE32+)
+  pm8011-option-rom-<version>.bin            combined PCI Option ROM (Legacy + UEFI x64)
   pm8011-fwtool-<version>-linux-<arch>, pm8011-vfio-<version>-linux-<arch>
   pm8011-hba-dkms-<version>.tar.gz, pm8011-hba-dkms_<version>_all.deb
   SHA256SUMS                                 checksums of all bundle files
 
-  --version <version>     bundle version (default: 0.1.0)
+  --version <version>     bundle version (default: 0.2.0)
   --out <dir>             output directory (default: dist in repository root).
                           Existing files of the same version are replaced; any foreign file aborts the build
   --target-arch <arch>    x86_64, aarch64, or both for host CLI tools (default: x86_64)
   --skip-firmware         skip firmware build
+  --skip-option-rom       skip Legacy/UEFI PCI Option ROM build
   --skip-cli              skip host CLI tools
   --skip-dkms             skip DKMS packages
   --allow-dirty           allow building from a working tree with uncommitted changes
@@ -91,6 +99,10 @@ while (($# > 0)); do
             with_firmware=0
             shift
             ;;
+        --skip-option-rom)
+            with_option_rom=0
+            shift
+            ;;
         --skip-cli)
             with_cli=0
             shift
@@ -122,20 +134,25 @@ case $target_arch in
     both) arches=(x86_64 aarch64) ;;
     *) usage_error "invalid architecture '$target_arch': expected x86_64, aarch64, or both" ;;
 esac
-((with_firmware || with_cli || with_dkms)) || usage_error 'all bundle components are skipped; nothing to build'
+((with_firmware || with_option_rom || with_cli || with_dkms)) || usage_error 'all bundle components are skipped; nothing to build'
 
 need() {
     command -v "$1" >/dev/null || die "required tool not found: $1${2:+ ($2)}"
 }
 need git
 need sha256sum
-if ((with_firmware || with_cli)); then
+if ((with_firmware || with_option_rom || with_cli)); then
     need cargo 'rustup is required so rust-toolchain.toml selects the toolchain version'
     need rustc 'rustup is required so rust-toolchain.toml selects the toolchain version'
 fi
 if ((with_firmware)); then
     need mipsel-linux-gnu-strip 'package binutils-mipsel-linux-gnu'
     need mipsel-linux-gnu-objcopy 'package binutils-mipsel-linux-gnu'
+fi
+if ((with_option_rom)); then
+    need gcc 'C compiler for 16-bit Legacy Option ROM'
+    need make 'Legacy Option ROM build'
+    need python3 'Legacy Option ROM finalizer'
 fi
 
 # The names a set of this version may have, for every architecture.
@@ -146,6 +163,9 @@ artifacts=(
     "$stem.stripped.elf"
     "pm8011-boot-$version.bin"
     "pm8011-payload-$version.elf"
+    "pm8011-legacy-$version.rom"
+    "pm8011-uefi-$version.efi"
+    "pm8011-option-rom-$version.bin"
     "pm8011-fwtool-$version-linux-"{x86_64,aarch64}
     "pm8011-vfio-$version-linux-"{x86_64,aarch64}
     "pm8011-hba-dkms-$version.tar.gz"
@@ -310,8 +330,43 @@ build_tool() {
     install -m 0755 -- "$binary" "$stage/$name"
 }
 
+build_option_rom() {
+    local legacy_work=$work/legacy-rom uefi_bin fwtool size
+    step 'Legacy BIOS Option ROM (16-bit x86)'
+    cp -a -- "$repo_root/option-rom/legacy" "$legacy_work"
+    make -C "$legacy_work" clean >/dev/null
+    make -C "$legacy_work" all verify >&2
+    install -m 0644 -- "$legacy_work/pm8011-legacy.rom" "$stage/pm8011-legacy-$version.rom"
+    size=$(stat -c %s -- "$stage/pm8011-legacy-$version.rom")
+    ((size > 0 && size <= LEGACY_ROM_MAX_BYTES)) ||
+        die "Legacy Option ROM is $size B, expected between 1 and $LEGACY_ROM_MAX_BYTES"
+
+    step 'UEFI x86_64 Option ROM driver (pm8011-uefi)'
+    check_toolchain "$repo_root/option-rom/uefi"
+    extra_rustflags=()
+    run_cargo "$repo_root/option-rom/uefi" uefi build --target "$UEFI_TARGET"
+    uefi_bin=$build_dir/uefi/$UEFI_TARGET/release/pm8011-uefi.efi
+    [[ -f $uefi_bin ]] || die "expected UEFI binary not found: $uefi_bin"
+    install -m 0644 -- "$uefi_bin" "$stage/pm8011-uefi-$version.efi"
+
+    step 'combined PCI Option ROM (Legacy + UEFI x64)'
+    fwtool=$build_dir/tools/release/pm8011-fwtool
+    if [[ ! -x $fwtool ]]; then
+        check_toolchain "$repo_root/tools/rust"
+        run_cargo "$repo_root/tools/rust" tools build -p pm8011-fwtool
+    fi
+    "$fwtool" build-option-rom \
+        --legacy "$stage/pm8011-legacy-$version.rom" \
+        --uefi "$stage/pm8011-uefi-$version.efi" \
+        "$stage/pm8011-option-rom-$version.bin" >&2
+    "$fwtool" inspect-rom "$stage/pm8011-option-rom-$version.bin" >&2
+}
+
 if ((with_firmware)); then
     build_firmware
+fi
+if ((with_option_rom)); then
+    build_option_rom
 fi
 if ((with_cli)); then
     for arch in "${arches[@]}"; do

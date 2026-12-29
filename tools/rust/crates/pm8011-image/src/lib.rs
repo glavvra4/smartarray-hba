@@ -26,18 +26,28 @@ pub use boot_cfg::{
     BootCfg, BootCfgSlot, ByteOrder, CldKind, CldTable, InboundAtuWindow, Initstring, InitstringDefect,
     OutboundAtuWindow, PcieConfig,
 };
-pub use builder::{HbaImage, ReplacedContainer, SlotUsage, build_hba_image, patch_ila_bootblock, replace_container};
+pub use builder::{
+    HbaBuildOptions, HbaImage, ReplacedContainer, SlotUsage, build_hba_image, build_hba_image_with_options,
+    patch_ila_bootblock, replace_container,
+};
 pub use cpq::{ContainerName, CpqLzhContainer};
 pub use dump::{Bank, BankSelector, BankState, ExtractedImage, FLASH_DUMP_SIZE, FlashDump};
 pub use elf::{IlaCore, IlaElfReport, ProgramSegment, build_mips_park_elf, validate_ila_elf};
 pub use error::{ElfDefect, Error, SegmentDefect, WcsDefect};
 pub use image::{BOOTBLOCK_SIZE, CinfoEncoding, CinfoEntry, FirmwareImage, IMAGE_SIZE, SandmanHeader, SecondBankImage};
-pub use option_rom::{CodeType, OptionRomImage};
+pub use option_rom::{
+    CodeType, EfiMachine, OPTION_ROM_MAX_SIZE, OptionRomImage, build_option_rom_chain, parse_standalone_chain,
+    wrap_efi_option_rom,
+};
 pub use sha256::sha256;
 pub use slots::{
     FIRMWARE_SLOTS, SlotCrcReport, SlotLayout, SlotSpec, update_slot_crc, verify_checksums, verify_slot_crc,
 };
-pub use wcs::{AsicRevision, WCS_BYTES, WCS_WORDS, WcsSet, WcsTable, extract_wcs_from_aap2_elf};
+pub use wcs::{
+    AsicRevision, FLASH_WCS_FLAG_REV1, FLASH_WCS_FLAG_REV2, FLASH_WCS_HEADER_SIZE, FLASH_WCS_MAGIC, FLASH_WCS_OFFSET,
+    FLASH_WCS_PACKAGE_SIZE, FLASH_WCS_VERSION, FlashWcsInfo, WCS_BYTES, WCS_WORDS, WcsSet, WcsTable, encode_flash_wcs,
+    extract_wcs_from_aap2_elf, parse_flash_wcs,
+};
 
 /// The largest unpacked size a container may claim: twice the flash, well above the 1.1 MiB of the stock `firmware.stp`.
 ///

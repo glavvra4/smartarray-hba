@@ -1,6 +1,11 @@
 //! The extraction of the WCS, on a synthetic ELF file: the words of the vendor stay out of the repository.
 
-use pm8011_image::{AsicRevision, ElfDefect, Error, WcsDefect, extract_wcs_from_aap2_elf};
+use pm8011_image::checksum::{crc32_ieee, ila_image_checksum8};
+use pm8011_image::{
+    AsicRevision, ElfDefect, Error, FLASH_WCS_FLAG_REV1, FLASH_WCS_FLAG_REV2, FLASH_WCS_HEADER_SIZE, FLASH_WCS_MAGIC,
+    FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FLASH_WCS_VERSION, FlashWcsInfo, IMAGE_SIZE, WcsDefect, encode_flash_wcs,
+    extract_wcs_from_aap2_elf, parse_flash_wcs,
+};
 
 #[path = "common/aap2.rs"]
 mod aap2;
@@ -93,4 +98,56 @@ fn a_table_outside_the_data_of_a_section_is_refused() {
         elf[offset..offset + 4].copy_from_slice(&u32::to_le_bytes(value));
         assert_eq!(extract_wcs_from_aap2_elf(&elf).err(), Some(Error::BadWcsTable { revision, vma }), "{case}");
     }
+}
+
+#[test]
+fn flash_wcs_package_encodes_and_validates_byte_for_byte() {
+    let wcs = extract_wcs_from_aap2_elf(&aap2::elf()).unwrap();
+    let pkg = encode_flash_wcs(&wcs);
+    assert_eq!(pkg.len(), FLASH_WCS_PACKAGE_SIZE);
+    assert_eq!(&pkg[0x00..0x08], &FLASH_WCS_MAGIC);
+    assert_eq!(u16::from_le_bytes(pkg[0x08..0x0a].try_into().unwrap()), FLASH_WCS_VERSION);
+    assert_eq!(u16::from_le_bytes(pkg[0x0a..0x0c].try_into().unwrap()), FLASH_WCS_FLAG_REV1 | FLASH_WCS_FLAG_REV2);
+    assert_eq!(u32::from_le_bytes(pkg[0x0c..0x10].try_into().unwrap()), FLASH_WCS_HEADER_SIZE as u32);
+    let rev1_crc = crc32_ieee(&wcs.rev_b.to_le_bytes());
+    let rev2_crc = crc32_ieee(&wcs.rev_c.to_le_bytes());
+    assert_eq!(u32::from_le_bytes(pkg[0x10..0x14].try_into().unwrap()), rev1_crc);
+    assert_eq!(u32::from_le_bytes(pkg[0x14..0x18].try_into().unwrap()), rev2_crc);
+    assert_eq!(&pkg[0x18..0x20], &[0; 8]);
+    assert_eq!(&pkg[0x20..0x820], &wcs.rev_b.to_le_bytes());
+    assert_eq!(&pkg[0x820..0x1020], &wcs.rev_c.to_le_bytes());
+
+    let mut image = vec![0xff_u8; IMAGE_SIZE];
+    assert_eq!(parse_flash_wcs(&image), Ok(None));
+
+    image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE].copy_from_slice(&pkg);
+    assert_eq!(
+        parse_flash_wcs(&image),
+        Ok(Some(FlashWcsInfo { has_rev1: true, has_rev2: true, rev1_crc32: rev1_crc, rev2_crc32: rev2_crc }))
+    );
+
+    // Every corruption vector is rejected.
+    let corrupt_cases: [(&str, usize, u8); 6] = [
+        ("bad version", 0x08, 2),
+        ("unknown flag", 0x0a, 0x04),
+        ("bad header_len", 0x0c, 64),
+        ("non-zero reserved", 0x18, 1),
+        ("corrupted rev1 payload", 0x20 + 17, 0xff),
+        ("corrupted rev2 payload", 0x820 + 33, 0xff),
+    ];
+    for (case, rel, val) in corrupt_cases {
+        let mut bad = image.clone();
+        bad[FLASH_WCS_OFFSET + rel] ^= val.max(1);
+        assert!(matches!(parse_flash_wcs(&bad), Err(Error::BadFlashWcs { .. })), "{case}");
+    }
+
+    // Filler table with matching CRC is still rejected by check_words.
+    let mut filler = image;
+    filler[FLASH_WCS_OFFSET + 0x20..FLASH_WCS_OFFSET + 0x820].fill(0xff);
+    let filler_crc = crc32_ieee(&filler[FLASH_WCS_OFFSET + 0x20..FLASH_WCS_OFFSET + 0x820]);
+    filler[FLASH_WCS_OFFSET + 0x10..FLASH_WCS_OFFSET + 0x14].copy_from_slice(&filler_crc.to_le_bytes());
+    assert!(matches!(parse_flash_wcs(&filler), Err(Error::BadFlashWcs { .. })));
+
+    // Verify ila_image_checksum8 works alongside.
+    let _ = ila_image_checksum8(&filler);
 }

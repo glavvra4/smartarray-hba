@@ -2,13 +2,16 @@
 
 #![allow(clippy::unwrap_used, reason = "clippy exempts the test functions, but not their helpers")]
 
-use pm8011_image::checksum::{crc32_bzip2, ila_image_checksum8, recalculate_checksum8};
+use pm8011_image::checksum::{crc32_bzip2, crc32_ieee, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
-    ContainerName, CpqLzhContainer, ElfDefect, Error, FIRMWARE_SLOTS, FirmwareImage, HbaImage, IMAGE_SIZE,
-    ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image, build_mips_park_elf, patch_ila_bootblock,
-    replace_container, verify_checksums, verify_slot_crc,
+    CodeType, ContainerName, CpqLzhContainer, EfiMachine, ElfDefect, Error, FIRMWARE_SLOTS, FLASH_WCS_OFFSET,
+    FLASH_WCS_PACKAGE_SIZE, FirmwareImage, FlashWcsInfo, HbaBuildOptions, HbaImage, IMAGE_SIZE, OPTION_ROM_MAX_SIZE,
+    ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image, build_hba_image_with_options, build_mips_park_elf,
+    build_option_rom_chain, patch_ila_bootblock, replace_container, verify_checksums, verify_slot_crc,
 };
 
+#[path = "common/aap2.rs"]
+mod aap2;
 mod common;
 
 /// The offset of the container `HOSTINIT.TMP`; the next one is `0x6000` bytes further.
@@ -232,7 +235,8 @@ fn hba_elf(length: usize) -> Vec<u8> {
 fn an_hba_image_differs_from_the_base_in_the_slots_of_three_cores_only() {
     let base = common::synthetic_image();
     let elf = hba_elf(0x4000);
-    let HbaImage { image, slots } = build_hba_image(&base, &elf).unwrap();
+    let HbaImage { image, slots, flash_wcs } = build_hba_image(&base, &elf).unwrap();
+    assert_eq!(flash_wcs, None);
     assert_eq!(verify_checksums(&image), Ok(()));
     let ranges = slots.each_ref().map(|usage| (usage.name.as_str(), usage.offset, usage.slot_capacity));
     let expected =
@@ -289,4 +293,83 @@ fn a_container_that_cannot_be_replaced_is_named() {
     let stored = base[HOSTINIT + 0x14] ^ 1;
     base[HOSTINIT + 0x14] = stored;
     assert_eq!(replace(&base, "HOSTINIT.TMP"), Error::ContainerChecksum { stored, actual: stored ^ 1 });
+}
+
+fn sample_efi_pe_x64() -> Vec<u8> {
+    let mut pe = vec![0_u8; 512];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+    pe[0x84 + 16..0x84 + 18].copy_from_slice(&0x70_u16.to_le_bytes());
+    pe[0x98..0x9a].copy_from_slice(&0x020b_u16.to_le_bytes());
+    pe[0x98 + 0x44..0x98 + 0x46].copy_from_slice(&11_u16.to_le_bytes());
+    pe
+}
+
+#[test]
+fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
+    let aap2_elf = aap2::elf();
+    let mut base = replace_container(&common::synthetic_image(), "aap2.mem", &aap2_elf, None).unwrap().image;
+    // Put a sentinel byte at 0x37ffff (sector marker) to verify it stays untouched.
+    base[0x37_ffff] = 0x5a;
+    recalculate_checksum8(&mut base).unwrap();
+
+    let hba = hba_elf(0x2000);
+    let rom = build_option_rom_chain(None, Some(&sample_efi_pe_x64()), 0x103c, 0x323a).unwrap();
+    let built =
+        build_hba_image_with_options(&base, &hba, HbaBuildOptions { embed_wcs: true, option_rom: Some(&rom) }).unwrap();
+
+    let expected_wcs = FlashWcsInfo {
+        has_rev1: true,
+        has_rev2: true,
+        rev1_crc32: crc32_ieee(&aap2_elf[0x200..0xa00]),
+        rev2_crc32: crc32_ieee(&aap2_elf[0xa00..0x1200]),
+    };
+    assert_eq!(built.flash_wcs, Some(expected_wcs));
+    assert_eq!(verify_checksums(&built.image), Ok(()));
+    assert_eq!(built.image[0x37_ffff], 0x5a, "0x37ff00..0x380000 must stay untouched");
+    assert!(built.image[0x34_0000 + rom.len()..0x37_ff00].iter().all(|b| *b == 0xff));
+
+    let parsed = FirmwareImage::parse(&built.image).unwrap();
+    assert_eq!(parsed.flash_wcs, Some(expected_wcs));
+    assert_eq!(parsed.option_rom().len(), 1);
+    assert_eq!(parsed.option_rom()[0].code_type, CodeType::Efi);
+    assert_eq!(parsed.option_rom()[0].efi_machine, Some(EfiMachine::X64));
+
+    // Non-erased non-PM8011WC region at 0x300000 is refused when embed_wcs is true.
+    let mut occupied = base.clone();
+    occupied[FLASH_WCS_OFFSET + 100] = 0x42;
+    recalculate_checksum8(&mut occupied).unwrap();
+    assert!(matches!(
+        build_hba_image_with_options(&occupied, &hba, HbaBuildOptions { embed_wcs: true, option_rom: None }),
+        Err(Error::BadFlashWcs { .. })
+    ));
+
+    // Safe overwrite of an existing valid PM8011WC package succeeds when aap2.mem still has WCS.
+    let mut base_with_wcs = base;
+    base_with_wcs[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE]
+        .copy_from_slice(&built.image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE]);
+    recalculate_checksum8(&mut base_with_wcs).unwrap();
+    assert!(
+        build_hba_image_with_options(&base_with_wcs, &hba, HbaBuildOptions { embed_wcs: true, option_rom: None })
+            .is_ok()
+    );
+
+    // Oversized Option ROM is refused.
+    let mut big_rom = vec![0_u8; OPTION_ROM_MAX_SIZE + 256];
+    big_rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+    big_rom[0x18..0x1a].copy_from_slice(&0x1c_u16.to_le_bytes());
+    big_rom[0x1c..0x20].copy_from_slice(b"PCIR");
+    let blocks = (big_rom.len() / 512) as u16;
+    big_rom[0x2c..0x2e].copy_from_slice(&blocks.to_le_bytes());
+    big_rom[0x31] = 0x80;
+    assert!(matches!(
+        build_hba_image_with_options(
+            &base_with_wcs,
+            &hba,
+            HbaBuildOptions { embed_wcs: false, option_rom: Some(&big_rom) }
+        ),
+        Err(Error::OptionRomTooLarge { .. })
+    ));
 }

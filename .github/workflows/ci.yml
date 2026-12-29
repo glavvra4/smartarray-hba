@@ -41,24 +41,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain & MIPS binutils
+      - name: Install Rust toolchain & MIPS/UEFI targets
         run: |
           TOOLCHAIN=$(grep '^channel' firmware/rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')
           rustup toolchain install "$TOOLCHAIN" --component rust-src
           rustup default "$TOOLCHAIN"
+          rustup target add x86_64-unknown-uefi
           sudo apt-get update && sudo apt-get install -y binutils-mipsel-linux-gnu
 
-      - name: Build pm8011-fwtool and MIPS32r2 firmware
+      - name: Build pm8011-fwtool, MIPS32r2 firmware, and Legacy+UEFI Option ROMs
         run: |
           cargo build --manifest-path tools/rust/Cargo.toml --release
           make firmware
+          make option-rom
 
-      - name: Validate firmware ELF against ILA rules
+      - name: Validate firmware ELF and combined Option ROM
         run: |
           ./tools/rust/target/release/pm8011-fwtool check-elf firmware/out/pm8011-hba.stripped.elf
           BOOT_SIZE=$(stat -c '%s' firmware/out/pm8011-boot.bin)
           echo "pm8011-boot.bin: ${BOOT_SIZE} bytes"
           test "$BOOT_SIZE" -gt 0 -a "$BOOT_SIZE" -le 65536
+          ./tools/rust/target/release/pm8011-fwtool inspect-rom dist/pm8011-option-rom.bin
 
   linux-driver-and-dkms:
     name: Linux kernel module & DKMS package
@@ -76,7 +79,7 @@ jobs:
 
       - name: Build DKMS tarball & .deb
         run: |
-          make dkms VERSION=0.1.0
+          make dkms VERSION=0.2.0
           ls -la dist/
-          dpkg-deb --info dist/pm8011-hba-dkms_0.1.0_all.deb
-          dpkg-deb --contents dist/pm8011-hba-dkms_0.1.0_all.deb
+          dpkg-deb --info dist/pm8011-hba-dkms_0.2.0_all.deb
+          dpkg-deb --contents dist/pm8011-hba-dkms_0.2.0_all.deb

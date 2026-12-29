@@ -2,9 +2,11 @@
 //! the components.
 
 use pm8011_image::checksum::ila_image_checksum8;
-use pm8011_image::{BootCfg, FirmwareImage, IlaCore, SlotCrcReport, SlotLayout, validate_ila_elf, verify_slot_crc};
+use pm8011_image::{
+    BootCfg, FLASH_WCS_OFFSET, FirmwareImage, IlaCore, SlotCrcReport, SlotLayout, validate_ila_elf, verify_slot_crc,
+};
 
-use crate::summary;
+use crate::{inspect, summary};
 
 const ELF: &[u8] = b"\x7fELF";
 /// What the version of the ILA follows in its strings.
@@ -63,6 +65,10 @@ pub(crate) fn check(bytes: &[u8], image: &FirmwareImage<'_>) -> Report {
     let boot_cfg = image.boot_cfg();
     report.add("initstring", check_initstring(boot_cfg));
     report.add("CLD tables", check_cld(boot_cfg));
+    report.add("Option ROM", Ok(inspect::option_rom_summary(image.option_rom())));
+    if let Some(wcs) = image.flash_wcs {
+        report.add(&format!("Flash WCS ({FLASH_WCS_OFFSET:#08x})"), Ok(inspect::format_flash_wcs(wcs)));
+    }
 
     for container in image.containers() {
         let name = container.name().as_str();

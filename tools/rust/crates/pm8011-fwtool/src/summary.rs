@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use pm8011_image::{
-    BankState, BootCfg, ByteOrder, CldKind, CpqLzhContainer, Error, FirmwareImage, PcieConfig, SandmanHeader,
-    SecondBankImage, SlotLayout, verify_slot_crc,
+    BankState, BootCfg, ByteOrder, CldKind, CpqLzhContainer, Error, FirmwareImage, FlashWcsInfo, PcieConfig,
+    SandmanHeader, SecondBankImage, SlotLayout, verify_slot_crc,
 };
 
 /// The GSM queue the host puts its commands into.
@@ -23,6 +23,7 @@ pub(crate) struct Summary<'i, 'a> {
     pub(crate) layout: SlotLayout,
     pub(crate) option_rom: &'a [u8],
     pub(crate) containers: &'i [CpqLzhContainer<'a>],
+    pub(crate) flash_wcs: Option<FlashWcsInfo>,
 }
 
 impl<'i, 'a> Summary<'i, 'a> {
@@ -37,6 +38,7 @@ impl<'i, 'a> Summary<'i, 'a> {
             layout: SlotLayout::of_image(bytes),
             option_rom: image.option_rom_bytes(),
             containers: image.containers(),
+            flash_wcs: image.flash_wcs,
         }
     }
 
@@ -50,6 +52,7 @@ impl<'i, 'a> Summary<'i, 'a> {
             layout: SlotLayout::of_image(bytes),
             option_rom: bank.option_rom_bytes(),
             containers: bank.containers(),
+            flash_wcs: bank.flash_wcs,
         }
     }
 

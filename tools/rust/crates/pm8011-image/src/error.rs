@@ -3,7 +3,9 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{AsicRevision, BOOTBLOCK_SIZE, ContainerName, FLASH_DUMP_SIZE, IMAGE_SIZE, MAX_UNPACKED_SIZE};
+use crate::{
+    AsicRevision, BOOTBLOCK_SIZE, ContainerName, FLASH_DUMP_SIZE, FLASH_WCS_OFFSET, IMAGE_SIZE, MAX_UNPACKED_SIZE,
+};
 
 /// What makes a file no little-endian ELF32 for MIPS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +277,28 @@ pub enum Error {
     },
     /// The bank to take an image from is erased.
     ErasedBank,
+    /// The flash-resident WCS package at [`FLASH_WCS_OFFSET`] is damaged or conflicts with existing data.
+    BadFlashWcs {
+        /// Why the package is invalid.
+        reason: String,
+    },
+    /// The input is not a supported EFI PE/COFF image.
+    BadEfiImage {
+        /// Why the image is refused.
+        reason: String,
+    },
+    /// The Option ROM input does not meet the PCI Firmware Specification requirements.
+    BadOptionRomInput {
+        /// Why the input is refused.
+        reason: String,
+    },
+    /// The Option ROM image or chain exceeds the allowed size limit.
+    OptionRomTooLarge {
+        /// The length of the Option ROM in bytes.
+        size: usize,
+        /// The maximum allowed length in bytes.
+        max: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -343,6 +367,14 @@ impl fmt::Display for Error {
                 )
             }
             Self::ErasedBank => write!(f, "bank is erased"),
+            Self::BadFlashWcs { reason } => {
+                write!(f, "corrupted Flash WCS package @ {FLASH_WCS_OFFSET:#08x}: {reason}")
+            }
+            Self::BadEfiImage { reason } => write!(f, "invalid EFI PE image: {reason}"),
+            Self::BadOptionRomInput { reason } => write!(f, "invalid Option ROM input: {reason}"),
+            Self::OptionRomTooLarge { size, max } => {
+                write!(f, "Option ROM size {size} B exceeds limit of {max} B")
+            }
         }
     }
 }

@@ -24,6 +24,8 @@ pub(crate) enum ToolError {
     Bootblock { path: PathBuf, source: pm8011_image::Error },
     /// The ILA would not load the file.
     Elf { path: PathBuf, source: pm8011_image::Error },
+    /// The Option ROM or EFI input file is invalid.
+    OptionRom { path: PathBuf, source: pm8011_image::Error },
     /// The packed component does not unpack to the input: an error of the packer.
     RoundTrip { name: String },
     /// The report of the checks has failures.
@@ -53,6 +55,7 @@ impl fmt::Display for ToolError {
             Self::Component { name, source } => write!(f, "{name}: {source}"),
             Self::Bootblock { path, source } => write!(f, "{path:?}: {source}"),
             Self::Elf { path, source } => write!(f, "{path:?} cannot be loaded by ILA: {source}"),
+            Self::OptionRom { path, source } => write!(f, "{path:?}: {source}"),
             Self::RoundTrip { name } => write!(f, "{name}: packed container does not decompress back to original data"),
             Self::ChecksFailed { count } => write!(f, "checks failed: {count}"),
         }

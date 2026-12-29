@@ -1,8 +1,10 @@
 //! The map of the flash image, on a synthetic one.
 
+use pm8011_image::checksum::sum8;
 use pm8011_image::{
-    BootCfgSlot, ByteOrder, CldKind, CldTable, CodeType, Error, FirmwareImage, IMAGE_SIZE, InboundAtuWindow,
-    Initstring, InitstringDefect, MAX_UNPACKED_SIZE, OptionRomImage, OutboundAtuWindow, PcieConfig, SandmanHeader,
+    BootCfgSlot, ByteOrder, CldKind, CldTable, CodeType, EfiMachine, Error, FirmwareImage, IMAGE_SIZE,
+    InboundAtuWindow, Initstring, InitstringDefect, MAX_UNPACKED_SIZE, OPTION_ROM_MAX_SIZE, OptionRomImage,
+    OutboundAtuWindow, PcieConfig, SandmanHeader, build_option_rom_chain, parse_standalone_chain, wrap_efi_option_rom,
 };
 
 mod common;
@@ -45,10 +47,33 @@ fn every_structure_of_an_image_is_parsed() {
     assert_eq!(image.pcie(), &pcie);
     let (vendor_id, x86, efi) = (0x103c, CodeType::X86, CodeType::Efi);
     let roms = [
-        OptionRomImage { offset: 0x34_0000, length: 1024, vendor_id, device_id: 0x323a, code_type: x86 },
-        OptionRomImage { offset: 0x34_0400, length: 512, vendor_id, device_id: 0x3230, code_type: efi },
+        OptionRomImage {
+            offset: 0x34_0000,
+            length: 1024,
+            vendor_id,
+            device_id: 0x323a,
+            code_type: x86,
+            efi_machine: None,
+            efi_subsystem: None,
+            efi_compression: None,
+            checksum_ok: Some(false),
+            pnp_bcv: None,
+        },
+        OptionRomImage {
+            offset: 0x34_0400,
+            length: 512,
+            vendor_id,
+            device_id: 0x3230,
+            code_type: efi,
+            efi_machine: None,
+            efi_subsystem: None,
+            efi_compression: None,
+            checksum_ok: None,
+            pnp_bcv: None,
+        },
     ];
     assert_eq!(image.option_rom(), roms);
+    assert_eq!(image.flash_wcs, None);
     assert_eq!(image.option_rom_bytes(), &bytes[0x34_0000..0x34_0600]);
     let blobs = image.cinfo().each_ref().map(|entry| entry.unpack().unwrap());
     assert_eq!(blobs, [b"data".as_slice(), b"tail", b"PMC ILA: ILA version: 02.31\n"]);
@@ -171,4 +196,146 @@ fn an_input_of_another_size_is_refused() {
     for actual in [0, IMAGE_SIZE - 1, IMAGE_SIZE + 1] {
         assert_eq!(FirmwareImage::parse(&bytes[..actual]).err(), Some(Error::ImageSize { actual }));
     }
+}
+
+/// Builds a minimal valid PE32 / PE32+ EFI binary for Option ROM tests.
+fn sample_efi_pe(machine: u16, magic: u16, subsystem: u16, total_len: usize) -> Vec<u8> {
+    let pe_off = 0x80_usize;
+    let opt_size = 0x70_u16;
+    let min_len = pe_off + 4 + 20 + usize::from(opt_size);
+    let mut pe = vec![0_u8; total_len.max(min_len)];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+    pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe_off + 4;
+    pe[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+    pe[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
+    let opt = coff + 20;
+    pe[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+    pe[opt + 0x44..opt + 0x46].copy_from_slice(&subsystem.to_le_bytes());
+    pe
+}
+
+/// Builds a minimal Legacy x86 Option ROM with a `$PnP` header and BCV.
+fn sample_legacy_rom(blocks: u16, bcv: u16) -> Vec<u8> {
+    let mut rom = vec![0_u8; usize::from(blocks) * 512];
+    rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+    rom[2] = blocks as u8;
+    rom[0x18..0x1a].copy_from_slice(&0x20_u16.to_le_bytes());
+    rom[0x1a..0x1c].copy_from_slice(&0x40_u16.to_le_bytes());
+    rom[0x20..0x24].copy_from_slice(b"PCIR");
+    rom[0x24..0x26].copy_from_slice(&0x103c_u16.to_le_bytes());
+    rom[0x26..0x28].copy_from_slice(&0x323a_u16.to_le_bytes());
+    rom[0x2a..0x2c].copy_from_slice(&24_u16.to_le_bytes());
+    rom[0x30..0x32].copy_from_slice(&blocks.to_le_bytes());
+    rom[0x34] = 0; // x86
+    rom[0x35] = 0x80; // last image initially
+    rom[0x40..0x44].copy_from_slice(b"$PnP");
+    rom[0x40 + 0x16..0x40 + 0x18].copy_from_slice(&bcv.to_le_bytes());
+    rom
+}
+
+#[test]
+fn efi_pe_is_wrapped_into_a_pci_30_option_rom() {
+    for (machine, expected, magic, subsys) in [
+        (0x8664, EfiMachine::X64, 0x020b, 11),
+        (0x014c, EfiMachine::Ia32, 0x010b, 12),
+        (0xaa64, EfiMachine::AArch64, 0x020b, 10),
+    ] {
+        let pe = sample_efi_pe(machine, magic, subsys, 600);
+        let rom = wrap_efi_option_rom(&pe, 0x103c, 0x323a, [0x00, 0x04, 0x01]).unwrap();
+        assert_eq!(rom.len(), 1024);
+        assert_eq!(&rom[0x34..0x34 + pe.len()], pe.as_slice());
+        assert_eq!(&rom[0x1c..0x20], b"PCIR");
+        assert_eq!(&rom[0x29..0x2c], &[0x00, 0x04, 0x01]);
+        let parsed = parse_standalone_chain(&rom).unwrap();
+        assert_eq!(
+            parsed,
+            [OptionRomImage {
+                offset: 0,
+                length: 1024,
+                vendor_id: 0x103c,
+                device_id: 0x323a,
+                code_type: CodeType::Efi,
+                efi_machine: Some(expected),
+                efi_subsystem: Some(subsys),
+                efi_compression: Some(0),
+                checksum_ok: None,
+                pnp_bcv: None,
+            }]
+        );
+    }
+}
+
+#[test]
+fn malformed_or_oversized_efi_pe_is_refused() {
+    let valid = sample_efi_pe(0x8664, 0x020b, 11, 512);
+    let with = |offset: usize, patch: &[u8]| {
+        let mut pe = valid.clone();
+        pe[offset..offset + patch.len()].copy_from_slice(patch);
+        pe
+    };
+    let bad_cases = [
+        ("no MZ", with(0, b"NO")),
+        ("truncated DOS", vec![b'M', b'Z', 0]),
+        ("bad PE signature", with(0x80, b"XX\0\0")),
+        ("bad machine", with(0x84, &0x0200_u16.to_le_bytes())),
+        ("short opt header", with(0x84 + 16, &40_u16.to_le_bytes())),
+        ("bad opt magic", with(0x84 + 20, &0x9999_u16.to_le_bytes())),
+        ("non-EFI subsystem", with(0x84 + 20 + 0x44, &3_u16.to_le_bytes())),
+    ];
+    for (case, pe) in bad_cases {
+        assert!(
+            matches!(wrap_efi_option_rom(&pe, 0x103c, 0x323a, [0, 4, 1]), Err(Error::BadEfiImage { .. })),
+            "{case}"
+        );
+    }
+    let oversized = sample_efi_pe(0x8664, 0x020b, 11, OPTION_ROM_MAX_SIZE);
+    assert!(matches!(wrap_efi_option_rom(&oversized, 0x103c, 0x323a, [0, 4, 1]), Err(Error::OptionRomTooLarge { .. })));
+}
+
+#[test]
+fn option_rom_chain_combines_legacy_and_efi_and_balances_checksum() {
+    let legacy = sample_legacy_rom(2, 0x0098);
+    let pe = sample_efi_pe(0x8664, 0x020b, 11, 600);
+
+    // Chained Legacy + EFI.
+    let chain = build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x323a).unwrap();
+    assert_eq!(chain.len(), 2048);
+    assert_eq!(chain[0x35] & 0x80, 0, "Legacy is no longer the last image");
+    assert_eq!(sum8(&chain[..1024]), 0, "Legacy checksum balanced to 0");
+    let parsed = parse_standalone_chain(&chain).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].code_type, CodeType::X86);
+    assert_eq!(parsed[0].checksum_ok, Some(true));
+    assert_eq!(parsed[0].pnp_bcv, Some(0x0098));
+    assert_eq!(parsed[1].offset, 1024);
+    assert_eq!(parsed[1].code_type, CodeType::Efi);
+    assert_eq!(parsed[1].efi_machine, Some(EfiMachine::X64));
+
+    // Legacy-only sets last-image indicator and balances checksum.
+    let mut non_last = legacy.clone();
+    non_last[0x35] = 0;
+    let only_legacy = build_option_rom_chain(Some(&non_last), None, 0x103c, 0x323a).unwrap();
+    assert_eq!(only_legacy[0x35] & 0x80, 0x80);
+    assert_eq!(sum8(&only_legacy), 0);
+    assert_eq!(parse_standalone_chain(&only_legacy).unwrap().len(), 1);
+
+    // Trailing garbage is rejected by parse_standalone_chain.
+    let mut with_garbage = only_legacy;
+    with_garbage.push(0xff);
+    assert_eq!(parse_standalone_chain(&with_garbage), Err(Error::BadOptionRom { offset: 1024 }));
+
+    // Empty inputs and invalid legacy inputs are rejected.
+    assert!(matches!(build_option_rom_chain(None, None, 0x103c, 0x323a), Err(Error::BadOptionRomInput { .. })));
+    assert!(matches!(
+        build_option_rom_chain(Some(&legacy[..500]), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+    let mut efi_as_legacy = legacy;
+    efi_as_legacy[0x34] = 3;
+    assert!(matches!(
+        build_option_rom_chain(Some(&efi_as_legacy), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
 }

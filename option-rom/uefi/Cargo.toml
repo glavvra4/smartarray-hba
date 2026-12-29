@@ -1,0 +1,34 @@
+[package]
+name = "pm8011-uefi"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "pm8011_uefi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pm8011-uefi"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+pm8011-proto = { path = "../../driver/protocol" }
+
+[lints.rust]
+unreachable_pub = "deny"
+unsafe_code = "deny"
+warnings = { level = "deny", priority = -1 }
+
+[lints.clippy]
+expect_used = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

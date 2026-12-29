@@ -1,9 +1,9 @@
 //! The programs the ILA loads: the check of an ELF file and the image with `pm8011-hba`.
 
 use pm8011_image::checksum::ila_image_checksum8;
-use pm8011_image::{HbaImage, IlaCore, IlaElfReport, SlotUsage, sha256};
+use pm8011_image::{FLASH_WCS_OFFSET, HbaImage, IlaCore, IlaElfReport, OptionRomImage, SlotUsage, sha256};
 
-use crate::inspect::hex;
+use crate::inspect::{self, hex};
 
 /// Returns the text about a file that has passed the checks.
 pub(crate) fn describe_elf(report: &IlaElfReport, core: IlaCore) -> String {
@@ -30,12 +30,21 @@ pub(crate) fn describe_elf(report: &IlaElfReport, core: IlaCore) -> String {
 }
 
 /// Returns the text about an image with custom programs for all three cores.
-pub(crate) fn describe_image(HbaImage { image, slots }: &HbaImage) -> String {
+pub(crate) fn describe_image(
+    HbaImage { image, slots, flash_wcs }: &HbaImage,
+    replaced_option_rom: Option<&[OptionRomImage]>,
+) -> String {
     let mut lines = Vec::new();
     for usage in slots {
         lines.push(format!("{}: {}", usage.name, fill(usage)));
         let (offset, size, crc) = (usage.offset, usage.unpacked_len, slot_crc(usage));
         lines.push(format!("  @ {offset:#08x}, ELF {size} B, slot CRC-32 {crc}"));
+    }
+    if let Some(wcs) = flash_wcs {
+        lines.push(format!("Flash WCS: {} @ {FLASH_WCS_OFFSET:#08x}", inspect::format_flash_wcs(*wcs)));
+    }
+    if let Some(chain) = replaced_option_rom {
+        lines.push(format!("Option ROM: {}", inspect::option_rom_summary(chain)));
     }
     lines.push(format!("ILA checksum: {:#04x}", ila_image_checksum8(image)));
     lines.push(format!("SHA-256:      {}", hex(&sha256(image))));

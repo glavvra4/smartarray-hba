@@ -100,7 +100,7 @@ boot_cfg: tables
   CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
 
 Option ROM
-  0x340000     1024 B  103c:323a  x86 Legacy
+  0x340000     1024 B  103c:323a  x86 Legacy (checksum != 0x00)
   0x340400      512 B  103c:3230  EFI
 
 cinfo @ 0x00ea20
@@ -205,6 +205,7 @@ fn verify_reports_every_failed_check() {
 [OK  ] boot_cfg slot table: aap1.mem, aap2.mem, firmware.stp
 [OK  ] initstring: 4 records, keys: 0x01 0x06 0xf0
 [OK  ] CLD tables: SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+[OK  ] Option ROM: x86 Legacy (checksum != 0x00) (1024 B, 103c:323a); EFI (512 B, 103c:3230)
 [OK  ] firmware.stp: 4112 B
 [OK  ] HOSTINIT.TMP: 11 B
 [OK  ] orca.tmp: 4 B
@@ -245,6 +246,7 @@ fn verify_reports_every_failed_check() {
 [FAIL] boot_cfg slot table: slot aap1.mem entry points to 0xb82a0000, 0x10000 B, which does not match image slot
 [OK  ] initstring: 4 records, keys: 0x01 0x06 0xf0
 [OK  ] CLD tables: SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
+[OK  ] Option ROM: x86 Legacy (checksum != 0x00) (1024 B, 103c:323a); EFI (512 B, 103c:3230)
 [OK  ] firmware.stp: 4112 B
 [FAIL] HOSTINIT.TMP: unpacked data checksum is 0x91, header has 0x90
 [OK  ] orca.tmp: 4 B
@@ -861,4 +863,125 @@ fn failures_and_wrong_usage_have_their_exit_codes() {
     let (code, stdout, stderr) = fwtool(&["--help"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.starts_with("Usage:"), "{stdout}");
+}
+
+fn sample_efi_pe_x64() -> Vec<u8> {
+    let mut pe = vec![0_u8; 600];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+    pe[0x84 + 16..0x84 + 18].copy_from_slice(&0x70_u16.to_le_bytes());
+    pe[0x98..0x9a].copy_from_slice(&0x020b_u16.to_le_bytes());
+    pe[0x98 + 0x44..0x98 + 0x46].copy_from_slice(&11_u16.to_le_bytes());
+    pe
+}
+
+fn sample_legacy_rom_with_pnp() -> Vec<u8> {
+    let mut rom = vec![0_u8; 1024];
+    rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+    rom[2] = 2;
+    rom[0x18..0x1a].copy_from_slice(&0x20_u16.to_le_bytes());
+    rom[0x1a..0x1c].copy_from_slice(&0x40_u16.to_le_bytes());
+    rom[0x20..0x24].copy_from_slice(b"PCIR");
+    rom[0x24..0x26].copy_from_slice(&0x103c_u16.to_le_bytes());
+    rom[0x26..0x28].copy_from_slice(&0x323a_u16.to_le_bytes());
+    rom[0x2a..0x2c].copy_from_slice(&24_u16.to_le_bytes());
+    rom[0x30..0x32].copy_from_slice(&2_u16.to_le_bytes());
+    rom[0x34] = 0;
+    rom[0x35] = 0x80;
+    rom[0x40..0x44].copy_from_slice(b"$PnP");
+    rom[0x40 + 0x16..0x40 + 0x18].copy_from_slice(&0x0098_u16.to_le_bytes());
+    rom
+}
+
+#[test]
+fn build_option_rom_inspect_rom_and_build_hba_image_round_trip() {
+    let dir = Workdir::new("option-rom-wcs-roundtrip");
+    let legacy = dir.file("legacy.rom", &sample_legacy_rom_with_pnp());
+    let uefi = dir.file("driver.efi", &sample_efi_pe_x64());
+    let chain_path = dir.0.join("chain.rom");
+
+    let (code, stdout, stderr) = fwtool(&[
+        "build-option-rom".as_ref(),
+        "--legacy".as_ref(),
+        legacy.as_os_str(),
+        "--uefi".as_ref(),
+        uefi.as_os_str(),
+        "--vid".as_ref(),
+        "0x103c".as_ref(),
+        "--did".as_ref(),
+        "323a".as_ref(),
+        chain_path.as_os_str(),
+    ]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.contains("x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
+    assert!(stdout.contains("EFI x64 (subsystem 11 (Boot Service Driver), uncompressed)"), "{stdout}");
+
+    // Existing file is never overwritten.
+    assert_eq!(
+        fwtool(&["build-option-rom".as_ref(), "--uefi".as_ref(), uefi.as_os_str(), chain_path.as_os_str()]).0,
+        Some(1)
+    );
+
+    // inspect-rom describes the standalone chain.
+    let (code, stdout, stderr) = fwtool(&["inspect-rom".as_ref(), chain_path.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.contains("Size:    2048 B (images: 2)"), "{stdout}");
+    assert!(stdout.contains("0x000000     1024 B  103c:323a  x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
+    assert!(
+        stdout.contains("0x000400     1024 B  103c:323a  EFI x64 (subsystem 11 (Boot Service Driver), uncompressed)"),
+        "{stdout}"
+    );
+
+    // Build HBA image with both --with-wcs and --option-rom.
+    let base_bytes = replace_container(&common::synthetic_image(), "aap2.mem", &aap2::elf(), None).unwrap().image;
+    let base = dir.file("base.bin", &base_bytes);
+    let hba = dir.file("hba.elf", &build_mips_park_elf(0x8018_0000));
+    let out = dir.0.join("hba.bin");
+    let (code, stdout, stderr) = fwtool(&[
+        "build-hba-image".as_ref(),
+        base.as_os_str(),
+        hba.as_os_str(),
+        out.as_os_str(),
+        "--with-wcs".as_ref(),
+        "--option-rom".as_ref(),
+        chain_path.as_os_str(),
+    ]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.contains("Flash WCS: rev1 CRC-32 0x"), "{stdout}");
+    assert!(stdout.contains("Option ROM: x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
+    assert!(stdout.contains("EFI x64"), "{stdout}");
+
+    // verify reports Option ROM and Flash WCS (0x300000).
+    let (code, stdout, stderr) = fwtool(&["verify".as_ref(), out.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.contains("[OK  ] Option ROM: x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
+    assert!(stdout.contains("[OK  ] Flash WCS (0x300000): rev1 CRC-32 0x"), "{stdout}");
+
+    // inspect shows Flash WCS @ 0x300000 and rich Option ROM details.
+    let (code, stdout, stderr) = fwtool(&["inspect".as_ref(), out.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.contains("\nFlash WCS @ 0x300000\n"), "{stdout}");
+    assert!(stdout.contains("EFI x64 (subsystem 11 (Boot Service Driver), uncompressed)"), "{stdout}");
+
+    // Corrupted Flash WCS CRC is rejected by verify.
+    let mut bad_wcs = fs::read(&out).unwrap();
+    bad_wcs[0x30_0020] ^= 0xff;
+    recalculate_checksum8(&mut bad_wcs).unwrap();
+    let bad_path = dir.file("bad_wcs.bin", &bad_wcs);
+    let (code, _, stderr) = fwtool(&["verify".as_ref(), bad_path.as_os_str()]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("corrupted Flash WCS package @ 0x300000"), "{stderr}");
+}
+
+#[test]
+fn inspect_rom_and_build_option_rom_refuse_bad_inputs() {
+    let dir = Workdir::new("bad-option-rom");
+    let bad = dir.file("garbage.bin", b"not a rom");
+    let out = dir.0.join("out.rom");
+    assert_eq!(fwtool(&["inspect-rom".as_ref(), bad.as_os_str()]).0, Some(1));
+    assert_eq!(fwtool(&["build-option-rom".as_ref(), "--uefi".as_ref(), bad.as_os_str(), out.as_os_str()]).0, Some(1));
+    assert!(!out.exists());
+    assert_eq!(fwtool(&["build-option-rom".as_ref(), out.as_os_str()]).0, Some(2));
 }

@@ -20,8 +20,9 @@ use std::process::ExitCode;
 
 use pm8011_image::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
-    BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump, IlaCore, IlaElfReport,
-    ReplacedContainer, build_hba_image, patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
+    BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump, HbaBuildOptions, IlaCore,
+    IlaElfReport, ReplacedContainer, build_hba_image_with_options, build_option_rom_chain, parse_standalone_chain,
+    patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
 };
 
 use crate::args::{Command, USAGE};
@@ -76,6 +77,12 @@ fn run(command: &Command) -> Result<(), ToolError> {
             };
             print(&text)
         }
+        Command::InspectRom { rom } => {
+            let bytes = read(rom)?;
+            let chain = parse_standalone_chain(&bytes)
+                .map_err(|source| ToolError::OptionRom { path: rom.to_owned(), source })?;
+            print(&inspect::describe_option_rom(&bytes, &chain))
+        }
         Command::Verify { image } => {
             let bytes = read(image)?;
             let report = verify::check(&bytes, &parse(image, &bytes)?);
@@ -108,7 +115,12 @@ fn run(command: &Command) -> Result<(), ToolError> {
             let report = check_elf(elf, &read(elf)?, *core)?;
             print(&hba::describe_elf(&report, *core))
         }
-        Command::BuildHbaImage { base, elf, output } => build_hba(base, elf, output),
+        Command::BuildOptionRom { legacy, uefi, vendor_id, device_id, output } => {
+            build_option_rom(legacy.as_deref(), uefi.as_deref(), *vendor_id, *device_id, output)
+        }
+        Command::BuildHbaImage { base, elf, output, with_wcs, option_rom } => {
+            build_hba(base, elf, output, *with_wcs, option_rom.as_deref())
+        }
     }
 }
 
@@ -116,23 +128,65 @@ fn check_elf(path: &Path, bytes: &[u8], core: IlaCore) -> Result<IlaElfReport, T
     validate_ila_elf(bytes, core).map_err(|source| ToolError::Elf { path: path.to_owned(), source })
 }
 
+/// Builds a chained PCI Option ROM from an optional Legacy ROM and/or EFI PE image.
+fn build_option_rom(
+    legacy_path: Option<&Path>,
+    uefi_path: Option<&Path>,
+    vendor_id: u16,
+    device_id: u16,
+    output: &Path,
+) -> Result<(), ToolError> {
+    let legacy = legacy_path.map(read).transpose()?;
+    let uefi = uefi_path.map(read).transpose()?;
+    let rom = build_option_rom_chain(legacy.as_deref(), uefi.as_deref(), vendor_id, device_id).map_err(|source| {
+        let path = match &source {
+            Error::BadEfiImage { .. } => uefi_path.or(legacy_path).unwrap_or(output),
+            Error::BadOptionRomInput { .. } => legacy_path.or(uefi_path).unwrap_or(output),
+            _ => output,
+        };
+        ToolError::OptionRom { path: path.to_owned(), source }
+    })?;
+    let chain =
+        parse_standalone_chain(&rom).map_err(|source| ToolError::OptionRom { path: output.to_owned(), source })?;
+    write_new(output, &rom)?;
+    print(&inspect::describe_option_rom(&rom, &chain))
+}
+
 /// Writes a copy of the base image that starts the program on AAP1 and keeps the other cores asleep.
-fn build_hba(base: &Path, elf: &Path, output: &Path) -> Result<(), ToolError> {
+fn build_hba(
+    base: &Path,
+    elf: &Path,
+    output: &Path,
+    with_wcs: bool,
+    option_rom_path: Option<&Path>,
+) -> Result<(), ToolError> {
     let image = read(base)?;
     let program = read(elf)?;
+    let option_rom = option_rom_path.map(read).transpose()?;
     // The builder checks the program too; here its error gets the name of the right file.
     check_elf(elf, &program, IlaCore::Aap1)?;
-    let built = build_hba_image(&image, &program).map_err(|source| match &source {
+    let options = HbaBuildOptions { embed_wcs: with_wcs, option_rom: option_rom.as_deref() };
+    let built = build_hba_image_with_options(&image, &program, options).map_err(|source| match &source {
         Error::SlotOverflow { slot, .. } => ToolError::Component { name: slot.to_string(), source },
+        Error::BadWcsTable { .. } | Error::BadWcsContents { .. } => {
+            ToolError::Component { name: "aap2.mem".to_owned(), source }
+        }
+        Error::BadOptionRom { .. } | Error::BadOptionRomInput { .. } | Error::OptionRomTooLarge { .. }
+            if option_rom_path.is_some() =>
+        {
+            ToolError::OptionRom { path: option_rom_path.unwrap_or(base).to_owned(), source }
+        }
         _ => ToolError::Image { path: base.to_owned(), source },
     })?;
-    let report = verify::check(&built.image, &parse(output, &built.image)?);
+    let parsed = parse(output, &built.image)?;
+    let report = verify::check(&built.image, &parsed);
     if report.failures > 0 {
         print(&report.text)?;
         return Err(ToolError::ChecksFailed { count: report.failures });
     }
     write_new(output, &built.image)?;
-    print(&hba::describe_image(&built))
+    let replaced_rom = option_rom_path.map(|_| parsed.option_rom());
+    print(&hba::describe_image(&built, replaced_rom))
 }
 
 /// Writes the microcode tables of the image to the directory, both or none.

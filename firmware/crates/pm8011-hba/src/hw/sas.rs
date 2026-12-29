@@ -22,7 +22,11 @@ use pm8011_pac::sas::{
     WCS_MODE_RUN,
 };
 use pm8011_pac::spc::AsicRevision;
-use pm8011_proto::sas::{LinkRate, WCS_SIZE};
+use pm8011_proto::flash::FlashBank;
+use pm8011_proto::flash_wcs::{FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, extract_flash_wcs};
+use pm8011_proto::sas::LinkRate;
+#[cfg(feature = "embedded-wcs")]
+use pm8011_proto::sas::WCS_SIZE;
 
 use super::log;
 use super::memory::{GSM_IDENTIFY, GSM_ITCT, ListTables, NcqLogs, SasBuffers};
@@ -65,18 +69,48 @@ const DESCRIPTOR_WORDS: usize = 8;
 /// The number of the word with the tag of the command in the slot of a data descriptor.
 const DESCRIPTOR_TAG_WORD: usize = 6;
 
-/// Checks and returns the microcode as it is in the memory now.
+/// Where the microcode loaded at startup came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WcsSource {
+    /// Supplied in the ELF `.data.wcs` symbol (`--features embedded-wcs`, debugger use).
+    #[cfg(feature = "embedded-wcs")]
+    Embedded,
+    /// Read and CRC-32-verified from the active flash bank at `bank_base + FLASH_WCS_OFFSET`.
+    Flash(u32),
+}
+
+/// Checks and returns startup microcode: first from the debugger's `PM8011_WCS` (when built with `embedded-wcs`),
+/// then from the flash-resident `PM8011WC` package in the running bank.
 ///
 /// # Errors
 ///
-/// The first rule that the table breaks; [`WcsError::Empty`] in a build without a place for it.
-pub(super) fn supplied_wcs(revision: Option<AsicRevision>) -> Result<WcsImage, WcsError> {
+/// The first rule that the table breaks; [`WcsError::Empty`] when neither source supplies a valid table.
+pub(super) fn supplied_wcs(
+    revision: Option<AsicRevision>,
+    booted_bank: Option<FlashBank>,
+) -> Result<(WcsImage, WcsSource), WcsError> {
     #[cfg(feature = "embedded-wcs")]
-    // SAFETY: the pointer comes from a static. The read is volatile, so the zeros of the program are not taken for it.
-    let supplied = unsafe { (&raw const PM8011_WCS).read_volatile() };
-    #[cfg(not(feature = "embedded-wcs"))]
-    let supplied = [0; WCS_SIZE];
-    WcsImage::parse(&supplied, revision)
+    {
+        // SAFETY: the pointer comes from a static. The read is volatile, so the zeros of the program are not taken for it.
+        let supplied = unsafe { (&raw const PM8011_WCS).read_volatile() };
+        if let Ok(image) = WcsImage::parse(&supplied, revision) {
+            return Ok((image, WcsSource::Embedded));
+        }
+    }
+
+    let rev_num = match revision {
+        Some(AsicRevision::RevB) => 1u8,
+        Some(AsicRevision::RevC) => 2u8,
+        Some(AsicRevision::RevA) | None => return Err(WcsError::Revision),
+    };
+    let bank_base = booted_bank.map_or(0, FlashBank::base);
+    let flash_offset = bank_base + FLASH_WCS_OFFSET;
+    let mut pkg = [0u8; FLASH_WCS_PACKAGE_SIZE];
+    flash::read(flash_offset, &mut pkg);
+    match extract_flash_wcs(&pkg, rev_num) {
+        Ok(table) => WcsImage::parse(table, revision).map(|image| (image, WcsSource::Flash(flash_offset))),
+        Err(_) => Err(WcsError::Empty),
+    }
 }
 
 /// The SAS block and the memory in the DDR2 that it works with.

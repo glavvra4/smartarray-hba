@@ -49,6 +49,29 @@ pub fn crc32_bzip2(bytes: &[u8]) -> u32 {
     })
 }
 
+/// Returns the IEEE 802.3 CRC-32: reflected polynomial `0xedb88320`, initial value and final XOR `0xffffffff`.
+///
+/// It is the checksum used by the flash-resident WCS package (`driver/protocol/src/crc32.rs`).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    const POLYNOMIAL: u32 = 0xedb8_8320;
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut index = 0;
+        while index < table.len() {
+            let mut crc = index as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 == 0 { crc >> 1 } else { (crc >> 1) ^ POLYNOMIAL };
+                bit += 1;
+            }
+            table[index] = crc;
+            index += 1;
+        }
+        table
+    };
+    !bytes.iter().fold(u32::MAX, |state, byte| TABLE[usize::from(state.to_le_bytes()[0] ^ *byte)] ^ (state >> 8))
+}
+
 /// Returns the CRC-16/CCITT-FALSE: polynomial `0x1021`, initial value `0xffff`, no reflection.
 ///
 /// It is not the CRC-16 of the SEEPROM: the ILA checks that one (`0xbfc02140`) with the CRC-16/ARC, polynomial
@@ -62,7 +85,7 @@ pub fn crc16_ccitt(bytes: &[u8]) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMAGE_SIZE, crc16_ccitt, crc32_bzip2, ila_image_checksum8, recalculate_checksum8};
+    use super::{IMAGE_SIZE, crc16_ccitt, crc32_bzip2, crc32_ieee, ila_image_checksum8, recalculate_checksum8};
     use crate::Error;
 
     #[test]
@@ -89,6 +112,8 @@ mod tests {
     #[test]
     fn the_crcs_match_the_published_check_values() {
         assert_eq!(crc32_bzip2(b"123456789"), 0xfc89_1918);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(b""), 0);
         assert_eq!(crc16_ccitt(b"123456789"), 0x29b1);
     }
 }
