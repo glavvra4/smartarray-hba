@@ -95,11 +95,33 @@
 #define PM8011_BIOS_SQE_DIR_TO_DEV	0x0001u
 #define PM8011_BIOS_SQE_DIR_FROM_DEV	0x0002u
 
+#ifndef PM8011_ROM_VERSION
+#define PM8011_ROM_VERSION		"0.2.0"
+#endif
+
 /* CQE status codes (bits 15:1) */
 #define PM8011_BIOS_SC_OK		0u
+#define PM8011_BIOS_SC_DMA_ERROR	3u
 #define PM8011_BIOS_SC_TIMEOUT		4u
 #define PM8011_BIOS_SC_DEVICE_ERROR	6u
 #define PM8011_BIOS_SC_LINK_DOWN	7u
+#define PM8011_BIOS_SC_BUSY		8u
+
+/* Command / boot timeouts (firmware timeout strictly < host poll timeout) */
+#define PM8011_BIOS_FW_CMD_TIMEOUT_MS	10000u
+#define PM8011_BIOS_HOST_IO_TIMEOUT_MS	15000u
+#define PM8011_BIOS_BOOT_WAIT_MS	20000u
+
+_Static_assert(PM8011_BIOS_FW_CMD_TIMEOUT_MS < PM8011_BIOS_HOST_IO_TIMEOUT_MS,
+	       "firmware cmd timeout must be strictly below host poll timeout");
+
+/* BBS 1.01 DDIM return value in AX when >= 1 INT 13h IPL drive is attached */
+#define PM8011_BIOS_DDIM_IPL_INT13	0x0120u
+
+static inline uint16_t pm8011_ddim_return(uint8_t num_drives)
+{
+	return num_drives > 0u ? PM8011_BIOS_DDIM_IPL_INT13 : 0x0000u;
+}
 
 /* PHY info */
 #define PM8011_BIOS_LINK_UP		2u
@@ -189,15 +211,16 @@ _Static_assert(sizeof(struct pm8011_bios_stp_cmd) == 32, "stp_cmd size");
 _Static_assert(sizeof(struct pm8011_bios_ssp_cmd) == 32, "ssp_cmd size");
 
 /* -------------------------------------------------------------------------
- * Reserved low-memory layout (8 KiB at state_seg:0000..1FFF)
+ * Reserved low-memory layout (12 KiB at state_seg:0000..2FFF)
  *   0x0000..0x003F: ASM trampoline scratch (64 B, keeps state ptr non-NULL)
  *   0x0040..0x18AF: struct pm8011_bios_state (<= 7168 B, 64 B aligned)
- *   0x18B0..0x2000: private 16-bit/32-bit stack (> 1.8 KiB)
+ *   0x18B0..0x3000: private 16-bit/32-bit stack (~5.8 KiB, safe under iLO INT 10h)
  * ------------------------------------------------------------------------- */
 
-#define PM8011_BIOS_RESERVE_KB		8u
+#define PM8011_BIOS_RESERVE_KB		12u
+#define PM8011_BIOS_RESERVE_BYTES	(PM8011_BIOS_RESERVE_KB * 1024u)
 #define PM8011_BIOS_STATE_OFF		0x0040u
-#define PM8011_BIOS_STACK_TOP		0x2000u
+#define PM8011_BIOS_STACK_TOP		0x3000u
 #define PM8011_BIOS_AUX_SIZE		256u
 #define PM8011_BIOS_BOUNCE_SIZE		4096u
 #define PM8011_BIOS_MAX_STATE_SIZE	7168u
@@ -257,7 +280,8 @@ struct pm8011_bios_state {
 	uint8_t num_drives;
 	uint8_t last_status;
 	uint8_t cq_phase;
-	uint8_t pad[3];
+	uint8_t faulted;
+	uint8_t pad[2];
 };
 
 _Static_assert(offsetof(struct pm8011_bios_state, qdesc) % 64 == 0, "qdesc align");
@@ -267,7 +291,7 @@ _Static_assert(offsetof(struct pm8011_bios_state, aux) % 64 == 0, "aux align");
 _Static_assert(offsetof(struct pm8011_bios_state, bounce) % 64 == 0, "bounce align");
 _Static_assert(sizeof(struct pm8011_bios_state) <= PM8011_BIOS_MAX_STATE_SIZE,
 	       "pm8011_bios_state exceeds 7168 B");
-_Static_assert(PM8011_BIOS_STATE_OFF + sizeof(struct pm8011_bios_state) + 1024u <=
+_Static_assert(PM8011_BIOS_STATE_OFF + sizeof(struct pm8011_bios_state) + 4096u <=
 	       PM8011_BIOS_STACK_TOP, "insufficient private stack");
 
 /* -------------------------------------------------------------------------
@@ -317,6 +341,7 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 #define INT13_OK			0x00u
 #define INT13_ERR_INVALID_PARAM		0x01u
 #define INT13_ERR_SECTOR_NOT_FOUND	0x04u
+#define INT13_ERR_DMA_BOUNDARY		0x09u
 #define INT13_ERR_CONTROLLER		0x20u
 #define INT13_ERR_TIMEOUT		0x80u
 #define INT13_ERR_UNDEFINED		0xbbu
@@ -328,7 +353,9 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 #define BIOS_EDD_MAX_CYLS		16383u
 
 /* BDA 0x0040 offsets */
+#define BDA_EBDA_SEG			0x000eu
 #define BDA_BASE_MEM_KB			0x0013u
+#define BDA_HD_STATUS			0x0041u
 #define BDA_TIMER_TICKS			0x006cu
 #define BDA_HD_COUNT			0x0075u
 
@@ -351,6 +378,7 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 uint32_t pm8011_mmio_read32(uint32_t phys_addr);
 void pm8011_mmio_write32(uint32_t phys_addr, uint32_t val);
 
+uint8_t bios_io_in8(uint16_t port);
 uint32_t bios_io_in32(uint16_t port);
 void bios_io_out32(uint16_t port, uint32_t val);
 
@@ -380,6 +408,7 @@ void bios_scratch_write8(uint16_t off, uint8_t val);
 
 uint16_t bios_get_cs(void);
 uint16_t bios_get_int13_isr_off(void);
+uint16_t bios_get_state_seg(void);
 void bios_set_state_seg(uint16_t seg);
 
 uint8_t bios_run_on_state_stack(uint16_t state_seg, uint16_t bdf,
@@ -407,10 +436,10 @@ void pm8011_cfg_write32(const struct pm8011_bios_state *st, uint16_t off, uint32
 int pm8011_submit_sync(struct pm8011_bios_state *st,
 		       const struct pm8011_bios_sqe *sqe,
 		       struct pm8011_bios_cqe *out_cqe,
-		       uint16_t timeout_ticks);
+		       uint16_t timeout_ms);
 
-void pm8011_delay_ticks(uint16_t ticks);
-void pm8011_rom_init(uint16_t bdf);
+void pm8011_delay_ms(uint16_t ms);
+uint8_t pm8011_rom_init(uint16_t bdf);
 uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 			       uint32_t bar0, uint32_t ctmem,
 			       uint16_t bar4, uint8_t has_bar4);
@@ -419,6 +448,16 @@ void pm8011_rom_bcv(struct pm8011_bios_state *st);
 /* -------------------------------------------------------------------------
  * Disk discovery & I/O (disk.c)
  * ------------------------------------------------------------------------- */
+
+struct pm8011_scsi_sense {
+	uint8_t valid;
+	uint8_t key;
+	uint8_t asc;
+	uint8_t ascq;
+};
+
+bool pm8011_parse_scsi_sense(const uint8_t *sense, uint16_t len,
+			     struct pm8011_scsi_sense *out);
 
 bool pm8011_parse_ata_identify(const uint8_t id[512], struct pm8011_bios_disk *disk);
 bool pm8011_parse_scsi_inquiry(const uint8_t inq[36], struct pm8011_bios_disk *disk);

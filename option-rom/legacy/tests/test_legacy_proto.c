@@ -71,9 +71,11 @@ _Static_assert(PM8011_BIOS_SQE_DIR_TO_DEV == PM8011_SQE_DIR_TO_DEVICE, "DIR_TO_D
 _Static_assert(PM8011_BIOS_SQE_DIR_FROM_DEV == PM8011_SQE_DIR_FROM_DEVICE, "DIR_FROM_DEV");
 
 _Static_assert(PM8011_BIOS_SC_OK == PM8011_SC_OK, "SC_OK");
+_Static_assert(PM8011_BIOS_SC_DMA_ERROR == PM8011_SC_DMA_ERROR, "SC_DMA_ERROR");
 _Static_assert(PM8011_BIOS_SC_TIMEOUT == PM8011_SC_TIMEOUT, "SC_TIMEOUT");
 _Static_assert(PM8011_BIOS_SC_DEVICE_ERROR == PM8011_SC_DEVICE_ERROR, "SC_DEVICE_ERROR");
 _Static_assert(PM8011_BIOS_SC_LINK_DOWN == PM8011_SC_LINK_DOWN, "SC_LINK_DOWN");
+_Static_assert(PM8011_BIOS_SC_BUSY == PM8011_SC_BUSY, "SC_BUSY");
 
 _Static_assert(PM8011_BIOS_LINK_UP == PM8011_LINK_UP, "LINK_UP");
 _Static_assert(PM8011_BIOS_PROTO_NONE == PM8011_PHY_PROTO_NONE, "PROTO_NONE");
@@ -157,12 +159,34 @@ struct mock_hw {
 	uint32_t doorbell;
 	uint32_t intr_mask;
 	struct pm8011_cfg_table cfg;
+	uint16_t bda_ebda_seg;
 	uint16_t bda_mem_kb;
+	uint8_t bda_hd_status;
 	uint8_t bda_hd_count;
 	uint32_t bda_ticks;
+	bool bda_frozen;
+	bool port61_toggle;
+	uint8_t port61_val;
+	unsigned int port61_reads;
 	uint16_t ivt_off[256];
 	uint16_t ivt_seg[256];
 	uint16_t state_seg;
+	bool state_seg_readonly;
+	bool bar4_broken;
+	bool empty_hba;
+	bool slow_hdd_mode;
+	bool puis_mode;
+	bool drop_completions;
+	uint32_t inject_residual;
+	uint32_t inject_stp_detail;
+	unsigned int inject_sas_ua_io;
+	unsigned int inject_sas_busy_io;
+	unsigned int phy_polls;
+	unsigned int tur_calls;
+	unsigned int start_stop_calls;
+	unsigned int booting_reads_left;
+	unsigned int soft_reset_count;
+	unsigned int post_q_writes;
 	uint8_t scratch[64];
 	char console[1024];
 	size_t console_len;
@@ -195,7 +219,9 @@ static void mock_reset(void)
 	hw.cfg.max_queues = 4;
 	hw.cfg.max_queue_depth = 64;
 	hw.cfg.max_phys = 8;
+	hw.bda_ebda_seg = 0x9fc0u; /* 639 KiB */
 	hw.bda_mem_kb = 639;
+	hw.bda_hd_status = 0;
 	hw.bda_hd_count = 1;
 	hw.ivt_off[0x13] = 0x1234;
 	hw.ivt_seg[0x13] = 0xf000;
@@ -260,30 +286,43 @@ static void mock_complete_sqe(struct pm8011_bios_state *st,
 	memset(cqe, 0, sizeof(*cqe));
 	cqe->tag = sqe->tag;
 	cqe->sq_head = hw.fw_sq_head;
+	cqe->residual = hw.inject_residual;
 
 	if (sqe->opcode == PM8011_OP_PHY_INFO) {
 		struct pm8011_bios_phy_entry *tbl =
 			(struct pm8011_bios_phy_entry *)st->bounce;
 
+		hw.phy_polls++;
 		memset(tbl, 0, 8 * sizeof(*tbl));
 		for (unsigned int i = 0; i < 8; i++) {
 			tbl[i].phy_id = (uint8_t)i;
+			tbl[i].link_state = PM8011_LINK_DOWN;
 			tbl[i].itct_handle = PM8011_NO_HANDLE;
 		}
-		/* PHY 0: SATA 512B disk, handle 8 */
-		tbl[0].link_state = PM8011_LINK_UP;
-		tbl[0].protocol = PM8011_PHY_PROTO_SATA;
-		tbl[0].itct_handle = 8;
-		/* PHY 2: SAS 4Kn disk, handle 10 */
-		tbl[2].link_state = PM8011_LINK_UP;
-		tbl[2].protocol = PM8011_PHY_PROTO_SAS_SSP;
-		tbl[2].itct_handle = 10;
+		if (!hw.empty_hba) {
+			/* PHY 0: SATA 512B disk, handle 8 */
+			tbl[0].link_state = PM8011_LINK_UP;
+			tbl[0].protocol = PM8011_PHY_PROTO_SATA;
+			tbl[0].itct_handle = 8;
+			/* PHY 2: SAS 4Kn disk, handle 10 (delayed in slow_hdd_mode) */
+			if (!hw.slow_hdd_mode || hw.phy_polls >= 6u) {
+				tbl[2].link_state = PM8011_LINK_UP;
+				tbl[2].protocol = PM8011_PHY_PROTO_SAS_SSP;
+				tbl[2].itct_handle = 10;
+			} else if (hw.phy_polls >= 2u) {
+				/* Transitional: Up with NO_HANDLE awaiting IDENTIFY */
+				tbl[2].link_state = PM8011_LINK_UP;
+				tbl[2].protocol = PM8011_PHY_PROTO_SAS_SSP;
+				tbl[2].itct_handle = PM8011_NO_HANDLE;
+			}
+		}
 	} else if (sqe->opcode == PM8011_OP_STP_EXEC) {
 		const struct pm8011_bios_stp_cmd *stp =
 			(const struct pm8011_bios_stp_cmd *)sqe->cmd;
 		uint8_t ata_cmd = stp->fis[2];
 
 		assert(sqe->target_id == 8);
+		cqe->detail = hw.inject_stp_detail != 0u ? hw.inject_stp_detail : 0x00140050u;
 		if (ata_cmd == 0xec) {
 			make_sata_identify_buf(st->bounce, "MOCK-SATA-512",
 					       MOCK_DISK_SECTORS_512, true, 512u);
@@ -311,9 +350,44 @@ static void mock_complete_sqe(struct pm8011_bios_state *st,
 
 		assert(sqe->target_id == 10);
 		if (op == 0x00) {
-			/* TUR OK */
+			hw.tur_calls++;
+			if (hw.puis_mode && hw.tur_calls == 1u) {
+				/* Fixed sense 02/04/02 PUIS -> triggers START STOP UNIT */
+				memset(st->aux, 0, 18);
+				st->aux[0] = 0x70;
+				st->aux[2] = 0x02;
+				st->aux[12] = 0x04;
+				st->aux[13] = 0x02;
+				sc = PM8011_SC_DEVICE_ERROR;
+				cqe->detail = 0x02u | (18u << 8) | (2u << 16);
+			} else if (hw.puis_mode && hw.tur_calls == 2u) {
+				/* Descriptor sense 02/04/01 Becoming Ready */
+				memset(st->aux, 0, 8);
+				st->aux[0] = 0x72;
+				st->aux[1] = 0x02;
+				st->aux[2] = 0x04;
+				st->aux[3] = 0x01;
+				sc = PM8011_SC_DEVICE_ERROR;
+				cqe->detail = 0x02u | (8u << 8) | (2u << 16);
+			} else if (hw.puis_mode && hw.tur_calls == 3u) {
+				/* SCSI BUSY (0x08) */
+				sc = PM8011_SC_DEVICE_ERROR;
+				cqe->detail = 0x08u;
+			} else if (hw.puis_mode && hw.tur_calls == 4u) {
+				/* Firmware SC_BUSY */
+				sc = PM8011_SC_BUSY;
+			}
+		} else if (op == 0x1b) {
+			/* START STOP UNIT (1B 00 00 00 01 00) */
+			assert(ssp->cdb[1] == 0 && ssp->cdb[2] == 0 &&
+			       ssp->cdb[3] == 0 && ssp->cdb[4] == 1 && ssp->cdb[5] == 0);
+			hw.start_stop_calls++;
 		} else if (op == 0x12) {
 			make_scsi_inquiry_buf(st->bounce, 0x00, "MOCKSAS", "DRIVE-4KN");
+			if (hw.puis_mode) {
+				/* Short INQUIRY (residual 4) must still succeed */
+				cqe->residual = 4u;
+			}
 		} else if (op == 0x25) {
 			uint32_t last = MOCK_DISK_SECTORS_4K - 1u;
 			uint32_t blen = 4096u;
@@ -326,17 +400,30 @@ static void mock_complete_sqe(struct pm8011_bios_state *st,
 			st->bounce[6] = (uint8_t)(blen >> 8);
 			st->bounce[7] = (uint8_t)(blen);
 		} else if (op == 0x28 || op == 0x2a) {
-			uint32_t lba = ((uint32_t)ssp->cdb[2] << 24) |
-				       ((uint32_t)ssp->cdb[3] << 16) |
-				       ((uint32_t)ssp->cdb[4] << 8) |
-				       (uint32_t)ssp->cdb[5];
-			uint16_t cnt = (uint16_t)(((uint16_t)ssp->cdb[7] << 8) | ssp->cdb[8]);
-			assert(lba + cnt <= MOCK_DISK_SECTORS_4K);
-			assert(sqe->data_len == (uint32_t)cnt * 4096u);
-			if (op == 0x28)
-				memcpy(st->bounce, mock_sas_media + (size_t)lba * 4096u, sqe->data_len);
-			else
-				memcpy(mock_sas_media + (size_t)lba * 4096u, st->bounce, sqe->data_len);
+			if (hw.inject_sas_ua_io > 0u) {
+				hw.inject_sas_ua_io--;
+				memset(st->aux, 0, 18);
+				st->aux[0] = 0x70;
+				st->aux[2] = 0x06; /* Unit Attention */
+				sc = PM8011_SC_DEVICE_ERROR;
+				cqe->detail = 0x02u | (18u << 8) | (2u << 16);
+			} else if (hw.inject_sas_busy_io > 0u) {
+				hw.inject_sas_busy_io--;
+				sc = PM8011_SC_DEVICE_ERROR;
+				cqe->detail = 0x08u; /* SCSI BUSY */
+			} else {
+				uint32_t lba = ((uint32_t)ssp->cdb[2] << 24) |
+					       ((uint32_t)ssp->cdb[3] << 16) |
+					       ((uint32_t)ssp->cdb[4] << 8) |
+					       (uint32_t)ssp->cdb[5];
+				uint16_t cnt = (uint16_t)(((uint16_t)ssp->cdb[7] << 8) | ssp->cdb[8]);
+				assert(lba + cnt <= MOCK_DISK_SECTORS_4K);
+				assert(sqe->data_len == (uint32_t)cnt * 4096u);
+				if (op == 0x28)
+					memcpy(st->bounce, mock_sas_media + (size_t)lba * 4096u, sqe->data_len);
+				else
+					memcpy(mock_sas_media + (size_t)lba * 4096u, st->bounce, sqe->data_len);
+			}
 		} else {
 			sc = PM8011_SC_INVALID_PARAM;
 		}
@@ -354,6 +441,7 @@ static void mock_reg_write(uint16_t off, uint32_t val)
 		hw.intr_mask = val;
 	} else if (off == PM8011_REG_INBOUND_DOORBELL) {
 		if (val & PM8011_DB_SOFT_RESET) {
+			hw.soft_reset_count++;
 			hw.running = false;
 			hw.scratchpad = PM8011_FW_STATE_READY;
 			hw.fw_sq_head = 0;
@@ -366,6 +454,7 @@ static void mock_reg_write(uint16_t off, uint32_t val)
 			assert(hw.cfg.num_queues == 1);
 			assert(hw.cfg.queue_depth == PM8011_MIN_QUEUE_DEPTH);
 			assert(hw.cfg.host_page_size == 4096);
+			assert(hw.cfg.cmd_timeout_ms == PM8011_BIOS_FW_CMD_TIMEOUT_MS);
 			assert((hw.cfg.queue_desc_addr & 63u) == 0);
 			hw.running = true;
 			hw.scratchpad = PM8011_FW_STATE_RUNNING;
@@ -374,6 +463,9 @@ static void mock_reg_write(uint16_t off, uint32_t val)
 	} else if (off == PM8011_REG_INBOUND_POST_Q) {
 		uint16_t new_tail = (uint16_t)(val & 0xffffu);
 
+		hw.post_q_writes++;
+		if (hw.drop_completions)
+			return;
 		assert(hw.running && hw.active_state != NULL);
 		while (hw.fw_sq_head != new_tail) {
 			struct pm8011_bios_sqe sqe = hw.active_state->sq[hw.fw_sq_head];
@@ -390,7 +482,12 @@ static uint32_t mock_reg_read(uint16_t off)
 	switch (off) {
 	case PM8011_REG_INBOUND_DOORBELL: return hw.doorbell;
 	case PM8011_REG_OUTBOUND_INTR_MASK: return hw.intr_mask;
-	case PM8011_REG_SCRATCHPAD: return hw.scratchpad;
+	case PM8011_REG_SCRATCHPAD:
+		if (hw.booting_reads_left > 0u) {
+			hw.booting_reads_left--;
+			return PM8011_FW_STATE_BOOTING;
+		}
+		return hw.scratchpad;
 	case PM8011_REG_CTCFG_OFFSET: return hw.ctcfg;
 	case PM8011_REG_CTMEM_OFFSET: return hw.ctmem;
 	default: return 0;
@@ -425,9 +522,20 @@ void pm8011_mmio_write32(uint32_t phys_addr, uint32_t val)
 	mock_reg_write((uint16_t)off, val);
 }
 
+uint8_t bios_io_in8(uint16_t port)
+{
+	assert(port == 0x61u);
+	hw.port61_reads++;
+	if (hw.port61_toggle)
+		hw.port61_val ^= 0x10u;
+	return hw.port61_val;
+}
+
 uint32_t bios_io_in32(uint16_t port)
 {
 	assert(port >= MOCK_BAR4_BASE && port < MOCK_BAR4_BASE + 0x100u);
+	if (hw.bar4_broken)
+		return 0xffffffffu;
 	return mock_reg_read((uint16_t)(port - MOCK_BAR4_BASE));
 }
 
@@ -477,6 +585,8 @@ void bios_copy_from_far(void *dst, uint16_t src_seg, uint16_t src_off, uint16_t 
 {
 	uint32_t lin = ((uint32_t)src_seg << 4) + src_off;
 
+	/* Catch any 16-bit 64 KiB segment-wrap bug immediately */
+	assert((uint32_t)src_off + len <= 0x10000u);
 	assert(lin + len <= MOCK_RAM_SIZE);
 	memcpy(dst, mock_ram + lin, len);
 }
@@ -485,26 +595,43 @@ void bios_copy_to_far(uint16_t dst_seg, uint16_t dst_off, const void *src, uint1
 {
 	uint32_t lin = ((uint32_t)dst_seg << 4) + dst_off;
 
+	/* Catch any 16-bit 64 KiB segment-wrap bug immediately */
+	assert((uint32_t)dst_off + len <= 0x10000u);
 	assert(lin + len <= MOCK_RAM_SIZE);
 	memcpy(mock_ram + lin, src, len);
 }
 
 uint8_t bios_bda_read8(uint16_t off)
 {
-	assert(off == BDA_HD_COUNT);
-	return hw.bda_hd_count;
+	if (off == BDA_HD_COUNT)
+		return hw.bda_hd_count;
+	if (off == BDA_HD_STATUS)
+		return hw.bda_hd_status;
+	assert(false);
+	return 0;
 }
 
 void bios_bda_write8(uint16_t off, uint8_t val)
 {
-	assert(off == BDA_HD_COUNT);
-	hw.bda_hd_count = val;
+	if (off == BDA_HD_COUNT) {
+		hw.bda_hd_count = val;
+		return;
+	}
+	if (off == BDA_HD_STATUS) {
+		hw.bda_hd_status = val;
+		return;
+	}
+	assert(false);
 }
 
 uint16_t bios_bda_read16(uint16_t off)
 {
-	assert(off == BDA_BASE_MEM_KB);
-	return hw.bda_mem_kb;
+	if (off == BDA_BASE_MEM_KB)
+		return hw.bda_mem_kb;
+	if (off == BDA_EBDA_SEG)
+		return hw.bda_ebda_seg;
+	assert(false);
+	return 0;
 }
 
 void bios_bda_write16(uint16_t off, uint16_t val)
@@ -515,6 +642,8 @@ void bios_bda_write16(uint16_t off, uint16_t val)
 
 uint32_t bios_bda_ticks32(void)
 {
+	if (hw.bda_frozen)
+		return hw.bda_ticks;
 	return ++hw.bda_ticks;
 }
 
@@ -544,7 +673,12 @@ void bios_scratch_write8(uint16_t off, uint8_t val)
 
 uint16_t bios_get_cs(void) { return 0xc800u; }
 uint16_t bios_get_int13_isr_off(void) { return 0x0240u; }
-void bios_set_state_seg(uint16_t seg) { hw.state_seg = seg; }
+uint16_t bios_get_state_seg(void) { return hw.state_seg; }
+void bios_set_state_seg(uint16_t seg)
+{
+	if (!hw.state_seg_readonly)
+		hw.state_seg = seg;
+}
 
 uint8_t bios_run_on_state_stack(uint16_t state_seg, uint16_t bdf,
 				uint32_t bar0, uint32_t ctmem,
@@ -671,16 +805,26 @@ static void test_fis_and_cdb_builders(void)
 	pm8011_build_scsi_rw_cdb(cdb, &cdb_len, true, 0x0000000512345678ULL, 2);
 	assert(cdb_len == 16 && cdb[0] == 0x8a);
 	assert(cdb[5] == 0x05 && cdb[6] == 0x12 && cdb[9] == 0x78 && cdb[13] == 2);
+
+	/* 2 TiB boundary: lba + count > 0xFFFFFFFF MUST use READ/WRITE(16) */
+	pm8011_build_scsi_rw_cdb(cdb, &cdb_len, false, 0xfffffffeULL, 2);
+	assert(cdb_len == 16 && cdb[0] == 0x88);
+	pm8011_build_scsi_rw_cdb(cdb, &cdb_len, true, 0xfffffffdULL, 2);
+	assert(cdb_len == 10 && cdb[0] == 0x2a);
 }
 
 static void test_stock_firmware_fast_bail(void)
 {
+	uint8_t drives;
+
 	mock_reset();
 	/* Stock HPE Smart Array scratchpad */
 	hw.scratchpad = 0xffff0000u;
 	memcpy(hw.cfg.signature, "CISS\0\0\0\0", 8);
 
-	pm8011_rom_init(0x0100u);
+	drives = pm8011_rom_init(0x0100u);
+	assert(drives == 0u);
+	assert(pm8011_ddim_return(drives) == 0x0000u);
 
 	/* Zero memory reserved, zero register writes, g_state_seg stays 0 */
 	assert(hw.bda_mem_kb == 639);
@@ -707,7 +851,9 @@ static void test_full_init_bcv_and_int13(void)
 		mock_sas_media[i] = (uint8_t)((i * 73u + 5u) & 0xffu);
 
 	/* 1. POST init */
-	pm8011_rom_init(0x0100u);
+	uint8_t drives = pm8011_rom_init(0x0100u);
+	assert(drives == 2u);
+	assert(pm8011_ddim_return(drives) == 0x0120u);
 	assert(hw.bda_mem_kb == 639 - PM8011_BIOS_RESERVE_KB);
 	assert(hw.state_seg == hw.bda_mem_kb * 64u);
 	st = hw.active_state;
@@ -715,7 +861,7 @@ static void test_full_init_bcv_and_int13(void)
 	assert(st->num_drives == 2);
 	assert(st->disks[0].protocol == PM8011_PHY_PROTO_SATA && st->disks[0].itct_handle == 8);
 	assert(st->disks[1].protocol == PM8011_PHY_PROTO_SAS_SSP && st->disks[1].itct_handle == 10);
-	assert(strstr(hw.console, "PM8011 Open HBA BIOS v0.2.0 - 2 drive(s) found") != NULL);
+	assert(strstr(hw.console, "PM8011 Open HBA BIOS v" PM8011_ROM_VERSION " - 2 drive(s) found") != NULL);
 	assert(strstr(hw.console, "MOCK-SATA-512") != NULL);
 	assert(strstr(hw.console, "MOCKSAS DRIVE-4KN") != NULL);
 
@@ -750,12 +896,14 @@ static void test_full_init_bcv_and_int13(void)
 	assert((r.flags & 1u) == 0 && (r.ax >> 8) == 0x03u);
 	assert((((uint32_t)r.cx << 16) | r.dx) == MOCK_DISK_SECTORS_512);
 
-	/* 6. INT 13h AH=41h Check Extensions Present */
+	/* 6. INT 13h AH=41h Check Extensions Present (EDD 1.1/2.0 = 0x21) */
 	memset(&r, 0, sizeof(r));
 	r.ax = 0x4100u; r.bx = 0x55aau; r.dx = 0x0081u; r.flags = 1u;
+	hw.bda_hd_status = 0xeeu;
 	int13_dispatch(st, &r);
-	assert((r.flags & 1u) == 0 && (r.ax >> 8) == 0x30u);
+	assert((r.flags & 1u) == 0 && (r.ax >> 8) == 0x21u);
 	assert(r.bx == 0xaa55u && r.cx == 0x0001u);
+	assert(hw.bda_hd_status == INT13_OK);
 
 	/* 7. INT 13h AH=02h CHS Read (3 sectors at C=0, H=0, S=2 -> LBA 1) */
 	memset(&r, 0, sizeof(r));
@@ -832,33 +980,221 @@ static void test_full_init_bcv_and_int13(void)
 	assert(edd.total_sectors == MOCK_DISK_SECTORS_4K);
 	assert(edd.bytes_per_sector == 4096u);
 
-	/* 12. Out-of-range LBA sets CF=1, AH=0x04, and AH=01h reports 0x04 */
+	/* 12. Out-of-range LBA sets CF=1, AH=0x04, updates BDA[0x40:0x41], and AH=01h reports 0x04 */
 	dap.size = 16; dap.count = 1; dap.buf_seg = 0x4200u; dap.buf_off = 0; dap.lba = 9999;
 	memcpy(mock_ram + 0x10000u, &dap, sizeof(dap));
 	memset(&r, 0, sizeof(r));
 	r.ax = 0x4200u; r.dx = 0x0081u; r.ds = 0x1000u; r.si = 0x0000u;
 	int13_dispatch(st, &r);
 	assert((r.flags & 1u) == 1u && (r.ax >> 8) == INT13_ERR_SECTOR_NOT_FOUND);
+	assert(hw.bda_hd_status == INT13_ERR_SECTOR_NOT_FOUND);
 
 	memset(&r, 0, sizeof(r));
 	r.ax = 0x0100u; r.dx = 0x0081u;
 	int13_dispatch(st, &r);
 	assert((r.flags & 1u) == 1u && (r.ax >> 8) == INT13_ERR_SECTOR_NOT_FOUND);
+	assert(hw.bda_hd_status == INT13_ERR_SECTOR_NOT_FOUND);
 
 	/* Confirm BAR4 I/O handled 100% of INT 13h I/O with ZERO MMIO writes! */
 	assert(hw.mmio_writes == mmio_before_io);
 }
 
+static void test_segment_wrap_and_memory_bounds(void)
+{
+	struct pm8011_bios_state *st;
+	struct bios_regs r;
+	struct edd_dap dap;
+	uint8_t pattern[12 * 512];
+
+	mock_reset();
+	for (size_t i = 0; i < sizeof(pattern); i++)
+		pattern[i] = (uint8_t)((i * 29u + 3u) & 0xffu);
+	memcpy(mock_sata_media + 2u * 512u, pattern, sizeof(pattern));
+
+	assert(pm8011_rom_init(0x0100u) == 2u);
+	st = hw.active_state;
+	pm8011_rom_bcv(st);
+
+	/* 1. Buffer at 0x3000:0xF800 (linear 0x3F800..0x41000) crosses 64 KiB boundary! */
+	memset(&dap, 0, sizeof(dap));
+	dap.size = 16; dap.count = 12; dap.buf_seg = 0x3000u; dap.buf_off = 0xf800u; dap.lba = 2;
+	memcpy(mock_ram + 0x10000u, &dap, sizeof(dap));
+	memset(&r, 0, sizeof(r));
+	r.ax = 0x4200u; r.dx = 0x0081u; r.ds = 0x1000u; r.si = 0x0000u;
+	int13_dispatch(st, &r);
+	assert((r.flags & 1u) == 0 && (r.ax >> 8) == INT13_OK);
+	assert(hw.bda_hd_status == INT13_OK);
+	assert(memcmp(mock_ram + 0x3f800u, pattern, sizeof(pattern)) == 0);
+
+	/* 2. Buffer extending past 0xA0000 must be rejected with INT13_ERR_DMA_BOUNDARY */
+	dap.buf_seg = 0x9f80u; dap.buf_off = 0x0000u; dap.count = 8; dap.lba = 0;
+	memcpy(mock_ram + 0x10000u, &dap, sizeof(dap));
+	memset(&r, 0, sizeof(r));
+	r.ax = 0x4200u; r.dx = 0x0081u; r.ds = 0x1000u; r.si = 0x0000u;
+	int13_dispatch(st, &r);
+	assert((r.flags & 1u) == 1u && (r.ax >> 8) == INT13_ERR_DMA_BOUNDARY);
+	assert(hw.bda_hd_status == INT13_ERR_DMA_BOUNDARY);
+
+	/* 3. Buffer overlapping our reserved 12 KiB state/stack block must be rejected */
+	dap.buf_seg = st->state_seg; dap.buf_off = 0x0000u; dap.count = 1; dap.lba = 0;
+	memcpy(mock_ram + 0x10000u, &dap, sizeof(dap));
+	memset(&r, 0, sizeof(r));
+	r.ax = 0x4200u; r.dx = 0x0081u; r.ds = 0x1000u; r.si = 0x0000u;
+	int13_dispatch(st, &r);
+	assert((r.flags & 1u) == 1u && (r.ax >> 8) == INT13_ERR_DMA_BOUNDARY);
+	assert(hw.bda_hd_status == INT13_ERR_DMA_BOUNDARY);
+}
+
+static void test_ebda_multictrl_bar4_fallback_and_zero_drives(void)
+{
+	uint8_t drives;
+
+	/* 1. EBDA below BDA_BASE_MEM_KB: clamp reservation below EBDA (0x9E00 = 632 KiB -> 620 KiB) */
+	mock_reset();
+	hw.bda_mem_kb = 639u;
+	hw.bda_ebda_seg = 0x9e00u; /* 632 KiB */
+	drives = pm8011_rom_init(0x0100u);
+	assert(drives == 2u);
+	assert(hw.bda_mem_kb == 632u - PM8011_BIOS_RESERVE_KB);
+	assert(hw.state_seg == (uint16_t)(hw.bda_mem_kb * 64u));
+
+	/* 2. Multi-controller guard: second controller skipped cleanly without leaking BDA RAM */
+	uint16_t saved_mem = hw.bda_mem_kb;
+	uint16_t saved_seg = hw.state_seg;
+	assert(pm8011_rom_init(0x0200u) == 0u);
+	assert(hw.bda_mem_kb == saved_mem);
+	assert(hw.state_seg == saved_seg);
+	assert(strstr(hw.console, "extra controller skipped") != NULL);
+
+	/* 3. Write-protected shadow RAM (g_state_seg write doesn't stick): clean restore & 0 */
+	mock_reset();
+	hw.pci_cmd = 0x0000u;
+	hw.state_seg_readonly = true;
+	assert(pm8011_rom_init(0x0100u) == 0u);
+	assert(hw.bda_mem_kb == 639u);
+	assert(hw.pci_cmd == 0x0000u);
+
+	/* 4. BAR4 returns 0xFFFFFFFF -> falls back to BAR0 MMIO and succeeds */
+	mock_reset();
+	hw.bar4_broken = true;
+	drives = pm8011_rom_init(0x0100u);
+	assert(drives == 2u);
+	assert(hw.active_state->has_bar4 == 0u);
+	assert(hw.mmio_writes > 0u);
+
+	/* 5. Empty HBA (0 drives): exits promptly, releases BDA reservation & restores orig_cmd */
+	mock_reset();
+	hw.pci_cmd = 0x0000u;
+	hw.empty_hba = true;
+	drives = pm8011_rom_init(0x0100u);
+	assert(drives == 0u);
+	assert(pm8011_ddim_return(drives) == 0x0000u);
+	assert(hw.bda_mem_kb == 639u);
+	assert(hw.state_seg == 0u);
+	assert(hw.pci_cmd == 0x0000u);
+	assert(hw.phy_polls < 40u); /* prompt exit at ~2.5 s, not 15 s (150 polls) */
+}
+
+static void test_puis_slow_hdd_ua_residual_and_ata_err(void)
+{
+	struct pm8011_scsi_sense s;
+	uint8_t fixed[18] = { 0 };
+	uint8_t desc[8] = { 0x72, 0x02, 0x04, 0x01, 0, 0, 0, 0 };
+	struct pm8011_bios_state *st;
+
+	/* Direct sense parser tests */
+	fixed[0] = 0x70; fixed[2] = 0x02; fixed[12] = 0x04; fixed[13] = 0x02;
+	assert(pm8011_parse_scsi_sense(fixed, 18u, &s));
+	assert(s.valid && s.key == 0x02u && s.asc == 0x04u && s.ascq == 0x02u);
+	assert(pm8011_parse_scsi_sense(desc, 8u, &s));
+	assert(s.valid && s.key == 0x02u && s.asc == 0x04u && s.ascq == 0x01u);
+	assert(!pm8011_parse_scsi_sense(fixed, 2u, &s));
+
+	/* Slow HDD transitional Up+NO_HANDLE + SAS PUIS (02/04/02 -> START STOP UNIT) + short INQUIRY */
+	mock_reset();
+	hw.slow_hdd_mode = true;
+	hw.puis_mode = true;
+	assert(pm8011_rom_init(0x0100u) == 2u);
+	assert(hw.start_stop_calls == 1u);
+	assert(hw.tur_calls == 5u);
+	st = hw.active_state;
+
+	/* SAS I/O retries on Unit Attention and SCSI BUSY */
+	hw.inject_sas_ua_io = 1u;
+	hw.inject_sas_busy_io = 1u;
+	assert(pm8011_disk_rw_bounce(st, &st->disks[1], false, 0, 1) == INT13_OK);
+	assert(hw.inject_sas_ua_io == 0u && hw.inject_sas_busy_io == 0u);
+
+	/* Non-zero cqe.residual rejected on block R/W */
+	hw.inject_residual = 512u;
+	assert(pm8011_disk_rw_bounce(st, &st->disks[0], false, 0, 1) == INT13_ERR_CONTROLLER);
+	assert(pm8011_disk_rw_bounce(st, &st->disks[1], false, 0, 1) == INT13_ERR_CONTROLLER);
+	hw.inject_residual = 0u;
+
+	/* ATA ERR (0x01) / DF (0x20) in cqe.detail rejected even when CQE status == SC_OK */
+	hw.inject_stp_detail = 0x00140451u; /* status=0x51 (ERR set) */
+	assert(pm8011_disk_rw_bounce(st, &st->disks[0], false, 0, 1) == INT13_ERR_SECTOR_NOT_FOUND);
+	hw.inject_stp_detail = 0x00140060u; /* status=0x60 (DF set) */
+	assert(pm8011_disk_rw_bounce(st, &st->disks[0], false, 0, 1) == INT13_ERR_SECTOR_NOT_FOUND);
+	hw.inject_stp_detail = 0u;
+}
+
+static void test_if0_port61_timebase_and_timeout_fault_isolation(void)
+{
+	struct pm8011_bios_state *st;
+	struct pm8011_bios_sqe sqe;
+	unsigned int resets_before, posts_before;
+
+	/* 1. IF=0 (frozen BDA ticks) + Port 0x61 bit 4 toggling: delay and FW_BOOTING succeed */
+	mock_reset();
+	hw.bda_frozen = true;
+	hw.port61_toggle = true;
+	hw.booting_reads_left = 4u;
+
+	pm8011_delay_ms(5u);
+	assert(hw.port61_reads >= 5u * 66u);
+	assert(hw.bda_ticks == 0u);
+
+	/* Unfreeze BDA for fast scan, after testing FW_BOOTING under IF=0 */
+	hw.bda_frozen = false;
+	hw.port61_toggle = false;
+	assert(pm8011_rom_init(0x0100u) == 2u);
+	st = hw.active_state;
+
+	/* 2. Host poll timeout marks controller faulted, issues DB_SOFT_RESET, and blocks further SQEs */
+	hw.bda_frozen = true;
+	hw.port61_toggle = true;
+	hw.drop_completions = true;
+	resets_before = hw.soft_reset_count;
+	memset(&sqe, 0, sizeof(sqe));
+	sqe.opcode = PM8011_BIOS_OP_PHY_INFO;
+	assert(pm8011_submit_sync(st, &sqe, NULL, 2u) == (int)PM8011_BIOS_SC_TIMEOUT);
+	assert(st->faulted == 1u);
+	assert(hw.soft_reset_count == resets_before + 1u);
+
+	/* Subsequent call must immediately return error without posting to INBOUND_POST_Q */
+	hw.drop_completions = false;
+	posts_before = hw.post_q_writes;
+	assert(pm8011_submit_sync(st, &sqe, NULL, 2u) == (int)PM8011_BIOS_SC_DMA_ERROR);
+	assert(hw.post_q_writes == posts_before);
+}
+
 int main(void)
 {
-	printf("sizeof(struct pm8011_bios_state) = %zu B (limit %u B)\n",
-	       sizeof(struct pm8011_bios_state), PM8011_BIOS_MAX_STATE_SIZE);
+	printf("sizeof(struct pm8011_bios_state) = %zu B (limit %u B, stack = %zu B)\n",
+	       sizeof(struct pm8011_bios_state), PM8011_BIOS_MAX_STATE_SIZE,
+	       (size_t)(PM8011_BIOS_STACK_TOP - PM8011_BIOS_STATE_OFF -
+			sizeof(struct pm8011_bios_state)));
 	test_chs_to_lba();
 	test_ata_identify_parser();
 	test_scsi_parsers();
 	test_fis_and_cdb_builders();
 	test_stock_firmware_fast_bail();
 	test_full_init_bcv_and_int13();
+	test_segment_wrap_and_memory_bounds();
+	test_ebda_multictrl_bar4_fallback_and_zero_drives();
+	test_puis_slow_hdd_ua_residual_and_ata_err();
+	test_if0_port61_timebase_and_timeout_fault_isolation();
 	printf("ALL LEGACY OPTION ROM TESTS PASSED\n");
 	return 0;
 }

@@ -3,6 +3,8 @@
 //! Each discovered SATA or SAS disk attached to a PM8011 PHY is exposed as a child handle whose device path is the
 //! parent PCI controller's device path followed by `MSG_SCSI_DP(pun = phy_id, lun = 0)` and an End Entire node.
 
+use pm8011_proto::sas::MAX_PHYS;
+
 use crate::efi::EfiDevicePathProtocol;
 
 /// Messaging Device Path node type (`MESSAGING_DEVICE_PATH`).
@@ -14,6 +16,8 @@ pub const SCSI_NODE_LEN: usize = 8;
 
 /// End of Hardware Device Path node type (`END_DEVICE_PATH_TYPE`).
 pub const END_DEVICE_PATH_TYPE: u8 = 0x7f;
+/// End Instance of a Device Path subtype (`END_INSTANCE_DEVICE_PATH_SUBTYPE`).
+pub const END_INSTANCE_DEVICE_PATH_SUBTYPE: u8 = 0x01;
 /// End Entire Device Path subtype (`END_ENTIRE_DEVICE_PATH_SUBTYPE`).
 pub const END_ENTIRE_DEVICE_PATH_SUBTYPE: u8 = 0xff;
 /// Byte length of an End Device Path node.
@@ -21,6 +25,80 @@ pub const END_NODE_LEN: usize = 4;
 
 /// Maximum byte length inspected when walking an untrusted UEFI parent device path.
 pub const MAX_PARENT_DP_BYTES: usize = 4096;
+
+/// Classification of a `RemainingDevicePath` passed to `DriverBinding.Supported()` or `Start()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemainingPath {
+    /// Null pointer: operate on all children of the controller.
+    All,
+    /// Points directly to an End-of-Device-Path node: start controller only, create no children.
+    End,
+    /// Points to a valid `MSG_SCSI_DP(pun, lun)` node addressing one controller PHY (`pun < MAX_PHYS`, `lun == 0`).
+    Scsi {
+        /// Target ID matching the controller PHY index.
+        pun: u8,
+    },
+}
+
+/// Validates and classifies the first node of a raw `RemainingDevicePath` byte buffer.
+///
+/// Returns `None` if the node is truncated, malformed, not an End/SCSI node, or targets an unsupported PHY/LUN.
+pub fn parse_remaining_path_bytes(raw: &[u8]) -> Option<RemainingPath> {
+    if raw.len() < END_NODE_LEN {
+        return None;
+    }
+    let node_type = raw[0];
+    let sub_type = raw[1];
+    let node_len = usize::from(u16::from_le_bytes([raw[2], raw[3]]));
+    if node_len < END_NODE_LEN || node_len > raw.len() {
+        return None;
+    }
+    if node_type == END_DEVICE_PATH_TYPE
+        && (sub_type == END_ENTIRE_DEVICE_PATH_SUBTYPE || sub_type == END_INSTANCE_DEVICE_PATH_SUBTYPE)
+    {
+        return Some(RemainingPath::End);
+    }
+    if node_type == MESSAGING_DEVICE_PATH && sub_type == MSG_SCSI_DP && node_len == SCSI_NODE_LEN {
+        let pun = u16::from_le_bytes([raw[4], raw[5]]);
+        let lun = u16::from_le_bytes([raw[6], raw[7]]);
+        if usize::from(pun) < MAX_PHYS && lun == 0 {
+            return Some(RemainingPath::Scsi { pun: pun as u8 });
+        }
+    }
+    None
+}
+
+/// Validates and classifies a live UEFI `RemainingDevicePath` pointer.
+///
+/// # Safety
+///
+/// `dp` must be null or point to a valid UEFI `EFI_DEVICE_PATH_PROTOCOL` node in readable memory.
+#[allow(unsafe_code)]
+pub unsafe fn parse_remaining_path(dp: *const EfiDevicePathProtocol) -> Option<RemainingPath> {
+    if dp.is_null() {
+        return Some(RemainingPath::All);
+    }
+    let base = dp.cast::<u8>();
+    // SAFETY: Caller guarantees `dp` points to at least a 4-byte UEFI device path header.
+    let hdr = unsafe { core::slice::from_raw_parts(base, END_NODE_LEN) };
+    let node_type = hdr[0];
+    let sub_type = hdr[1];
+    let node_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+    if node_len < END_NODE_LEN {
+        return None;
+    }
+    if node_type == END_DEVICE_PATH_TYPE
+        && (sub_type == END_ENTIRE_DEVICE_PATH_SUBTYPE || sub_type == END_INSTANCE_DEVICE_PATH_SUBTYPE)
+    {
+        return Some(RemainingPath::End);
+    }
+    if node_type == MESSAGING_DEVICE_PATH && sub_type == MSG_SCSI_DP && node_len == SCSI_NODE_LEN {
+        // SAFETY: `node_len == SCSI_NODE_LEN` confirms an 8-byte SCSI messaging node is readable.
+        let full = unsafe { core::slice::from_raw_parts(base, SCSI_NODE_LEN) };
+        return parse_remaining_path_bytes(full);
+    }
+    None
+}
 
 /// Builds an 8-byte `MSG_SCSI_DP` node for target ID `pun` (PHY ID) and logical unit `lun`.
 pub const fn build_scsi_node(pun: u16, lun: u16) -> [u8; SCSI_NODE_LEN] {
@@ -147,5 +225,27 @@ mod tests {
         assert_eq!(prefix_len(&[0x01, 0x01, 0x04, 0x00]), None); // missing End node
         let mut small = [0u8; 11];
         assert_eq!(append_scsi_node(&[], 0, 0, &mut small), None);
+    }
+
+    #[test]
+    fn remaining_device_path_validation_accepts_end_and_valid_scsi_only() {
+        assert_eq!(parse_remaining_path_bytes(&end_node()), Some(RemainingPath::End));
+        assert_eq!(parse_remaining_path_bytes(&[0x7f, 0x01, 0x04, 0x00]), Some(RemainingPath::End));
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(0, 0)), Some(RemainingPath::Scsi { pun: 0 }));
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(7, 0)), Some(RemainingPath::Scsi { pun: 7 }));
+
+        // Out-of-range PHY, non-zero LUN, wrong node type, wrong length, or truncated node must be rejected.
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(8, 0)), None);
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(0, 1)), None);
+        assert_eq!(parse_remaining_path_bytes(&[0x03, 0x12, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]), None); // SATA DP
+        assert_eq!(parse_remaining_path_bytes(&[0x03, 0x02, 0x06, 0x00, 0x00, 0x00]), None); // bad SCSI len
+        assert_eq!(parse_remaining_path_bytes(&[0x01, 0x01, 0x06, 0x00, 0x00, 0x00]), None); // PCI node
+        assert_eq!(parse_remaining_path_bytes(&[0x7f, 0xff, 0x02, 0x00]), None); // len < 4
+        assert_eq!(parse_remaining_path_bytes(&[]), None);
+
+        // Null pointer maps to All.
+        #[allow(unsafe_code)]
+        let null_res = unsafe { parse_remaining_path(core::ptr::null()) };
+        assert_eq!(null_res, Some(RemainingPath::All));
     }
 }

@@ -155,10 +155,12 @@ pub const EFI_OPEN_PROTOCOL_BY_DRIVER: u32 = 0x0000_0010;
 /// OpenProtocol attribute: exclusive access.
 pub const EFI_OPEN_PROTOCOL_EXCLUSIVE: u32 = 0x0000_0020;
 
-/// Event type for legacy `CreateEvent` signaled on `ExitBootServices()`.
-pub const EVT_SIGNAL_EXIT_BOOT_SERVICES: u32 = 0x0000_0200;
+/// Event type for legacy `CreateEvent` signaled on `ExitBootServices()` (UEFI 2.10 §7.1).
+pub const EVT_SIGNAL_EXIT_BOOT_SERVICES: u32 = 0x0000_0201;
 /// Event type for `CreateEventEx` notification on event group signal.
 pub const EVT_NOTIFY_SIGNAL: u32 = 0x0000_0200;
+/// Minimum `EFI_BOOT_SERVICES` header revision that provides `CreateEventEx` (UEFI 2.0).
+pub const EFI_BOOT_SERVICES_REVISION_2_00: u32 = 0x0002_0000;
 
 /// Task priority level for asynchronous callbacks.
 pub const TPL_CALLBACK: EfiTpl = 8;
@@ -743,5 +745,13 @@ mod tests {
         assert!(efi_is_error(EFI_DEVICE_ERROR));
         assert!(efi_is_error(EFI_MEDIA_CHANGED));
         assert!(efi_is_error(EFI_BAD_BUFFER_SIZE));
+    }
+
+    #[test]
+    fn exit_boot_services_event_type_matches_uefi_2_10_spec() {
+        assert_eq!(EVT_SIGNAL_EXIT_BOOT_SERVICES, 0x0000_0201);
+        assert_eq!(EVT_NOTIFY_SIGNAL, 0x0000_0200);
+        assert_ne!(EVT_SIGNAL_EXIT_BOOT_SERVICES, EVT_NOTIFY_SIGNAL);
+        assert_eq!(EFI_BOOT_SERVICES_REVISION_2_00, 0x0002_0000);
     }
 }

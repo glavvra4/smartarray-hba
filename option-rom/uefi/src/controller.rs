@@ -46,8 +46,8 @@ pub const BOUNCE_SIZE: usize = 64 * 1024;
 pub const BOOT_WAIT_MS: u32 = 5_000;
 /// Maximum time to wait for a doorbell bit (`DB_CFG_COMMIT` or `DB_SOFT_RESET`) to clear.
 pub const DOORBELL_TIMEOUT_MS: u32 = 5_000;
-/// Default firmware command timeout configured in `CfgTable::cmd_timeout_ms`.
-pub const DEFAULT_CMD_TIMEOUT_MS: u32 = 30_000;
+/// Default firmware command timeout configured in `CfgTable::cmd_timeout_ms` (strictly below host `CMD_TIMEOUT_MS`).
+pub const DEFAULT_CMD_TIMEOUT_MS: u32 = 10_000;
 
 const POLL_BOOT_STEP_US: u64 = 10_000;
 const POLL_DOORBELL_STEP_US: u64 = 1_000;
@@ -82,6 +82,8 @@ pub enum ControllerError {
     TransferTooLarge,
     /// Operation timed out waiting for firmware response.
     Timeout,
+    /// Controller was faulted after an unrecovered host command timeout and soft reset.
+    Faulted,
     /// Completion tag, `sq_head`, or status word violated the protocol.
     ProtocolViolation,
 }
@@ -102,6 +104,7 @@ impl fmt::Display for ControllerError {
             Self::QueueFull => f.write_str("submission queue is full"),
             Self::TransferTooLarge => f.write_str("transfer exceeds bounce buffer or controller limit"),
             Self::Timeout => f.write_str("timed out waiting for firmware"),
+            Self::Faulted => f.write_str("controller is faulted after an unrecovered timeout"),
             Self::ProtocolViolation => f.write_str("invalid completion entry from firmware"),
         }
     }
@@ -255,6 +258,7 @@ pub struct Pm8011Controller<B: ControllerBus> {
     sq_ring: RingState,
     cq_cursor: CqCursor,
     next_tag: u32,
+    faulted: bool,
 }
 
 impl<B: ControllerBus> Pm8011Controller<B> {
@@ -342,7 +346,13 @@ impl<B: ControllerBus> Pm8011Controller<B> {
             sq_ring: RingState::new(depth),
             cq_cursor: CqCursor::new(depth),
             next_tag: 1,
+            faulted: false,
         })
+    }
+
+    /// Returns whether the controller has been marked faulted after an unrecovered command timeout.
+    pub const fn is_faulted(&self) -> bool {
+        self.faulted
     }
 
     /// Returns the parsed firmware configuration table.
@@ -397,6 +407,9 @@ impl<B: ControllerBus> Pm8011Controller<B> {
         aux_out: Option<&mut [u8]>,
         timeout_ms: u32,
     ) -> Result<Cqe, ControllerError> {
+        if self.faulted {
+            return Err(ControllerError::Faulted);
+        }
         let dma_base = self.bus.dma_base_phys();
         let max_xfer = self.max_transfer_bytes();
 
@@ -461,6 +474,10 @@ impl<B: ControllerBus> Pm8011Controller<B> {
                 break read_cqe_volatile(&self.bus.dma_slice()[cq_off..cq_off + Cqe::SIZE]);
             }
             if waited_us >= max_wait_us {
+                // Firmware did not complete before the host deadline: mark faulted and quiesce DMA immediately so
+                // subsequent calls can never read stale CQEs or race with in-flight bounce buffer DMA.
+                self.faulted = true;
+                let _ = self.soft_reset_nosleep();
                 return Err(ControllerError::Timeout);
             }
             self.bus.stall_us(POLL_CQ_STEP_US);
@@ -479,7 +496,9 @@ impl<B: ControllerBus> Pm8011Controller<B> {
         if let Some(dst) = data_in
             && cqe.code() == Some(StatusCode::Ok)
         {
-            dst.copy_from_slice(&self.bus.dma_slice()[BOUNCE_OFFSET..BOUNCE_OFFSET + dst.len()]);
+            let transferred = dst.len().saturating_sub(cqe.residual as usize);
+            dst[..transferred].copy_from_slice(&self.bus.dma_slice()[BOUNCE_OFFSET..BOUNCE_OFFSET + transferred]);
+            dst[transferred..].fill(0);
         }
 
         Ok(cqe)
@@ -918,12 +937,50 @@ mod tests {
     }
 
     #[test]
-    fn exec_returns_timeout_when_cq_phase_never_flips() {
+    fn exec_timeout_faults_controller_soft_resets_and_blocks_subsequent_commands() {
         let mut bus = MockBus::new_ready(Capabilities::DMA_64BIT);
         bus.drop_completions = true;
         let mut ctrl = Pm8011Controller::init(bus).unwrap();
+
+        // Firmware timeout in CfgTable must be configured to 10,000 ms (< host 15,000 ms).
+        let committed_cfg = CfgTable::from_bytes(&ctrl.bus().cfg_mem);
+        assert_eq!(committed_cfg.cmd_timeout_ms, 10_000);
+
         let sqe = Sqe { opcode: Opcode::Nop as u16, flags: SqeFlags::new(Direction::None).raw(), ..Sqe::zeroed() };
-        assert_eq!(ctrl.exec(sqe, None, None, None, 2), Err(ControllerError::Timeout));
+        assert_eq!(ctrl.exec(sqe.clone(), None, None, None, 2), Err(ControllerError::Timeout));
         assert!(ctrl.bus().stalled_us >= 2_000);
+        assert!(ctrl.is_faulted());
+        assert_eq!(ctrl.bus().soft_reset_count, 1);
+
+        // Even if completions resume later, the faulted controller must refuse all further commands without posting.
+        ctrl.bus_mut().drop_completions = false;
+        let writes_before = ctrl.bus().recorded_writes.len();
+        assert_eq!(ctrl.exec(sqe, None, None, None, 100), Err(ControllerError::Faulted));
+        assert_eq!(ctrl.bus().recorded_writes.len(), writes_before);
+    }
+
+    #[test]
+    fn exec_zeroes_residual_tail_on_short_data_in_transfer() {
+        let bus = MockBus::new_ready(Capabilities::DMA_64BIT).with_handler(|_sqe, _| MockCommandResult {
+            status: StatusCode::Ok,
+            residual: 4,
+            detail: 0,
+            data_in: std::vec![0x77; 12],
+            aux_in: std::vec![],
+        });
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        // Pre-poison bounce buffer tail to prove stale DMA bytes cannot leak past residual.
+        ctrl.bus_mut().dma_slice_mut()[BOUNCE_OFFSET..BOUNCE_OFFSET + 16].fill(0xee);
+
+        let mut dst = [0xffu8; 16];
+        let sqe = Sqe {
+            opcode: Opcode::IdentifyController as u16,
+            flags: SqeFlags::new(Direction::FromDevice).raw(),
+            ..Sqe::zeroed()
+        };
+        let cqe = ctrl.exec(sqe, None, Some(&mut dst), None, 1000).unwrap();
+        assert_eq!(cqe.residual, 4);
+        assert_eq!(&dst[..12], &[0x77; 12]);
+        assert_eq!(&dst[12..], &[0x00; 4]);
     }
 }

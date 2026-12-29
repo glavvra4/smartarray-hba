@@ -16,17 +16,23 @@ use crate::controller::{
     ControllerBus, ControllerError, DEFAULT_BAR0_SIZE, DMA_REGION_PAGES, DMA_REGION_SIZE, MmioReader, Pm8011Controller,
     probe_firmware_readonly,
 };
-use crate::device_path::{MAX_PARENT_DP_BYTES, append_scsi_node, child_path_len, measure_parent_prefix};
-use crate::disk::{self, DiskError, DiskInfo, MAX_DISKS};
+use crate::device_path::{
+    MAX_PARENT_DP_BYTES, RemainingPath, append_scsi_node, child_path_len, measure_parent_prefix, parse_remaining_path,
+};
+use crate::disk::{
+    self, DiskError, DiskInfo, MAX_DISKS, SCSI_SENSE_ILLEGAL_REQUEST, SCSI_STATUS_CHECK_CONDITION, ScsiSense,
+};
 use crate::efi::{
     Boolean, Char16, EFI_ALREADY_STARTED, EFI_BAD_BUFFER_SIZE, EFI_BLOCK_IO_PROTOCOL_GUID,
-    EFI_BLOCK_IO_PROTOCOL_REVISION, EFI_COMPONENT_NAME2_PROTOCOL_GUID, EFI_DEVICE_ERROR, EFI_DEVICE_PATH_PROTOCOL_GUID,
-    EFI_DRIVER_BINDING_PROTOCOL_GUID, EFI_INVALID_PARAMETER, EFI_MEDIA_CHANGED, EFI_NO_MEDIA,
+    EFI_BLOCK_IO_PROTOCOL_REVISION, EFI_BOOT_SERVICES_REVISION_2_00, EFI_COMPONENT_NAME2_PROTOCOL_GUID,
+    EFI_DEVICE_ERROR, EFI_DEVICE_PATH_PROTOCOL_GUID, EFI_DRIVER_BINDING_PROTOCOL_GUID,
+    EFI_EVENT_GROUP_EXIT_BOOT_SERVICES, EFI_INVALID_PARAMETER, EFI_MEDIA_CHANGED, EFI_NO_MEDIA, EFI_NOT_FOUND,
     EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER, EFI_OPEN_PROTOCOL_BY_DRIVER, EFI_OPEN_PROTOCOL_GET_PROTOCOL,
-    EFI_OUT_OF_RESOURCES, EFI_PCI_IO_ATTRIBUTE_BUS_MASTER, EFI_PCI_IO_ATTRIBUTE_MEMORY, EFI_PCI_IO_PROTOCOL_GUID,
-    EFI_SUCCESS, EFI_TIMEOUT, EFI_UNSUPPORTED, EVT_SIGNAL_EXIT_BOOT_SERVICES, EfiAllocateType, EfiBlockIoMedia,
-    EfiBlockIoProtocol, EfiBootServices, EfiComponentName2Protocol, EfiDevicePathProtocol, EfiDriverBindingProtocol,
-    EfiEvent, EfiHandle, EfiInterfaceType, EfiLba, EfiMemoryType, EfiPciIoProtocol, EfiPciIoProtocolAttributeOperation,
+    EFI_OUT_OF_RESOURCES, EFI_PCI_IO_ATTRIBUTE_BUS_MASTER, EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE,
+    EFI_PCI_IO_ATTRIBUTE_MEMORY, EFI_PCI_IO_PROTOCOL_GUID, EFI_SUCCESS, EFI_TIMEOUT, EFI_UNSUPPORTED,
+    EVT_NOTIFY_SIGNAL, EVT_SIGNAL_EXIT_BOOT_SERVICES, EfiAllocateType, EfiBlockIoMedia, EfiBlockIoProtocol,
+    EfiBootServices, EfiComponentName2Protocol, EfiDevicePathProtocol, EfiDriverBindingProtocol, EfiEvent, EfiHandle,
+    EfiInterfaceType, EfiLba, EfiMemoryType, EfiPciIoProtocol, EfiPciIoProtocolAttributeOperation,
     EfiPciIoProtocolOperation, EfiPciIoProtocolWidth, EfiPhysicalAddress, EfiStatus, EfiSystemTable, FALSE,
     TPL_CALLBACK, TRUE, efi_is_error,
 };
@@ -36,7 +42,8 @@ const MAX_CONTROLLERS: usize = 8;
 const PCI_CMD_OFFSET: u32 = 0x04;
 const PCI_CMD_MEMORY_BIT: u16 = 0x0002;
 const ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR: u8 = 0x8a;
-const ACPI_QWORD_DESCRIPTOR_MIN_LEN: usize = 46;
+const ACPI_QWORD_MIN_PAYLOAD_LEN: usize = 43;
+const ACPI_QWORD_DESCRIPTOR_MIN_LEN: usize = 3 + ACPI_QWORD_MIN_PAYLOAD_LEN;
 
 static BOOT_SERVICES: AtomicPtr<EfiBootServices> = AtomicPtr::new(null_mut());
 static CONTROLLERS: [AtomicPtr<ControllerContext>; MAX_CONTROLLERS] =
@@ -297,11 +304,14 @@ pub unsafe extern "efiapi" fn efi_main(image_handle: EfiHandle, system_table: *m
 extern "efiapi" fn driver_binding_supported(
     this: *mut EfiDriverBindingProtocol,
     controller_handle: EfiHandle,
-    _remaining_device_path: *mut EfiDevicePathProtocol,
+    remaining_device_path: *mut EfiDevicePathProtocol,
 ) -> EfiStatus {
     let bs = BOOT_SERVICES.load(Ordering::SeqCst);
     if bs.is_null() || this.is_null() || controller_handle.is_null() {
         return EFI_INVALID_PARAMETER;
+    }
+    if unsafe { parse_remaining_path(remaining_device_path) }.is_none() {
+        return EFI_UNSUPPORTED;
     }
     let binding_handle = unsafe { (*this).driver_binding_handle };
 
@@ -316,6 +326,9 @@ extern "efiapi" fn driver_binding_supported(
             EFI_OPEN_PROTOCOL_BY_DRIVER,
         )
     };
+    if status == EFI_ALREADY_STARTED {
+        return if find_controller_by_handle(controller_handle).is_some() { EFI_SUCCESS } else { EFI_ALREADY_STARTED };
+    }
     if efi_is_error(status) {
         return status;
     }
@@ -355,16 +368,20 @@ fn check_pci_device_supported(pci_io: *mut EfiPciIoProtocol, bs: *mut EfiBootSer
 extern "efiapi" fn driver_binding_start(
     this: *mut EfiDriverBindingProtocol,
     controller_handle: EfiHandle,
-    _remaining_device_path: *mut EfiDevicePathProtocol,
+    remaining_device_path: *mut EfiDevicePathProtocol,
 ) -> EfiStatus {
     let bs = BOOT_SERVICES.load(Ordering::SeqCst);
     if bs.is_null() || this.is_null() || controller_handle.is_null() {
         return EFI_INVALID_PARAMETER;
     }
+    let Some(remaining) = (unsafe { parse_remaining_path(remaining_device_path) }) else {
+        return EFI_UNSUPPORTED;
+    };
     let binding_handle = unsafe { (*this).driver_binding_handle };
 
-    if find_controller_by_handle(controller_handle).is_some() {
-        return EFI_ALREADY_STARTED;
+    // Handle reconnect / incremental Start() on an already-started controller cleanly per UEFI Driver Model.
+    if let Some(ctx_ptr) = find_controller_by_handle(controller_handle) {
+        return start_existing_controller(bs, binding_handle, ctx_ptr, remaining);
     }
 
     let mut pci_io_raw: *mut c_void = null_mut();
@@ -430,11 +447,22 @@ extern "efiapi" fn driver_binding_start(
     }
     let bar0_size = reader.bar0_size();
 
-    // Firmware signature confirmed: enable PCI Bus Master and allocate the contiguous 72 KiB DMA common buffer.
+    // Firmware signature confirmed: enable PCI Bus Master and explicitly disable Dual Address Cycle (DAC) before
+    // AllocateBuffer so DMA stays safely < 4 GiB and never aliases PM8011's reserved 1 TiB..1.75 TiB AXI windows.
     let bm_attr = EFI_PCI_IO_ATTRIBUTE_BUS_MASTER & supported_attrs;
     if bm_attr != 0
         && efi_is_error(unsafe {
             ((*pci_io).attributes)(pci_io, EfiPciIoProtocolAttributeOperation::Enable, bm_attr, null_mut())
+        })
+    {
+        restore_attrs(original_attrs);
+        close_pci();
+        return EFI_DEVICE_ERROR;
+    }
+    let dac_attr = EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE & supported_attrs;
+    if dac_attr != 0
+        && efi_is_error(unsafe {
+            ((*pci_io).attributes)(pci_io, EfiPciIoProtocolAttributeOperation::Disable, dac_attr, null_mut())
         })
     {
         restore_attrs(original_attrs);
@@ -492,10 +520,28 @@ extern "efiapi" fn driver_binding_start(
         return EFI_DEVICE_ERROR;
     };
 
-    let disks = match disk::scan_disks(&mut controller) {
-        Ok(list) => list,
-        Err(_) => disk::DiskList::new(),
+    let disks = match remaining {
+        RemainingPath::End => disk::DiskList::new(),
+        RemainingPath::All | RemainingPath::Scsi { .. } => match disk::scan_disks(&mut controller) {
+            Ok(list) => list,
+            Err(_) => disk::DiskList::new(),
+        },
     };
+
+    // Do not hold the controller open when no matching disks are present (unless caller asked for controller-only End).
+    let has_matching_disk = match remaining {
+        RemainingPath::End => true,
+        RemainingPath::All => !disks.is_empty(),
+        RemainingPath::Scsi { pun } => disks.iter().any(|d| d.phy_id == pun),
+    };
+    if !has_matching_disk {
+        let _ = controller.soft_reset();
+        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
+        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
+        restore_attrs(original_attrs);
+        close_pci();
+        return EFI_NOT_FOUND;
+    }
 
     let Some(ctx_ptr) = alloc_pool_typed::<ControllerContext>(bs) else {
         let _ = controller.soft_reset();
@@ -521,15 +567,7 @@ extern "efiapi" fn driver_binding_start(
     }
 
     let mut event: EfiEvent = null_mut();
-    let evt_status = unsafe {
-        ((*bs).create_event)(
-            EVT_SIGNAL_EXIT_BOOT_SERVICES,
-            TPL_CALLBACK,
-            Some(exit_boot_services_callback),
-            ctx_ptr.cast::<c_void>(),
-            &raw mut event,
-        )
-    };
+    let evt_status = register_exit_boot_services_event(bs, ctx_ptr.cast::<c_void>(), &raw mut event);
     if efi_is_error(evt_status) {
         unsafe {
             let mut ctx = ctx_ptr.read();
@@ -560,7 +598,50 @@ extern "efiapi" fn driver_binding_start(
         return EFI_OUT_OF_RESOURCES;
     }
 
-    // Fetch the parent controller's device path (non-owning GET_PROTOCOL) so each child gets a valid path.
+    if remaining == RemainingPath::End {
+        return EFI_SUCCESS;
+    }
+
+    let parent_dp = open_parent_device_path(bs, binding_handle, controller_handle);
+    attach_matching_children(bs, binding_handle, ctx_ptr, parent_dp, &disks, remaining);
+    EFI_SUCCESS
+}
+
+fn register_exit_boot_services_event(
+    bs: *mut EfiBootServices,
+    ctx_ptr: *mut c_void,
+    event_out: *mut EfiEvent,
+) -> EfiStatus {
+    // UEFI 2.0+ provides CreateEventEx with EFI_EVENT_GROUP_EXIT_BOOT_SERVICES; fall back to legacy CreateEvent on 1.x.
+    if unsafe { (*bs).hdr.revision } >= EFI_BOOT_SERVICES_REVISION_2_00 {
+        unsafe {
+            ((*bs).create_event_ex)(
+                EVT_NOTIFY_SIGNAL,
+                TPL_CALLBACK,
+                Some(exit_boot_services_callback),
+                ctx_ptr.cast_const(),
+                &EFI_EVENT_GROUP_EXIT_BOOT_SERVICES,
+                event_out,
+            )
+        }
+    } else {
+        unsafe {
+            ((*bs).create_event)(
+                EVT_SIGNAL_EXIT_BOOT_SERVICES,
+                TPL_CALLBACK,
+                Some(exit_boot_services_callback),
+                ctx_ptr,
+                event_out,
+            )
+        }
+    }
+}
+
+fn open_parent_device_path(
+    bs: *mut EfiBootServices,
+    binding_handle: EfiHandle,
+    controller_handle: EfiHandle,
+) -> *mut EfiDevicePathProtocol {
     let mut parent_dp_raw: *mut c_void = null_mut();
     let dp_status = unsafe {
         ((*bs).open_protocol)(
@@ -572,17 +653,94 @@ extern "efiapi" fn driver_binding_start(
             EFI_OPEN_PROTOCOL_GET_PROTOCOL,
         )
     };
-    let parent_dp = if efi_is_error(dp_status) { null_mut() } else { parent_dp_raw.cast::<EfiDevicePathProtocol>() };
+    if efi_is_error(dp_status) { null_mut() } else { parent_dp_raw.cast::<EfiDevicePathProtocol>() }
+}
 
-    for (idx, disk_info) in disks.iter().enumerate() {
-        if let Some(child_ptr) = create_child_block_device(bs, binding_handle, ctx_ptr, parent_dp, disk_info.clone()) {
+fn child_exists_for_phy(ctx_ptr: *mut ControllerContext, phy_id: u8) -> bool {
+    for slot_idx in 0..MAX_DISKS {
+        if let Some(child_ptr) = unsafe { (*ctx_ptr).children[slot_idx] }
+            && unsafe { (*child_ptr).disk.phy_id } == phy_id
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn store_child_slot(ctx_ptr: *mut ControllerContext, child_ptr: *mut ChildBlockDevice) -> bool {
+    for slot_idx in 0..MAX_DISKS {
+        if unsafe { (*ctx_ptr).children[slot_idx] }.is_none() {
             unsafe {
-                (*ctx_ptr).children[idx] = Some(child_ptr);
+                (*ctx_ptr).children[slot_idx] = Some(child_ptr);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn attach_matching_children(
+    bs: *mut EfiBootServices,
+    binding_handle: EfiHandle,
+    ctx_ptr: *mut ControllerContext,
+    parent_dp: *const EfiDevicePathProtocol,
+    disks: &disk::DiskList,
+    remaining: RemainingPath,
+) -> usize {
+    let mut created = 0usize;
+    for disk_info in disks.iter() {
+        if let RemainingPath::Scsi { pun } = remaining
+            && disk_info.phy_id != pun
+        {
+            continue;
+        }
+        if child_exists_for_phy(ctx_ptr, disk_info.phy_id) {
+            continue;
+        }
+        if let Some(child_ptr) = create_child_block_device(bs, binding_handle, ctx_ptr, parent_dp, disk_info.clone()) {
+            if store_child_slot(ctx_ptr, child_ptr) {
+                created += 1;
+            } else {
+                let handle = unsafe { (*child_ptr).handle };
+                let _ = teardown_child_ptr(bs, binding_handle, ctx_ptr, child_ptr, handle);
             }
         }
     }
+    created
+}
 
-    EFI_SUCCESS
+fn start_existing_controller(
+    bs: *mut EfiBootServices,
+    binding_handle: EfiHandle,
+    ctx_ptr: *mut ControllerContext,
+    remaining: RemainingPath,
+) -> EfiStatus {
+    match remaining {
+        RemainingPath::End => EFI_SUCCESS,
+        RemainingPath::Scsi { pun } => {
+            if child_exists_for_phy(ctx_ptr, pun) {
+                return EFI_SUCCESS;
+            }
+            let disks = match disk::scan_disks(unsafe { &mut (*ctx_ptr).controller }) {
+                Ok(list) => list,
+                Err(_) => return EFI_DEVICE_ERROR,
+            };
+            let controller_handle = unsafe { (*ctx_ptr).controller_handle };
+            let parent_dp = open_parent_device_path(bs, binding_handle, controller_handle);
+            let created = attach_matching_children(bs, binding_handle, ctx_ptr, parent_dp, &disks, remaining);
+            if created > 0 { EFI_SUCCESS } else { EFI_NOT_FOUND }
+        }
+        RemainingPath::All => {
+            let disks = match disk::scan_disks(unsafe { &mut (*ctx_ptr).controller }) {
+                Ok(list) => list,
+                Err(_) => return EFI_DEVICE_ERROR,
+            };
+            let controller_handle = unsafe { (*ctx_ptr).controller_handle };
+            let parent_dp = open_parent_device_path(bs, binding_handle, controller_handle);
+            let _ = attach_matching_children(bs, binding_handle, ctx_ptr, parent_dp, &disks, remaining);
+            EFI_SUCCESS
+        }
+    }
 }
 
 fn create_child_block_device(
@@ -792,13 +950,55 @@ extern "efiapi" fn driver_binding_stop(
     EFI_SUCCESS
 }
 
+fn teardown_child_ptr(
+    bs: *mut EfiBootServices,
+    binding_handle: EfiHandle,
+    ctx_ptr: *mut ControllerContext,
+    child_ptr: *mut ChildBlockDevice,
+    child_handle: EfiHandle,
+) -> bool {
+    let controller_handle = unsafe { (*ctx_ptr).controller_handle };
+    let block_io_ptr = unsafe { (&raw mut (*child_ptr).block_io).cast::<c_void>() };
+    let dp_ptr = unsafe { (*child_ptr).device_path };
+
+    // Uninstall child protocols BEFORE closing the BY_CHILD_CONTROLLER parent reference; re-install on partial failure.
+    let block_status =
+        unsafe { ((*bs).uninstall_protocol_interface)(child_handle, &EFI_BLOCK_IO_PROTOCOL_GUID, block_io_ptr) };
+    if efi_is_error(block_status) {
+        return false;
+    }
+
+    let dp_status = unsafe {
+        ((*bs).uninstall_protocol_interface)(child_handle, &EFI_DEVICE_PATH_PROTOCOL_GUID, dp_ptr.cast::<c_void>())
+    };
+    if efi_is_error(dp_status) {
+        let mut handle = child_handle;
+        let _ = unsafe {
+            ((*bs).install_protocol_interface)(
+                &raw mut handle,
+                &EFI_BLOCK_IO_PROTOCOL_GUID,
+                EfiInterfaceType::NativeInterface,
+                block_io_ptr,
+            )
+        };
+        return false;
+    }
+
+    let _ =
+        unsafe { ((*bs).close_protocol)(controller_handle, &EFI_PCI_IO_PROTOCOL_GUID, binding_handle, child_handle) };
+    unsafe {
+        let _ = ((*bs).free_pool)(dp_ptr.cast::<c_void>());
+        let _ = ((*bs).free_pool)(child_ptr.cast::<c_void>());
+    }
+    true
+}
+
 fn teardown_child_by_handle(
     bs: *mut EfiBootServices,
     binding_handle: EfiHandle,
     ctx_ptr: *mut ControllerContext,
     child_handle: EfiHandle,
 ) -> bool {
-    let controller_handle = unsafe { (*ctx_ptr).controller_handle };
     for slot_idx in 0..MAX_DISKS {
         let Some(child_ptr) = (unsafe { (*ctx_ptr).children[slot_idx] }) else {
             continue;
@@ -806,26 +1006,10 @@ fn teardown_child_by_handle(
         if unsafe { (*child_ptr).handle } != child_handle {
             continue;
         }
-        let _ = unsafe {
-            ((*bs).close_protocol)(controller_handle, &EFI_PCI_IO_PROTOCOL_GUID, binding_handle, child_handle)
-        };
-        let block_status = unsafe {
-            ((*bs).uninstall_protocol_interface)(
-                child_handle,
-                &EFI_BLOCK_IO_PROTOCOL_GUID,
-                (&raw mut (*child_ptr).block_io).cast::<c_void>(),
-            )
-        };
-        let dp_ptr = unsafe { (*child_ptr).device_path };
-        let dp_status = unsafe {
-            ((*bs).uninstall_protocol_interface)(child_handle, &EFI_DEVICE_PATH_PROTOCOL_GUID, dp_ptr.cast::<c_void>())
-        };
-        if efi_is_error(block_status) || efi_is_error(dp_status) {
+        if !teardown_child_ptr(bs, binding_handle, ctx_ptr, child_ptr, child_handle) {
             return false;
         }
         unsafe {
-            let _ = ((*bs).free_pool)(dp_ptr.cast::<c_void>());
-            let _ = ((*bs).free_pool)(child_ptr.cast::<c_void>());
             (*ctx_ptr).children[slot_idx] = None;
         }
         return true;
@@ -851,8 +1035,16 @@ extern "efiapi" fn block_io_reset(this: *mut EfiBlockIoProtocol, _extended_verif
     }
     let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
     let ctx = unsafe { &mut *child.controller_ctx };
-    match disk::flush(&mut ctx.controller, &child.disk) {
-        Ok(()) => EFI_SUCCESS,
+    map_reset_result(disk::flush(&mut ctx.controller, &child.disk))
+}
+
+fn map_reset_result(res: Result<(), DiskError>) -> EfiStatus {
+    match res {
+        Ok(())
+        | Err(DiskError::ScsiError {
+            status: SCSI_STATUS_CHECK_CONDITION,
+            sense: Some(ScsiSense { key: SCSI_SENSE_ILLEGAL_REQUEST, .. }),
+        }) => EFI_SUCCESS,
         Err(err) => map_disk_error(err),
     }
 }
@@ -1025,23 +1217,34 @@ fn read_pci_u16(pci_io: *mut EfiPciIoProtocol, offset: u32) -> Option<u16> {
     if efi_is_error(status) { None } else { Some(value) }
 }
 
+fn parse_acpi_qword_bar_size(resources: *const u8) -> Option<u32> {
+    if resources.is_null() {
+        return None;
+    }
+    // Validate the 3-byte ACPI large resource header before slicing the full 46-byte QWord descriptor.
+    let tag = unsafe { *resources };
+    if tag != ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_le_bytes([unsafe { *resources.add(1) }, unsafe { *resources.add(2) }]));
+    if payload_len < ACPI_QWORD_MIN_PAYLOAD_LEN {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(resources, ACPI_QWORD_DESCRIPTOR_MIN_LEN) };
+    let len =
+        u64::from_le_bytes([bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45]]);
+    u32::try_from(len).ok().filter(|&s| s >= 0x1000)
+}
+
 fn query_bar0_size(pci_io: *mut EfiPciIoProtocol, bs: *mut EfiBootServices) -> Option<u32> {
     let mut resources: *mut c_void = null_mut();
     let status = unsafe { ((*pci_io).get_bar_attributes)(pci_io, 0, null_mut(), &raw mut resources) };
     if efi_is_error(status) || resources.is_null() {
         return None;
     }
-    let bytes = unsafe { core::slice::from_raw_parts(resources.cast::<u8>(), ACPI_QWORD_DESCRIPTOR_MIN_LEN) };
-    let size = if bytes[0] == ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR {
-        let len = u64::from_le_bytes([
-            bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45],
-        ]);
-        u32::try_from(len).ok()
-    } else {
-        None
-    };
+    let size = parse_acpi_qword_bar_size(resources.cast::<u8>());
     let _ = unsafe { ((*bs).free_pool)(resources) };
-    size.filter(|&s| s >= 0x1000)
+    size
 }
 
 fn alloc_pool_bytes(bs: *mut EfiBootServices, len: usize) -> Option<*mut u8> {
@@ -1165,5 +1368,667 @@ mod tests {
         assert_eq!(map_disk_error(DiskError::LinkDown), EFI_NO_MEDIA);
         assert_eq!(map_disk_error(DiskError::Controller(ControllerError::Timeout)), EFI_TIMEOUT);
         assert_eq!(map_disk_error(DiskError::InvalidGeometry), EFI_DEVICE_ERROR);
+    }
+
+    #[test]
+    fn reset_result_ignores_illegal_request_from_optional_synchronize_cache() {
+        assert_eq!(map_reset_result(Ok(())), EFI_SUCCESS);
+        let illegal_req = DiskError::ScsiError {
+            status: SCSI_STATUS_CHECK_CONDITION,
+            sense: Some(ScsiSense { key: SCSI_SENSE_ILLEGAL_REQUEST, asc: 0x20, ascq: 0x00 }),
+        };
+        assert_eq!(map_reset_result(Err(illegal_req)), EFI_SUCCESS);
+
+        let media_err = DiskError::ScsiError {
+            status: SCSI_STATUS_CHECK_CONDITION,
+            sense: Some(ScsiSense { key: 0x03, asc: 0x11, ascq: 0x00 }),
+        };
+        assert_eq!(map_reset_result(Err(media_err)), EFI_DEVICE_ERROR);
+        assert_eq!(map_reset_result(Err(DiskError::LinkDown)), EFI_NO_MEDIA);
+    }
+
+    #[test]
+    fn acpi_qword_bar_size_validates_tag_and_descriptor_length_before_slicing() {
+        // Valid 46-byte ACPI QWord Address Space Descriptor with payload length 43 and BAR size 2 MiB.
+        let mut valid = [0u8; 46];
+        valid[0] = ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR;
+        valid[1..3].copy_from_slice(&43u16.to_le_bytes());
+        valid[38..46].copy_from_slice(&0x0020_0000u64.to_le_bytes());
+        assert_eq!(parse_acpi_qword_bar_size(valid.as_ptr()), Some(0x0020_0000));
+
+        // Short 1-byte End Tag (0x79) must be rejected without reading past byte 0.
+        let end_tag = [0x79u8];
+        assert_eq!(parse_acpi_qword_bar_size(end_tag.as_ptr()), None);
+
+        // Short payload length (< 43) must be rejected without reading past byte 2.
+        let short_hdr = [ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR, 10, 0];
+        assert_eq!(parse_acpi_qword_bar_size(short_hdr.as_ptr()), None);
+
+        assert_eq!(parse_acpi_qword_bar_size(core::ptr::null()), None);
+    }
+
+    fn dummy_boot_services() -> EfiBootServices {
+        extern "efiapi" fn noop_raise_tpl(_: crate::efi::EfiTpl) -> crate::efi::EfiTpl {
+            0
+        }
+        extern "efiapi" fn noop_restore_tpl(_: crate::efi::EfiTpl) {}
+        extern "efiapi" fn noop_alloc_pages(
+            _: EfiAllocateType,
+            _: EfiMemoryType,
+            _: usize,
+            _: *mut EfiPhysicalAddress,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_free_pages(_: EfiPhysicalAddress, _: usize) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_alloc_pool(_: EfiMemoryType, _: usize, _: *mut *mut c_void) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_free_pool(_: *mut c_void) -> EfiStatus {
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn noop_create_event(
+            _: u32,
+            _: crate::efi::EfiTpl,
+            _: Option<crate::efi::EfiEventNotify>,
+            _: *mut c_void,
+            _: *mut EfiEvent,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_event(_: EfiEvent) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_install(
+            _: *mut EfiHandle,
+            _: *const crate::efi::EfiGuid,
+            _: EfiInterfaceType,
+            _: *mut c_void,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_uninstall(_: EfiHandle, _: *const crate::efi::EfiGuid, _: *mut c_void) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_handle_proto(
+            _: EfiHandle,
+            _: *const crate::efi::EfiGuid,
+            _: *mut *mut c_void,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_stall(_: usize) -> EfiStatus {
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn noop_open_proto(
+            _: EfiHandle,
+            _: *const crate::efi::EfiGuid,
+            _: *mut *mut c_void,
+            _: EfiHandle,
+            _: EfiHandle,
+            _: u32,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn noop_close_proto(
+            _: EfiHandle,
+            _: *const crate::efi::EfiGuid,
+            _: EfiHandle,
+            _: EfiHandle,
+        ) -> EfiStatus {
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn noop_copy_mem(_: *mut c_void, _: *const c_void, _: usize) {}
+        extern "efiapi" fn noop_set_mem(_: *mut c_void, _: usize, _: u8) {}
+        extern "efiapi" fn noop_create_event_ex(
+            _: u32,
+            _: crate::efi::EfiTpl,
+            _: Option<crate::efi::EfiEventNotify>,
+            _: *const c_void,
+            _: *const crate::efi::EfiGuid,
+            _: *mut EfiEvent,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+
+        EfiBootServices {
+            hdr: crate::efi::EfiTableHeader {
+                signature: 0,
+                revision: EFI_BOOT_SERVICES_REVISION_2_00,
+                header_size: size_of::<EfiBootServices>() as u32,
+                crc32: 0,
+                reserved: 0,
+            },
+            raise_tpl: noop_raise_tpl,
+            restore_tpl: noop_restore_tpl,
+            allocate_pages: noop_alloc_pages,
+            free_pages: noop_free_pages,
+            get_memory_map: core::ptr::null(),
+            allocate_pool: noop_alloc_pool,
+            free_pool: noop_free_pool,
+            create_event: noop_create_event,
+            set_timer: core::ptr::null(),
+            wait_for_event: core::ptr::null(),
+            signal_event: noop_event,
+            close_event: noop_event,
+            check_event: noop_event,
+            install_protocol_interface: noop_install,
+            reinstall_protocol_interface: core::ptr::null(),
+            uninstall_protocol_interface: noop_uninstall,
+            handle_protocol: noop_handle_proto,
+            reserved: null_mut(),
+            register_protocol_notify: core::ptr::null(),
+            locate_handle: core::ptr::null(),
+            locate_device_path: core::ptr::null(),
+            install_configuration_table: core::ptr::null(),
+            load_image: core::ptr::null(),
+            start_image: core::ptr::null(),
+            exit: core::ptr::null(),
+            unload_image: core::ptr::null(),
+            exit_boot_services: core::ptr::null(),
+            get_next_monotonic_count: core::ptr::null(),
+            stall: noop_stall,
+            set_watchdog_timer: core::ptr::null(),
+            connect_controller: core::ptr::null(),
+            disconnect_controller: core::ptr::null(),
+            open_protocol: noop_open_proto,
+            close_protocol: noop_close_proto,
+            open_protocol_information: core::ptr::null(),
+            protocols_per_handle: core::ptr::null(),
+            locate_handle_buffer: core::ptr::null(),
+            locate_protocol: core::ptr::null(),
+            install_multiple_protocol_interfaces: core::ptr::null(),
+            uninstall_multiple_protocol_interfaces: core::ptr::null(),
+            calculate_crc32: core::ptr::null(),
+            copy_mem: noop_copy_mem,
+            set_mem: noop_set_mem,
+            create_event_ex: noop_create_event_ex,
+        }
+    }
+
+    #[test]
+    fn exit_boot_services_registration_uses_create_event_ex_on_uefi_2_and_falls_back_on_1x() {
+        use core::sync::atomic::{AtomicU32, AtomicUsize};
+
+        static CREATE_EX_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CREATE_LEGACY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_LEGACY_TYPE: AtomicU32 = AtomicU32::new(0);
+        static LAST_EX_TYPE: AtomicU32 = AtomicU32::new(0);
+
+        extern "efiapi" fn stub_create_event(
+            event_type: u32,
+            notify_tpl: crate::efi::EfiTpl,
+            notify_fn: Option<crate::efi::EfiEventNotify>,
+            _ctx: *mut c_void,
+            event: *mut EfiEvent,
+        ) -> EfiStatus {
+            assert_eq!(notify_tpl, TPL_CALLBACK);
+            assert!(notify_fn.is_some());
+            CREATE_LEGACY_CALLS.fetch_add(1, Ordering::SeqCst);
+            LAST_LEGACY_TYPE.store(event_type, Ordering::SeqCst);
+            unsafe {
+                *event = 0x1111usize as EfiEvent;
+            }
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_create_event_ex(
+            event_type: u32,
+            notify_tpl: crate::efi::EfiTpl,
+            notify_fn: Option<crate::efi::EfiEventNotify>,
+            _ctx: *const c_void,
+            event_group: *const crate::efi::EfiGuid,
+            event: *mut EfiEvent,
+        ) -> EfiStatus {
+            assert_eq!(notify_tpl, TPL_CALLBACK);
+            assert!(notify_fn.is_some());
+            assert_eq!(unsafe { *event_group }, EFI_EVENT_GROUP_EXIT_BOOT_SERVICES);
+            CREATE_EX_CALLS.fetch_add(1, Ordering::SeqCst);
+            LAST_EX_TYPE.store(event_type, Ordering::SeqCst);
+            unsafe {
+                *event = 0x2222usize as EfiEvent;
+            }
+            EFI_SUCCESS
+        }
+
+        let mut bs = dummy_boot_services();
+        bs.create_event = stub_create_event;
+        bs.create_event_ex = stub_create_event_ex;
+
+        CREATE_EX_CALLS.store(0, Ordering::SeqCst);
+        CREATE_LEGACY_CALLS.store(0, Ordering::SeqCst);
+
+        // UEFI 2.70 -> must use CreateEventEx with EVT_NOTIFY_SIGNAL and EFI_EVENT_GROUP_EXIT_BOOT_SERVICES.
+        bs.hdr.revision = 0x0002_0046;
+        let mut ev: EfiEvent = null_mut();
+        assert_eq!(register_exit_boot_services_event(&raw mut bs, null_mut(), &raw mut ev), EFI_SUCCESS);
+        assert_eq!(CREATE_EX_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CREATE_LEGACY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(LAST_EX_TYPE.load(Ordering::SeqCst), EVT_NOTIFY_SIGNAL);
+        assert_eq!(ev as usize, 0x2222);
+
+        // Legacy EFI 1.10 -> must fall back to CreateEvent with EVT_SIGNAL_EXIT_BOOT_SERVICES (0x201).
+        bs.hdr.revision = 0x0001_000a;
+        let mut ev2: EfiEvent = null_mut();
+        assert_eq!(register_exit_boot_services_event(&raw mut bs, null_mut(), &raw mut ev2), EFI_SUCCESS);
+        assert_eq!(CREATE_EX_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CREATE_LEGACY_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_LEGACY_TYPE.load(Ordering::SeqCst), 0x0000_0201);
+        assert_eq!(ev2 as usize, 0x1111);
+    }
+
+    #[test]
+    fn teardown_child_uninstalls_protocols_before_closing_parent_and_rolls_back_on_failure() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        use core::mem::MaybeUninit;
+        use std::sync::Mutex;
+
+        static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static FAIL_DP_UNINSTALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+        extern "efiapi" fn stub_install(
+            _handle: *mut EfiHandle,
+            protocol: *const crate::efi::EfiGuid,
+            _iface_type: EfiInterfaceType,
+            _iface: *mut c_void,
+        ) -> EfiStatus {
+            let guid = unsafe { *protocol };
+            if guid == EFI_BLOCK_IO_PROTOCOL_GUID {
+                EVENTS.lock().unwrap().push("reinstall_block_io");
+            }
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_uninstall(
+            _handle: EfiHandle,
+            protocol: *const crate::efi::EfiGuid,
+            _iface: *mut c_void,
+        ) -> EfiStatus {
+            let guid = unsafe { *protocol };
+            if guid == EFI_BLOCK_IO_PROTOCOL_GUID {
+                EVENTS.lock().unwrap().push("uninstall_block_io");
+                EFI_SUCCESS
+            } else if guid == EFI_DEVICE_PATH_PROTOCOL_GUID {
+                EVENTS.lock().unwrap().push("uninstall_dp");
+                if FAIL_DP_UNINSTALL.load(Ordering::SeqCst) { EFI_DEVICE_ERROR } else { EFI_SUCCESS }
+            } else {
+                EFI_UNSUPPORTED
+            }
+        }
+
+        extern "efiapi" fn stub_close(
+            _handle: EfiHandle,
+            _protocol: *const crate::efi::EfiGuid,
+            _agent: EfiHandle,
+            _child: EfiHandle,
+        ) -> EfiStatus {
+            EVENTS.lock().unwrap().push("close_pci_child");
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_free_pool(_buf: *mut c_void) -> EfiStatus {
+            EVENTS.lock().unwrap().push("free_pool");
+            EFI_SUCCESS
+        }
+
+        let mut bs = dummy_boot_services();
+        bs.install_protocol_interface = stub_install;
+        bs.uninstall_protocol_interface = stub_uninstall;
+        bs.close_protocol = stub_close;
+        bs.free_pool = stub_free_pool;
+
+        let mut ctx_uninit = MaybeUninit::<ControllerContext>::zeroed();
+        let ctx_ptr = ctx_uninit.as_mut_ptr();
+        let mut child = ChildBlockDevice {
+            block_io: EfiBlockIoProtocol {
+                revision: EFI_BLOCK_IO_PROTOCOL_REVISION,
+                media: null_mut(),
+                reset: block_io_reset,
+                read_blocks: block_io_read_blocks,
+                write_blocks: block_io_write_blocks,
+                flush_blocks: block_io_flush_blocks,
+            },
+            media: EfiBlockIoMedia {
+                media_id: 1,
+                removable_media: FALSE,
+                media_present: TRUE,
+                logical_partition: FALSE,
+                read_only: FALSE,
+                write_caching: TRUE,
+                block_size: 512,
+                io_align: 0,
+                last_block: 100,
+            },
+            handle: 0x2000usize as EfiHandle,
+            device_path: 0x3000usize as *mut EfiDevicePathProtocol,
+            controller_ctx: ctx_ptr,
+            disk: DiskInfo {
+                phy_id: 0,
+                itct_handle: 8,
+                transport: disk::DiskTransport::Sas,
+                block_size: 512,
+                block_count: 101,
+                model: [0; 40],
+                model_len: 0,
+            },
+            name_utf16: [0; 64],
+        };
+        unsafe {
+            (&raw mut (*ctx_ptr).controller_handle).write(0x1000usize as EfiHandle);
+            (&raw mut (*ctx_ptr).children).write([None; MAX_DISKS]);
+            (*ctx_ptr).children[0] = Some(&raw mut child);
+        }
+
+        // Case 1: DevicePath uninstall fails -> BlockIo must be reinstalled and CloseProtocol must NOT be called.
+        EVENTS.lock().unwrap().clear();
+        FAIL_DP_UNINSTALL.store(true, Ordering::SeqCst);
+        assert!(!teardown_child_by_handle(&raw mut bs, 0x4000usize as EfiHandle, ctx_ptr, child.handle));
+        assert_eq!(*EVENTS.lock().unwrap(), ["uninstall_block_io", "uninstall_dp", "reinstall_block_io"]);
+        assert!(unsafe { (*ctx_ptr).children[0] }.is_some());
+
+        // Case 2: Success path -> BlockIo and DevicePath uninstalled BEFORE CloseProtocol(BY_CHILD_CONTROLLER).
+        EVENTS.lock().unwrap().clear();
+        FAIL_DP_UNINSTALL.store(false, Ordering::SeqCst);
+        assert!(teardown_child_by_handle(&raw mut bs, 0x4000usize as EfiHandle, ctx_ptr, child.handle));
+        assert_eq!(
+            *EVENTS.lock().unwrap(),
+            ["uninstall_block_io", "uninstall_dp", "close_pci_child", "free_pool", "free_pool"]
+        );
+        assert!(unsafe { (*ctx_ptr).children[0] }.is_none());
+    }
+
+    #[test]
+    fn start_disables_dac_before_allocate_buffer_and_releases_controller_on_zero_disks() {
+        extern crate alloc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+        use pm8011_proto::cfg::{Capabilities, CfgTable, SIGNATURE};
+        use pm8011_proto::regs::{
+            CTCFG_BAR0, CTCFG_OFFSET, CTMEM_OFFSET, DB_CFG_COMMIT, DB_SOFT_RESET, FwState, INBOUND_DOORBELL, SCRATCHPAD,
+        };
+        use pm8011_proto::{PROTO_MAJOR, PROTO_MINOR};
+        use std::sync::Mutex;
+
+        static DRIVER_LOCK: Mutex<()> = Mutex::new(());
+        static TRACE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static PCI_IO_PTR: AtomicPtr<EfiPciIoProtocol> = AtomicPtr::new(null_mut());
+        static DMA_STORAGE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        static SCRATCHPAD_VAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        static CFG_BYTES: Mutex<[u8; CfgTable::SIZE]> = Mutex::new([0u8; CfgTable::SIZE]);
+        const ORIG_ATTRS: u64 = EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
+
+        extern "efiapi" fn stub_open_proto(
+            _handle: EfiHandle,
+            protocol: *const crate::efi::EfiGuid,
+            iface: *mut *mut c_void,
+            _agent: EfiHandle,
+            _ctrl: EfiHandle,
+            _attrs: u32,
+        ) -> EfiStatus {
+            if unsafe { *protocol } == EFI_PCI_IO_PROTOCOL_GUID {
+                TRACE.lock().unwrap().push("open_pci");
+                unsafe {
+                    *iface = PCI_IO_PTR.load(Ordering::SeqCst).cast::<c_void>();
+                }
+                EFI_SUCCESS
+            } else {
+                EFI_UNSUPPORTED
+            }
+        }
+
+        extern "efiapi" fn stub_close_proto(
+            _handle: EfiHandle,
+            _protocol: *const crate::efi::EfiGuid,
+            _agent: EfiHandle,
+            _ctrl: EfiHandle,
+        ) -> EfiStatus {
+            TRACE.lock().unwrap().push("close_pci");
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_pci_read(
+            _this: *mut EfiPciIoProtocol,
+            width: EfiPciIoProtocolWidth,
+            offset: u32,
+            _count: usize,
+            buf: *mut c_void,
+        ) -> EfiStatus {
+            if offset == 0x00 && width == EfiPciIoProtocolWidth::Uint32 {
+                let id = u32::from(PCI_VENDOR) | (u32::from(PCI_DEVICE) << 16);
+                unsafe { *buf.cast::<u32>() = id };
+                EFI_SUCCESS
+            } else {
+                EFI_UNSUPPORTED
+            }
+        }
+
+        extern "efiapi" fn stub_pci_write(
+            _this: *mut EfiPciIoProtocol,
+            _width: EfiPciIoProtocolWidth,
+            _offset: u32,
+            _count: usize,
+            _buf: *mut c_void,
+        ) -> EfiStatus {
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_mem_read(
+            _this: *mut EfiPciIoProtocol,
+            _width: EfiPciIoProtocolWidth,
+            _bar: u8,
+            offset: u64,
+            _count: usize,
+            buf: *mut c_void,
+        ) -> EfiStatus {
+            let off = offset as u32;
+            let val = match off {
+                SCRATCHPAD => SCRATCHPAD_VAL.load(Ordering::SeqCst),
+                CTCFG_OFFSET => CTCFG_BAR0,
+                CTMEM_OFFSET => 0x1000,
+                INBOUND_DOORBELL => 0,
+                o if (0x1000..0x1000 + CfgTable::SIZE as u32).contains(&o) => {
+                    let rel = (o - 0x1000) as usize;
+                    let cfg = CFG_BYTES.lock().unwrap();
+                    u32::from_le_bytes([cfg[rel], cfg[rel + 1], cfg[rel + 2], cfg[rel + 3]])
+                }
+                _ => 0,
+            };
+            unsafe { *buf.cast::<u32>() = val };
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_mem_write(
+            _this: *mut EfiPciIoProtocol,
+            _width: EfiPciIoProtocolWidth,
+            _bar: u8,
+            offset: u64,
+            _count: usize,
+            buf: *mut c_void,
+        ) -> EfiStatus {
+            let off = offset as u32;
+            let val = unsafe { *buf.cast::<u32>() };
+            match off {
+                INBOUND_DOORBELL => {
+                    if val & DB_CFG_COMMIT != 0 {
+                        SCRATCHPAD_VAL.store(FwState::Running.to_raw(), Ordering::SeqCst);
+                    }
+                    if val & DB_SOFT_RESET != 0 {
+                        TRACE.lock().unwrap().push("soft_reset");
+                        SCRATCHPAD_VAL.store(FwState::Ready.to_raw(), Ordering::SeqCst);
+                    }
+                }
+                o if (0x1000..0x1000 + CfgTable::SIZE as u32).contains(&o) => {
+                    let rel = (o - 0x1000) as usize;
+                    let mut cfg = CFG_BYTES.lock().unwrap();
+                    cfg[rel..rel + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                _ => {}
+            }
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_attrs(
+            _this: *mut EfiPciIoProtocol,
+            op: EfiPciIoProtocolAttributeOperation,
+            attrs: u64,
+            result: *mut u64,
+        ) -> EfiStatus {
+            match op {
+                EfiPciIoProtocolAttributeOperation::Get => unsafe { *result = ORIG_ATTRS },
+                EfiPciIoProtocolAttributeOperation::Supported => unsafe {
+                    *result = EFI_PCI_IO_ATTRIBUTE_MEMORY
+                        | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER
+                        | EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
+                },
+                EfiPciIoProtocolAttributeOperation::Disable => {
+                    if attrs & EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE != 0 {
+                        TRACE.lock().unwrap().push("disable_dac");
+                    }
+                }
+                EfiPciIoProtocolAttributeOperation::Set => {
+                    assert_eq!(attrs, ORIG_ATTRS);
+                    TRACE.lock().unwrap().push("restore_attrs");
+                }
+                EfiPciIoProtocolAttributeOperation::Enable => {}
+            }
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_alloc_buf(
+            _this: *mut EfiPciIoProtocol,
+            _alloc: EfiAllocateType,
+            _mem: EfiMemoryType,
+            pages: usize,
+            host_addr: *mut *mut c_void,
+            _attrs: u64,
+        ) -> EfiStatus {
+            TRACE.lock().unwrap().push("alloc_buf");
+            let mut storage = DMA_STORAGE.lock().unwrap();
+            *storage = vec![0u8; pages * 4096];
+            unsafe { *host_addr = storage.as_mut_ptr().cast::<c_void>() };
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_free_buf(_this: *mut EfiPciIoProtocol, _pages: usize, _host: *mut c_void) -> EfiStatus {
+            TRACE.lock().unwrap().push("free_buf");
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_map(
+            _this: *mut EfiPciIoProtocol,
+            _op: EfiPciIoProtocolOperation,
+            _host: *mut c_void,
+            _bytes: *mut usize,
+            dev_addr: *mut EfiPhysicalAddress,
+            mapping: *mut *mut c_void,
+        ) -> EfiStatus {
+            unsafe {
+                *dev_addr = 0x0010_0000;
+                *mapping = 0x5555usize as *mut c_void;
+            }
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_unmap(_this: *mut EfiPciIoProtocol, _mapping: *mut c_void) -> EfiStatus {
+            TRACE.lock().unwrap().push("unmap");
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_flush(_this: *mut EfiPciIoProtocol) -> EfiStatus {
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_get_loc(
+            _this: *mut EfiPciIoProtocol,
+            _s: *mut usize,
+            _b: *mut usize,
+            _d: *mut usize,
+            _f: *mut usize,
+        ) -> EfiStatus {
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_get_bar(
+            _this: *mut EfiPciIoProtocol,
+            _bar: u8,
+            _sup: *mut u64,
+            _res: *mut *mut c_void,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+
+        let _guard = DRIVER_LOCK.lock().unwrap();
+        TRACE.lock().unwrap().clear();
+        SCRATCHPAD_VAL.store(FwState::Ready.to_raw(), Ordering::SeqCst);
+        // Firmware with no SAS_STP/SAS_SSP capabilities -> scan_disks returns 0 disks immediately.
+        let cfg = CfgTable {
+            signature: SIGNATURE,
+            proto_major: PROTO_MAJOR,
+            proto_minor: PROTO_MINOR,
+            capabilities: Capabilities::DMA_64BIT.raw(),
+            max_queues: 4,
+            max_queue_depth: 64,
+            max_sgl_entries: 64,
+            max_phys: 8,
+            max_transfer_bytes: 0x0010_0000,
+            active_state: FwState::Ready.to_raw(),
+            ..CfgTable::zeroed()
+        };
+        *CFG_BYTES.lock().unwrap() = cfg.to_bytes();
+
+        let mut pci_io = EfiPciIoProtocol {
+            poll_mem: core::ptr::null(),
+            poll_io: core::ptr::null(),
+            mem: crate::efi::EfiPciIoProtocolAccess { read: stub_mem_read, write: stub_mem_write },
+            io: crate::efi::EfiPciIoProtocolAccess { read: stub_mem_read, write: stub_mem_write },
+            pci: crate::efi::EfiPciIoProtocolConfigAccess { read: stub_pci_read, write: stub_pci_write },
+            copy_mem: core::ptr::null(),
+            map: stub_map,
+            unmap: stub_unmap,
+            allocate_buffer: stub_alloc_buf,
+            free_buffer: stub_free_buf,
+            flush: stub_flush,
+            get_location: stub_get_loc,
+            attributes: stub_attrs,
+            get_bar_attributes: stub_get_bar,
+            set_bar_attributes: core::ptr::null(),
+            rom_size: 0,
+            rom_image: null_mut(),
+        };
+        PCI_IO_PTR.store(&raw mut pci_io, Ordering::SeqCst);
+
+        let mut bs = dummy_boot_services();
+        bs.open_protocol = stub_open_proto;
+        bs.close_protocol = stub_close_proto;
+        let prev_bs = BOOT_SERVICES.swap(&raw mut bs, Ordering::SeqCst);
+
+        let mut binding = EfiDriverBindingProtocol {
+            supported: driver_binding_supported,
+            start: driver_binding_start,
+            stop: driver_binding_stop,
+            version: DRIVER_VERSION,
+            image_handle: 0x100usize as EfiHandle,
+            driver_binding_handle: 0x100usize as EfiHandle,
+        };
+        let ctrl_handle = 0x200usize as EfiHandle;
+
+        // Invalid RemainingDevicePath (non-End, non-SCSI) must be rejected in Supported() without opening PciIo.
+        let mut bad_dp = EfiDevicePathProtocol { node_type: 0x01, sub_type: 0x01, length: [6, 0] };
+        assert_eq!(driver_binding_supported(&raw mut binding, ctrl_handle, &raw mut bad_dp), EFI_UNSUPPORTED);
+        assert!(TRACE.lock().unwrap().is_empty());
+
+        // Start() with 0 disks must disable DAC before AllocateBuffer, then soft_reset, free DMA, restore attrs,
+        // close PciIo, and return EFI_NOT_FOUND.
+        let status = driver_binding_start(&raw mut binding, ctrl_handle, null_mut());
+        BOOT_SERVICES.store(prev_bs, Ordering::SeqCst);
+
+        assert_eq!(status, EFI_NOT_FOUND);
+        assert_eq!(
+            *TRACE.lock().unwrap(),
+            ["open_pci", "disable_dac", "alloc_buf", "soft_reset", "unmap", "free_buf", "restore_attrs", "close_pci"]
+        );
     }
 }

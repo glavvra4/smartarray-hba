@@ -14,7 +14,7 @@
 
 /* Must match pm8011_bios.h */
 .equ PM8011_BIOS_STATE_OFF,	0x0040
-.equ PM8011_BIOS_STACK_TOP,	0x2000
+.equ PM8011_BIOS_STACK_TOP,	0x3000
 .equ PM8011_SCRATCH_CALLER_SP,	0x0000
 .equ PM8011_SCRATCH_CALLER_SS,	0x0002
 .equ PM8011_SCRATCH_ORIG_OFF,	0x0004
@@ -93,7 +93,9 @@ g_state_seg:
 /*
  * PCI Option ROM POST initialization entry.
  * On entry: AX = PCI Bus/Device/Function (BDF).
- * Returns:  AX = 0x0000 via retf; all other registers preserved.
+ * Returns:  AX = 0x0120 (BBS 1.01 DDIM: IPL + INT 13h block device attached)
+ *           when num_drives > 0, or AX = 0x0000 when 0/skipped;
+ *           all other registers preserved.
  */
 rom_init_entry:
 	pushal
@@ -118,11 +120,19 @@ rom_init_entry:
 	calll pm8011_rom_init
 	addl $4, %esp
 
+	/* Patch saved AX inside pushal frame ([sp+34]) with BBS 1.01 DDIM status */
+	xorw %dx, %dx
+	testb %al, %al
+	jz 1f
+	movw $0x0120, %dx
+1:
+	movw %sp, %bp
+	movw %dx, 34(%bp)
+
 	popfw
 	popw %es
 	popw %ds
 	popal
-	xorw %ax, %ax
 	lretw
 
 /*
@@ -578,6 +588,18 @@ bios_enable_a20_raw:
  * BAR4 32-bit I/O Port Access (Zero PM switches on INT 13h hot path!)
  * ========================================================================= */
 
+/* uint8_t bios_io_in8(uint16_t port) */
+	.global bios_io_in8
+bios_io_in8:
+	pushl %ebp
+	movl %esp, %ebp
+	movw 8(%bp), %dx
+	inb %dx, %al
+	movzbl %al, %eax
+	movl %ebp, %esp
+	popl %ebp
+	retl
+
 /* uint32_t bios_io_in32(uint16_t port) */
 	.global bios_io_in32
 bios_io_in32:
@@ -679,10 +701,16 @@ bios_putc:
 	pushl %ebp
 	movl %esp, %ebp
 	pushl %ebx
+	pushl %esi
+	pushl %edi
 	movb 8(%bp), %al
+	pushl %ebp
 	movb $0x0e, %ah
 	movw $0x0007, %bx		/* page 0, light grey */
 	int $0x10
+	popl %ebp
+	popl %edi
+	popl %esi
 	popl %ebx
 	movl %ebp, %esp
 	popl %ebp
@@ -695,17 +723,25 @@ bios_puts_cs:
 	movl %esp, %ebp
 	pushl %ebx
 	pushl %esi
+	pushl %edi
 	movw 8(%bp), %si
-	movw $0x0007, %bx
 1:
 	movb %cs:(%si), %al
 	testb %al, %al
 	jz 2f
 	incw %si
+	pushl %ebp
+	pushl %esi
+	pushl %edi
 	movb $0x0e, %ah
+	movw $0x0007, %bx
 	int $0x10
+	popl %edi
+	popl %esi
+	popl %ebp
 	jmp 1b
 2:
+	popl %edi
 	popl %esi
 	popl %ebx
 	movl %ebp, %esp
@@ -943,6 +979,13 @@ bios_get_cs:
 	.global bios_get_int13_isr_off
 bios_get_int13_isr_off:
 	movl $int13_isr, %eax
+	retl
+
+/* uint16_t bios_get_state_seg(void) */
+	.global bios_get_state_seg
+bios_get_state_seg:
+	xorl %eax, %eax
+	movw %cs:g_state_seg, %ax
 	retl
 
 /* void bios_set_state_seg(uint16_t seg) -- ONLY valid during POST init_entry */

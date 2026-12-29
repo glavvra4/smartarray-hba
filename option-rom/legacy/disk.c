@@ -14,6 +14,7 @@
 /* SCSI opcodes */
 #define SCSI_OP_TUR			0x00u
 #define SCSI_OP_INQUIRY			0x12u
+#define SCSI_OP_START_STOP_UNIT		0x1bu
 #define SCSI_OP_READ_CAPACITY_10	0x25u
 #define SCSI_OP_READ_10			0x28u
 #define SCSI_OP_WRITE_10		0x2au
@@ -22,8 +23,30 @@
 #define SCSI_OP_SERVICE_ACTION_IN_16	0x9eu
 #define SCSI_SA_READ_CAPACITY_16	0x10u
 
-#define IO_TIMEOUT_TICKS		182u	/* ~10 seconds */
-#define PROBE_TIMEOUT_TICKS		91u	/* ~5 seconds */
+/* SAM-4 status & SPC sense codes */
+#define SCSI_STATUS_CHECK_CONDITION	0x02u
+#define SCSI_STATUS_BUSY		0x08u
+#define SCSI_DATAPRES_SENSE		2u
+#define SCSI_SENSE_NOT_READY		0x02u
+#define SCSI_SENSE_UNIT_ATTENTION	0x06u
+#define SCSI_ASC_NOT_READY		0x04u
+#define SCSI_ASCQ_BECOMING_READY	0x01u
+#define SCSI_ASCQ_INIT_CMD_REQUIRED	0x02u
+
+/* ATA status register error bits (ERR | DF) */
+#define ATA_STATUS_ERR_DF_MASK		0x21u
+
+#define IO_TIMEOUT_MS			PM8011_BIOS_HOST_IO_TIMEOUT_MS
+#define PROBE_TIMEOUT_MS		15000u
+
+#define PHY_SCAN_MAX_WAIT_MS		15000u
+#define PHY_SCAN_POLL_MS		100u
+#define PHY_SCAN_SETTLE_MS		2000u
+#define PHY_SCAN_EMPTY_WAIT_MS		2500u
+
+#define TUR_MAX_WAIT_MS			20000u
+#define TUR_POLL_MS			500u
+#define SAS_UA_BUSY_RETRIES		3u
 
 struct phy_snapshot {
 	uint16_t itct_handle;
@@ -205,11 +228,45 @@ void pm8011_build_ata_rw_fis(uint8_t fis[20], bool is_write, bool lba48,
 	}
 }
 
+bool pm8011_parse_scsi_sense(const uint8_t *sense, uint16_t len,
+			     struct pm8011_scsi_sense *out)
+{
+	uint8_t code;
+
+	out->valid = 0u;
+	out->key = 0u;
+	out->asc = 0u;
+	out->ascq = 0u;
+	if (!sense || len == 0u)
+		return false;
+
+	code = (uint8_t)(sense[0] & 0x7fu);
+	if (code == 0x70u || code == 0x71u) {
+		if (len < 3u)
+			return false;
+		out->key = (uint8_t)(sense[2] & 0x0fu);
+		out->asc = len > 12u ? sense[12] : 0u;
+		out->ascq = len > 13u ? sense[13] : 0u;
+		out->valid = 1u;
+		return true;
+	}
+	if (code == 0x72u || code == 0x73u) {
+		if (len < 2u)
+			return false;
+		out->key = (uint8_t)(sense[1] & 0x0fu);
+		out->asc = len > 2u ? sense[2] : 0u;
+		out->ascq = len > 3u ? sense[3] : 0u;
+		out->valid = 1u;
+		return true;
+	}
+	return false;
+}
+
 void pm8011_build_scsi_rw_cdb(uint8_t cdb[16], uint8_t *cdb_len,
 			      bool is_write, uint64_t lba, uint16_t count)
 {
 	rom_memzero(cdb, 16u);
-	if (lba <= 0xffffffffULL) {
+	if (lba <= 0xffffffffULL && (uint64_t)count <= 0xffffffffULL - lba) {
 		cdb[0] = is_write ? SCSI_OP_WRITE_10 : SCSI_OP_READ_10;
 		put_be32(cdb + 2, (uint32_t)lba);
 		put_be16(cdb + 7, count);
@@ -239,21 +296,28 @@ static uint32_t aux_phys(const struct pm8011_bios_state *st)
 static int exec_phy_info(struct pm8011_bios_state *st)
 {
 	struct pm8011_bios_sqe sqe;
+	struct pm8011_bios_cqe cqe;
+	int sc;
 
 	rom_memzero(&sqe, sizeof(sqe));
 	sqe.opcode = PM8011_BIOS_OP_PHY_INFO;
 	sqe.flags = PM8011_BIOS_SQE_DIR_FROM_DEV;
 	sqe.data_len = (uint32_t)(PM8011_BIOS_MAX_PHYS * sizeof(struct pm8011_bios_phy_entry));
 	sqe.sgl_addr = bounce_phys(st);
-	return pm8011_submit_sync(st, &sqe, NULL, PROBE_TIMEOUT_TICKS);
+	sc = pm8011_submit_sync(st, &sqe, &cqe, PROBE_TIMEOUT_MS);
+	if (sc == (int)PM8011_BIOS_SC_OK && cqe.residual != 0u)
+		return (int)PM8011_BIOS_SC_DMA_ERROR;
+	return sc;
 }
 
 static int exec_stp(struct pm8011_bios_state *st, uint16_t handle,
 		    const uint8_t fis[20], uint8_t stp_proto, uint16_t dir,
-		    uint32_t data_len, uint16_t timeout_ticks)
+		    uint32_t data_len, uint16_t timeout_ms)
 {
 	struct pm8011_bios_sqe sqe;
+	struct pm8011_bios_cqe cqe;
 	struct pm8011_bios_stp_cmd *stp = (struct pm8011_bios_stp_cmd *)sqe.cmd;
+	int sc;
 
 	rom_memzero(&sqe, sizeof(sqe));
 	sqe.opcode = PM8011_BIOS_OP_STP_EXEC;
@@ -268,16 +332,34 @@ static int exec_stp(struct pm8011_bios_state *st, uint16_t handle,
 	stp->protocol = stp_proto;
 	stp->aux_len = PM8011_BIOS_FIS_SIZE;
 
-	return pm8011_submit_sync(st, &sqe, NULL, timeout_ticks);
+	sc = pm8011_submit_sync(st, &sqe, &cqe, timeout_ms);
+	if (sc == (int)PM8011_BIOS_SC_OK) {
+		if ((cqe.detail & ATA_STATUS_ERR_DF_MASK) != 0u)
+			return (int)PM8011_BIOS_SC_DEVICE_ERROR;
+		if (cqe.residual != 0u)
+			return (int)PM8011_BIOS_SC_DMA_ERROR;
+	}
+	return sc;
 }
 
 static int exec_ssp(struct pm8011_bios_state *st, uint16_t handle,
 		    const uint8_t *cdb, uint8_t cdb_len, uint16_t dir,
-		    uint32_t data_len, uint16_t timeout_ticks)
+		    uint32_t data_len, uint16_t timeout_ms,
+		    bool allow_residual,
+		    uint8_t *out_scsi_status,
+		    struct pm8011_scsi_sense *out_sense)
 {
 	struct pm8011_bios_sqe sqe;
+	struct pm8011_bios_cqe cqe;
 	struct pm8011_bios_ssp_cmd *ssp = (struct pm8011_bios_ssp_cmd *)sqe.cmd;
+	int sc;
 
+	if (out_scsi_status)
+		*out_scsi_status = 0u;
+	if (out_sense)
+		rom_memzero(out_sense, sizeof(*out_sense));
+
+	rom_memzero(st->aux, PM8011_BIOS_AUX_SIZE);
 	rom_memzero(&sqe, sizeof(sqe));
 	sqe.opcode = PM8011_BIOS_OP_SSP_EXEC;
 	sqe.flags = dir;
@@ -292,7 +374,62 @@ static int exec_ssp(struct pm8011_bios_state *st, uint16_t handle,
 	ssp->aux_len = PM8011_BIOS_AUX_SIZE;
 	ssp->cdb_len = cdb_len;
 
-	return pm8011_submit_sync(st, &sqe, NULL, timeout_ticks);
+	sc = pm8011_submit_sync(st, &sqe, &cqe, timeout_ms);
+	if (sc == (int)PM8011_BIOS_SC_OK) {
+		if (!allow_residual && cqe.residual != 0u)
+			return (int)PM8011_BIOS_SC_DMA_ERROR;
+		if (allow_residual && data_len > 0u && cqe.residual > data_len - 5u)
+			return (int)PM8011_BIOS_SC_DMA_ERROR;
+		return sc;
+	}
+
+	if (sc == (int)PM8011_BIOS_SC_DEVICE_ERROR) {
+		uint8_t scsi_status = (uint8_t)(cqe.detail & 0xffu);
+		uint8_t sense_len = (uint8_t)((cqe.detail >> 8) & 0xffu);
+		uint8_t data_pres = (uint8_t)((cqe.detail >> 16) & 0xffu);
+
+		if (out_scsi_status)
+			*out_scsi_status = scsi_status;
+		if (out_sense && data_pres == SCSI_DATAPRES_SENSE && sense_len > 0u)
+			(void)pm8011_parse_scsi_sense(st->aux, sense_len, out_sense);
+	}
+	return sc;
+}
+
+static int exec_ssp_retry(struct pm8011_bios_state *st, uint16_t handle,
+			  const uint8_t *cdb, uint8_t cdb_len, uint16_t dir,
+			  uint32_t data_len, uint16_t timeout_ms,
+			  bool allow_residual)
+{
+	unsigned int attempt;
+	int sc = (int)PM8011_BIOS_SC_DEVICE_ERROR;
+
+	for (attempt = 0u; attempt <= SAS_UA_BUSY_RETRIES; attempt++) {
+		uint8_t scsi_status = 0u;
+		struct pm8011_scsi_sense sense;
+
+		sc = exec_ssp(st, handle, cdb, cdb_len, dir, data_len,
+			      timeout_ms, allow_residual, &scsi_status, &sense);
+		if (sc == (int)PM8011_BIOS_SC_OK)
+			return sc;
+		if (attempt < SAS_UA_BUSY_RETRIES) {
+			if (sc == (int)PM8011_BIOS_SC_DEVICE_ERROR &&
+			    scsi_status == SCSI_STATUS_CHECK_CONDITION &&
+			    sense.valid &&
+			    sense.key == SCSI_SENSE_UNIT_ATTENTION) {
+				pm8011_delay_ms(10u);
+				continue;
+			}
+			if (sc == (int)PM8011_BIOS_SC_BUSY ||
+			    (sc == (int)PM8011_BIOS_SC_DEVICE_ERROR &&
+			     scsi_status == SCSI_STATUS_BUSY)) {
+				pm8011_delay_ms(50u);
+				continue;
+			}
+		}
+		return sc;
+	}
+	return sc;
 }
 
 static bool probe_sata_disk(struct pm8011_bios_state *st,
@@ -308,7 +445,7 @@ static bool probe_sata_disk(struct pm8011_bios_state *st,
 	fis[2] = ATA_CMD_IDENTIFY_DEVICE;
 
 	sc = exec_stp(st, phy->itct_handle, fis, PM8011_BIOS_STP_PIO,
-		      PM8011_BIOS_SQE_DIR_FROM_DEV, 512u, PROBE_TIMEOUT_TICKS);
+		      PM8011_BIOS_SQE_DIR_FROM_DEV, 512u, PROBE_TIMEOUT_MS);
 	if (sc != (int)PM8011_BIOS_SC_OK)
 		return false;
 
@@ -322,6 +459,82 @@ static bool probe_sata_disk(struct pm8011_bios_state *st,
 	return true;
 }
 
+static bool wait_sas_tur_ready(struct pm8011_bios_state *st, uint16_t handle)
+{
+	uint8_t cdb[16];
+	uint16_t waited_ms = 0u;
+	unsigned int ua_busy_retries = 0u;
+	bool start_sent = false;
+
+	for (;;) {
+		uint8_t scsi_status = 0u;
+		struct pm8011_scsi_sense sense;
+		int sc;
+
+		rom_memzero(cdb, sizeof(cdb));
+		cdb[0] = SCSI_OP_TUR;
+		sc = exec_ssp(st, handle, cdb, 6u, PM8011_BIOS_SQE_DIR_NONE, 0u,
+			      PROBE_TIMEOUT_MS, false, &scsi_status, &sense);
+		if (sc == (int)PM8011_BIOS_SC_OK)
+			return true;
+
+		if (sc == (int)PM8011_BIOS_SC_BUSY ||
+		    (sc == (int)PM8011_BIOS_SC_DEVICE_ERROR &&
+		     scsi_status == SCSI_STATUS_BUSY)) {
+			if (ua_busy_retries >= SAS_UA_BUSY_RETRIES)
+				return false;
+			ua_busy_retries++;
+			pm8011_delay_ms(50u);
+			continue;
+		}
+
+		if (sc != (int)PM8011_BIOS_SC_DEVICE_ERROR ||
+		    scsi_status != SCSI_STATUS_CHECK_CONDITION ||
+		    !sense.valid)
+			return false;
+
+		if (sense.key == SCSI_SENSE_UNIT_ATTENTION) {
+			if (ua_busy_retries >= SAS_UA_BUSY_RETRIES)
+				return false;
+			ua_busy_retries++;
+			pm8011_delay_ms(10u);
+			continue;
+		}
+
+		if (sense.key == SCSI_SENSE_NOT_READY &&
+		    sense.asc == SCSI_ASC_NOT_READY &&
+		    sense.ascq == SCSI_ASCQ_INIT_CMD_REQUIRED) {
+			if (!start_sent) {
+				rom_memzero(cdb, sizeof(cdb));
+				cdb[0] = SCSI_OP_START_STOP_UNIT;
+				cdb[4] = 0x01u; /* START=1 */
+				(void)exec_ssp(st, handle, cdb, 6u,
+					       PM8011_BIOS_SQE_DIR_NONE, 0u,
+					       PROBE_TIMEOUT_MS, false,
+					       NULL, NULL);
+				start_sent = true;
+			}
+			if (waited_ms >= TUR_MAX_WAIT_MS)
+				return false;
+			pm8011_delay_ms(TUR_POLL_MS);
+			waited_ms = (uint16_t)(waited_ms + TUR_POLL_MS);
+			continue;
+		}
+
+		if (sense.key == SCSI_SENSE_NOT_READY &&
+		    sense.asc == SCSI_ASC_NOT_READY &&
+		    sense.ascq == SCSI_ASCQ_BECOMING_READY) {
+			if (waited_ms >= TUR_MAX_WAIT_MS)
+				return false;
+			pm8011_delay_ms(TUR_POLL_MS);
+			waited_ms = (uint16_t)(waited_ms + TUR_POLL_MS);
+			continue;
+		}
+
+		return false;
+	}
+}
+
 static bool probe_sas_disk(struct pm8011_bios_state *st,
 			   const struct phy_snapshot *phy,
 			   struct pm8011_bios_disk *disk)
@@ -329,30 +542,19 @@ static bool probe_sas_disk(struct pm8011_bios_state *st,
 	uint8_t cdb[16];
 	uint32_t last_lba32 = 0, blk_len = 0;
 	uint64_t last_lba64 = 0;
-	unsigned int attempt;
-	int sc = -1;
+	int sc;
 
-	/* TEST UNIT READY: up to 5 retries to clear Unit Attention / spin-up */
-	rom_memzero(cdb, sizeof(cdb));
-	cdb[0] = SCSI_OP_TUR;
-	for (attempt = 0; attempt < 5u; attempt++) {
-		sc = exec_ssp(st, phy->itct_handle, cdb, 6u,
-			      PM8011_BIOS_SQE_DIR_NONE, 0u, PROBE_TIMEOUT_TICKS);
-		if (sc == (int)PM8011_BIOS_SC_OK)
-			break;
-		if (sc != (int)PM8011_BIOS_SC_DEVICE_ERROR)
-			return false;
-		pm8011_delay_ticks(9u);	/* ~0.5 s between retries */
-	}
-	if (sc != (int)PM8011_BIOS_SC_OK)
+	if (!wait_sas_tur_ready(st, phy->itct_handle))
 		return false;
 
-	/* INQUIRY (36 bytes) */
+	/* INQUIRY (36 bytes): zero bounce first so short INQUIRY transfers stay clean */
+	rom_memzero(st->bounce, 36u);
 	rom_memzero(cdb, sizeof(cdb));
 	cdb[0] = SCSI_OP_INQUIRY;
 	cdb[4] = 36u;
-	sc = exec_ssp(st, phy->itct_handle, cdb, 6u,
-		      PM8011_BIOS_SQE_DIR_FROM_DEV, 36u, PROBE_TIMEOUT_TICKS);
+	sc = exec_ssp_retry(st, phy->itct_handle, cdb, 6u,
+			    PM8011_BIOS_SQE_DIR_FROM_DEV, 36u,
+			    PROBE_TIMEOUT_MS, true);
 	if (sc != (int)PM8011_BIOS_SC_OK)
 		return false;
 	if (!pm8011_parse_scsi_inquiry(st->bounce, disk))
@@ -361,8 +563,9 @@ static bool probe_sas_disk(struct pm8011_bios_state *st,
 	/* READ CAPACITY(10) */
 	rom_memzero(cdb, sizeof(cdb));
 	cdb[0] = SCSI_OP_READ_CAPACITY_10;
-	sc = exec_ssp(st, phy->itct_handle, cdb, 10u,
-		      PM8011_BIOS_SQE_DIR_FROM_DEV, 8u, PROBE_TIMEOUT_TICKS);
+	sc = exec_ssp_retry(st, phy->itct_handle, cdb, 10u,
+			    PM8011_BIOS_SQE_DIR_FROM_DEV, 8u,
+			    PROBE_TIMEOUT_MS, false);
 	if (sc != (int)PM8011_BIOS_SC_OK)
 		return false;
 	if (!pm8011_parse_scsi_rc10(st->bounce, &last_lba32, &blk_len))
@@ -374,9 +577,9 @@ static bool probe_sas_disk(struct pm8011_bios_state *st,
 		cdb[0] = SCSI_OP_SERVICE_ACTION_IN_16;
 		cdb[1] = SCSI_SA_READ_CAPACITY_16;
 		cdb[13] = 32u;
-		sc = exec_ssp(st, phy->itct_handle, cdb, 16u,
-			      PM8011_BIOS_SQE_DIR_FROM_DEV, 32u,
-			      PROBE_TIMEOUT_TICKS);
+		sc = exec_ssp_retry(st, phy->itct_handle, cdb, 16u,
+				    PM8011_BIOS_SQE_DIR_FROM_DEV, 32u,
+				    PROBE_TIMEOUT_MS, false);
 		if (sc != (int)PM8011_BIOS_SC_OK)
 			return false;
 		if (!pm8011_parse_scsi_rc16(st->bounce, &last_lba64, &blk_len))
@@ -397,57 +600,84 @@ static bool probe_sas_disk(struct pm8011_bios_state *st,
 	return true;
 }
 
-static unsigned int snapshot_phys(struct pm8011_bios_state *st,
-				  struct phy_snapshot snaps[PM8011_BIOS_MAX_PHYS])
+static uint8_t snapshot_phys(struct pm8011_bios_state *st,
+			     struct phy_snapshot snaps[PM8011_BIOS_MAX_PHYS],
+			     unsigned int *ready_count,
+			     unsigned int *trans_count)
 {
 	const struct pm8011_bios_phy_entry *entries =
 		(const struct pm8011_bios_phy_entry *)st->bounce;
-	unsigned int i, up_count = 0;
+	unsigned int i, ready = 0u, trans = 0u;
+	uint8_t ready_mask = 0u;
 
-	for (i = 0; i < PM8011_BIOS_MAX_PHYS; i++) {
+	for (i = 0u; i < PM8011_BIOS_MAX_PHYS; i++) {
 		snaps[i].phy_id = entries[i].phy_id;
 		snaps[i].link_state = entries[i].link_state;
 		snaps[i].protocol = entries[i].protocol;
 		snaps[i].itct_handle = entries[i].itct_handle;
-		if (entries[i].link_state == PM8011_BIOS_LINK_UP &&
-		    entries[i].itct_handle != PM8011_BIOS_NO_HANDLE &&
-		    entries[i].itct_handle >= PM8011_BIOS_MAX_PHYS)
-			up_count++;
+		if (entries[i].link_state == PM8011_BIOS_LINK_UP) {
+			if (entries[i].itct_handle != PM8011_BIOS_NO_HANDLE &&
+			    entries[i].itct_handle >= PM8011_BIOS_MAX_PHYS) {
+				ready++;
+				ready_mask |= (uint8_t)(1u << i);
+			} else if (entries[i].itct_handle == PM8011_BIOS_NO_HANDLE) {
+				trans++;
+			}
+		}
 	}
-	return up_count;
+	*ready_count = ready;
+	*trans_count = trans;
+	return ready_mask;
 }
 
 uint8_t pm8011_scan_disks(struct pm8011_bios_state *st, bool did_reset)
 {
 	struct phy_snapshot snaps[PM8011_BIOS_MAX_PHYS];
-	unsigned int up_count = 0;
-	unsigned int poll, i;
-	uint8_t found = 0;
+	unsigned int ready_count = 0u, trans_count = 0u, i;
+	uint16_t elapsed_ms = 0u, last_discovery_ms = 0u;
+	uint8_t prev_ready_mask = 0u;
+	bool had_ready = false;
+	uint8_t found = 0u;
 
-	/* Wait briefly for PHYs to link up (especially after DB_SOFT_RESET) */
-	if (did_reset)
-		pm8011_delay_ticks(9u);	/* ~0.5 s initial settle */
+	(void)did_reset;
 
-	for (poll = 0; poll < 12u; poll++) {
+	for (;;) {
+		uint8_t ready_mask;
+
 		if (exec_phy_info(st) != (int)PM8011_BIOS_SC_OK)
 			return 0;
-		up_count = snapshot_phys(st, snaps);
-		if (up_count > 0u) {
-			/* Brief settle so sibling PHYs finish negotiating too */
-			if (did_reset && poll == 0u) {
-				pm8011_delay_ticks(4u);
-				if (exec_phy_info(st) == (int)PM8011_BIOS_SC_OK)
-					up_count = snapshot_phys(st, snaps);
+
+		ready_mask = snapshot_phys(st, snaps, &ready_count, &trans_count);
+		if (ready_count > 0u) {
+			if (!had_ready || ready_mask != prev_ready_mask) {
+				prev_ready_mask = ready_mask;
+				last_discovery_ms = elapsed_ms;
+				had_ready = true;
 			}
+			if (trans_count == 0u) {
+				if (ready_count == PM8011_BIOS_MAX_PHYS)
+					break;
+				if ((uint16_t)(elapsed_ms - last_discovery_ms) >=
+				    PHY_SCAN_SETTLE_MS)
+					break;
+			}
+		} else if (trans_count == 0u &&
+			   elapsed_ms >= PHY_SCAN_EMPTY_WAIT_MS) {
+			/* All 8 PHYs stayed down on an empty HBA: exit promptly */
 			break;
 		}
-		pm8011_delay_ticks(3u);	/* ~165 ms per poll, ~2 s total */
+
+		if (elapsed_ms >= PHY_SCAN_MAX_WAIT_MS)
+			break;
+
+		pm8011_delay_ms(PHY_SCAN_POLL_MS);
+		elapsed_ms = (uint16_t)(elapsed_ms + PHY_SCAN_POLL_MS);
 	}
 
-	if (up_count == 0u)
+	if (ready_count == 0u)
 		return 0;
 
-	for (i = 0; i < PM8011_BIOS_MAX_PHYS && found < PM8011_BIOS_MAX_PHYS; i++) {
+	for (i = 0u; i < PM8011_BIOS_MAX_PHYS && found < PM8011_BIOS_MAX_PHYS; i++) {
 		struct pm8011_bios_disk *disk = &st->disks[found];
 
 		if (snaps[i].link_state != PM8011_BIOS_LINK_UP ||
@@ -492,14 +722,14 @@ uint8_t pm8011_disk_rw_bounce(struct pm8011_bios_state *st,
 		pm8011_build_ata_rw_fis(fis, is_write, disk->lba48 != 0u,
 					lba, count);
 		sc = exec_stp(st, disk->itct_handle, fis, PM8011_BIOS_STP_DMA,
-			      dir, bytes, IO_TIMEOUT_TICKS);
+			      dir, bytes, IO_TIMEOUT_MS);
 	} else if (disk->protocol == PM8011_BIOS_PROTO_SAS_SSP) {
 		uint8_t cdb[16];
 		uint8_t cdb_len = 0;
 
 		pm8011_build_scsi_rw_cdb(cdb, &cdb_len, is_write, lba, count);
-		sc = exec_ssp(st, disk->itct_handle, cdb, cdb_len,
-			      dir, bytes, IO_TIMEOUT_TICKS);
+		sc = exec_ssp_retry(st, disk->itct_handle, cdb, cdb_len,
+				    dir, bytes, IO_TIMEOUT_MS, false);
 	} else {
 		return INT13_ERR_CONTROLLER;
 	}

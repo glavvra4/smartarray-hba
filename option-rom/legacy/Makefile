@@ -5,11 +5,13 @@ CC		?= gcc
 LD		?= ld
 OBJCOPY		?= objcopy
 PYTHON		?= python3
+VERSION		?= 0.2.0
 
 GCC_INC		:= $(shell $(CC) -print-file-name=include)
 
 ROM_CFLAGS	:= -m16 -Os -std=c11 -ffreestanding -nostdinc -isystem $(GCC_INC) \
 		   -Wall -Wextra -Werror \
+		   -DPM8011_ROM_VERSION=\"$(VERSION)\" \
 		   -fno-pic -fno-pie -fno-stack-protector -fno-jump-tables \
 		   -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		   -fno-delete-null-pointer-checks -fno-strict-aliasing \
@@ -21,6 +23,7 @@ ROM_LDFLAGS	:= -m elf_i386 -T rom.ld --gc-sections -nostdlib -z noexecstack
 
 HOST_CFLAGS	:= -std=c11 -O1 -g -Wall -Wextra -Werror \
 		   -fsanitize=address,undefined -fno-omit-frame-pointer \
+		   -DPM8011_ROM_VERSION=\"$(VERSION)\" \
 		   -DPM8011_BIOS_HOST_TEST
 
 ROM_OBJS	:= head.o pm8011_hw.o disk.o int13.o

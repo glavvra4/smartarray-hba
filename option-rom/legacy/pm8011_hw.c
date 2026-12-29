@@ -4,8 +4,13 @@
  */
 #include "pm8011_bios.h"
 
-#define BDA_TICKS_PER_SEC	18u
-#define POLL_SPIN_LIMIT		0x10000000u
+#define PORT61_ADDR		0x0061u
+#define PORT61_REFRESH_BIT	0x10u
+#define PORT61_EDGES_PER_MS	66u	/* 66 * 15.085 us ~= 996 us */
+#define BDA_TICK_MS		55u	/* 1000 / 18.2065 ~= 54.9 ms */
+#define FALLBACK_SPINS_PER_MS	65536u	/* safety bound if neither port 0x61 nor BDA ticks */
+#define DOORBELL_TIMEOUT_MS	5000u
+#define FAULT_RESET_TIMEOUT_MS	500u
 
 /* -------------------------------------------------------------------------
  * Freestanding memory & console helpers
@@ -113,48 +118,85 @@ void pm8011_cfg_write32(const struct pm8011_bios_state *st, uint16_t off,
 }
 
 /* -------------------------------------------------------------------------
- * Rollover-safe BDA 18.2 Hz timer helpers
+ * IF=0-safe monotonic millisecond timer (Port 0x61 bit 4 + BDA tick fallback)
  * ------------------------------------------------------------------------- */
 
-void pm8011_delay_ticks(uint16_t ticks)
-{
-	uint32_t prev = bios_bda_ticks32();
-	uint32_t elapsed = 0;
-	uint32_t spins = 0;
+struct pm8011_timer {
+	uint32_t last_bda;
+	uint32_t elapsed_ms;
+	uint32_t spins;
+	uint8_t last_p61;
+	uint8_t edges;
+};
 
-	while (elapsed < ticks && spins < POLL_SPIN_LIMIT) {
+static void timer_init(struct pm8011_timer *t)
+{
+	t->last_bda = bios_bda_ticks32();
+	t->last_p61 = (uint8_t)(bios_io_in8(PORT61_ADDR) & PORT61_REFRESH_BIT);
+	t->elapsed_ms = 0u;
+	t->spins = 0u;
+	t->edges = 0u;
+}
+
+static uint32_t timer_step(struct pm8011_timer *t)
+{
+	uint8_t p61 = (uint8_t)(bios_io_in8(PORT61_ADDR) & PORT61_REFRESH_BIT);
+
+	if (p61 != t->last_p61) {
+		t->last_p61 = p61;
+		t->spins = 0u;
+		t->last_bda = bios_bda_ticks32();
+		if (++t->edges >= PORT61_EDGES_PER_MS) {
+			t->edges = 0u;
+			t->elapsed_ms++;
+		}
+	} else {
 		uint32_t cur = bios_bda_ticks32();
 
-		if (cur != prev) {
-			prev = cur;
-			elapsed++;
+		if (cur != t->last_bda) {
+			t->last_bda = cur;
+			t->edges = 0u;
+			t->spins = 0u;
+			t->elapsed_ms += BDA_TICK_MS;
+		} else if (++t->spins >= FALLBACK_SPINS_PER_MS) {
+			t->spins = 0u;
+			t->elapsed_ms++;
 		}
-		spins++;
 	}
+	return t->elapsed_ms;
+}
+
+void pm8011_delay_ms(uint16_t ms)
+{
+	struct pm8011_timer t;
+
+	if (ms == 0u)
+		return;
+	timer_init(&t);
+	while (timer_step(&t) < ms)
+		;
 }
 
 static bool wait_doorbell_clear(const struct pm8011_bios_state *st,
-				uint32_t bit, uint16_t timeout_ticks)
+				uint32_t bit, uint16_t timeout_ms)
 {
-	uint32_t prev = bios_bda_ticks32();
-	uint32_t elapsed = 0;
-	uint32_t spins = 0;
+	struct pm8011_timer t;
 
+	timer_init(&t);
 	for (;;) {
-		if ((pm8011_reg_read32(st, PM8011_BIOS_REG_INBOUND_DB) & bit) == 0)
+		if ((pm8011_reg_read32(st, PM8011_BIOS_REG_INBOUND_DB) & bit) == 0u)
 			return true;
-		if (elapsed >= timeout_ticks || spins >= POLL_SPIN_LIMIT)
+		if (timer_step(&t) >= timeout_ms)
 			return false;
-		{
-			uint32_t cur = bios_bda_ticks32();
-
-			if (cur != prev) {
-				prev = cur;
-				elapsed++;
-			}
-		}
-		spins++;
 	}
+}
+
+static void soft_reset_controller(const struct pm8011_bios_state *st,
+				  uint16_t timeout_ms)
+{
+	pm8011_reg_write32(st, PM8011_BIOS_REG_OUT_INTR_MASK, PM8011_BIOS_INTR_MASK);
+	pm8011_reg_write32(st, PM8011_BIOS_REG_INBOUND_DB, PM8011_BIOS_DB_SOFT_RESET);
+	(void)wait_doorbell_clear(st, PM8011_BIOS_DB_SOFT_RESET, timeout_ms);
 }
 
 /* -------------------------------------------------------------------------
@@ -164,16 +206,19 @@ static bool wait_doorbell_clear(const struct pm8011_bios_state *st,
 int pm8011_submit_sync(struct pm8011_bios_state *st,
 		       const struct pm8011_bios_sqe *sqe,
 		       struct pm8011_bios_cqe *out_cqe,
-		       uint16_t timeout_ticks)
+		       uint16_t timeout_ms)
 {
-	uint32_t tag = st->next_tag++;
-	uint16_t slot = st->sq_tail;
-	uint32_t prev;
-	uint32_t elapsed = 0;
-	uint32_t spins = 0;
+	struct pm8011_timer t;
+	uint32_t tag;
+	uint16_t slot;
 
-	if (tag == 0)
+	if (st->faulted != 0u)
+		return (int)PM8011_BIOS_SC_DMA_ERROR;
+
+	tag = st->next_tag++;
+	if (tag == 0u)
 		tag = st->next_tag++;
+	slot = st->sq_tail;
 
 	rom_memcpy(&st->sq[slot], sqe, sizeof(*sqe));
 	st->sq[slot].tag = tag;
@@ -185,7 +230,7 @@ int pm8011_submit_sync(struct pm8011_bios_state *st,
 	pm8011_reg_write32(st, PM8011_BIOS_REG_INBOUND_POST_Q,
 			   (uint32_t)st->sq_tail);
 
-	prev = bios_bda_ticks32();
+	timer_init(&t);
 	for (;;) {
 		volatile struct pm8011_bios_cqe *cqe = &st->cq[st->cq_head];
 		uint16_t status = cqe->status;
@@ -202,7 +247,7 @@ int pm8011_submit_sync(struct pm8011_bios_state *st,
 
 			st->cq_head = (uint16_t)((st->cq_head + 1u) &
 						 (PM8011_BIOS_QUEUE_DEPTH - 1u));
-			if (st->cq_head == 0)
+			if (st->cq_head == 0u)
 				st->cq_phase ^= 1u;
 
 			if (copy.tag == tag) {
@@ -212,18 +257,16 @@ int pm8011_submit_sync(struct pm8011_bios_state *st,
 			}
 		}
 
-		if (elapsed >= timeout_ticks || spins >= POLL_SPIN_LIMIT)
+		if (timer_step(&t) >= timeout_ms) {
+			/*
+			 * Firmware did not complete before the host deadline: mark
+			 * faulted and quiesce DMA so subsequent calls cannot suffer
+			 * CQ desync or concurrent bounce DMA corruption.
+			 */
+			st->faulted = 1u;
+			soft_reset_controller(st, FAULT_RESET_TIMEOUT_MS);
 			return (int)PM8011_BIOS_SC_TIMEOUT;
-
-		{
-			uint32_t cur = bios_bda_ticks32();
-
-			if (cur != prev) {
-				prev = cur;
-				elapsed++;
-			}
 		}
-		spins++;
 	}
 }
 
@@ -243,7 +286,7 @@ static void print_post_banner(const struct pm8011_bios_state *st)
 {
 	uint8_t i;
 
-	bios_puts_cs(CS_STR("PM8011 Open HBA BIOS v0.2.0 - "));
+	bios_puts_cs(CS_STR("PM8011 Open HBA BIOS v" PM8011_ROM_VERSION " - "));
 	rom_print_u32(st->num_drives);
 	bios_puts_cs(CS_STR(" drive(s) found\r\n"));
 
@@ -267,14 +310,6 @@ static void print_post_banner(const struct pm8011_bios_state *st)
  * Controller init (runs on reserved private stack in state_seg)
  * ------------------------------------------------------------------------- */
 
-static void soft_reset_controller(const struct pm8011_bios_state *st)
-{
-	pm8011_reg_write32(st, PM8011_BIOS_REG_OUT_INTR_MASK, PM8011_BIOS_INTR_MASK);
-	pm8011_reg_write32(st, PM8011_BIOS_REG_INBOUND_DB, PM8011_BIOS_DB_SOFT_RESET);
-	(void)wait_doorbell_clear(st, PM8011_BIOS_DB_SOFT_RESET,
-				  (uint16_t)(5u * BDA_TICKS_PER_SEC));
-}
-
 uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 			       uint32_t bar0, uint32_t ctmem,
 			       uint16_t bar4, uint8_t has_bar4)
@@ -291,8 +326,7 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 	st->bar4_base = bar4;
 	st->has_bar4 = has_bar4;
 	st->bdf = bdf;
-	/* state_seg was stored in g_state_seg before switching stack */
-	st->state_seg = (uint16_t)(bios_bda_read16(BDA_BASE_MEM_KB) * 64u);
+	st->state_seg = bios_get_state_seg();
 	st->state_phys = ((uint32_t)st->state_seg << 4) + PM8011_BIOS_STATE_OFF;
 
 	proto_word = pm8011_cfg_read32(st, PM8011_CFG_OFF_PROTO);
@@ -319,7 +353,7 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 
 	scratch = pm8011_reg_read32(st, PM8011_BIOS_REG_SCRATCHPAD);
 	if (scratch != PM8011_BIOS_FW_READY) {
-		soft_reset_controller(st);
+		soft_reset_controller(st, DOORBELL_TIMEOUT_MS);
 		did_reset = true;
 		if (pm8011_reg_read32(st, PM8011_BIOS_REG_SCRATCHPAD) !=
 		    PM8011_BIOS_FW_READY)
@@ -366,12 +400,11 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 	pm8011_cfg_write32(st, PM8011_CFG_OFF_QDESC_LO, qdesc_phys);
 	pm8011_cfg_write32(st, PM8011_CFG_OFF_QDESC_HI, 0u);
 	pm8011_cfg_write32(st, PM8011_CFG_OFF_PAGE_SIZE, PM8011_BIOS_HOST_PAGE_SIZE);
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_CMD_TIMEOUT, 0u);
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_CMD_TIMEOUT, PM8011_BIOS_FW_CMD_TIMEOUT_MS);
 
 	__asm__ volatile("" ::: "memory");
 	pm8011_reg_write32(st, PM8011_BIOS_REG_INBOUND_DB, PM8011_BIOS_DB_CFG_COMMIT);
-	if (!wait_doorbell_clear(st, PM8011_BIOS_DB_CFG_COMMIT,
-				 (uint16_t)(5u * BDA_TICKS_PER_SEC)))
+	if (!wait_doorbell_clear(st, PM8011_BIOS_DB_CFG_COMMIT, DOORBELL_TIMEOUT_MS))
 		return 0;
 
 	if (pm8011_reg_read32(st, PM8011_BIOS_REG_SCRATCHPAD) !=
@@ -381,9 +414,9 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 	st->num_drives = pm8011_scan_disks(st, did_reset);
 	print_post_banner(st);
 
-	if (st->num_drives == 0) {
-		/* Stop queues cleanly before caller frees our 8 KiB BDA block */
-		soft_reset_controller(st);
+	if (st->num_drives == 0u) {
+		/* Stop queues cleanly before caller frees our 12 KiB BDA block */
+		soft_reset_controller(st, DOORBELL_TIMEOUT_MS);
 		return 0;
 	}
 
@@ -395,27 +428,34 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
  * Early POST probe (runs on caller stack before any BDA memory allocation)
  * ------------------------------------------------------------------------- */
 
-void pm8011_rom_init(uint16_t bdf)
+uint8_t pm8011_rom_init(uint16_t bdf)
 {
 	uint32_t bar0 = 0, bar1 = 0, bar4 = 0;
 	uint32_t bar0_base, scratch, ctcfg, ctmem, sig_lo, sig_hi, proto_w;
-	uint16_t orig_cmd = 0, want_cmd, bar4_base = 0, mem_kb, state_seg;
+	uint16_t orig_cmd = 0, want_cmd, bar4_base = 0;
+	uint16_t orig_mem_kb, ebda_seg, top_kb, new_mem_kb, state_seg;
 	uint8_t has_bar4 = 0, num_drives;
 	bool cmd_modified = false;
 
+	/* Multi-controller guard: never clobber an already initialized instance */
+	if (bios_get_state_seg() != 0u) {
+		bios_puts_cs(CS_STR("PM8011 Open HBA BIOS: extra controller skipped\r\n"));
+		return 0;
+	}
+
 	if (bios_pci_read32(bdf, 0x10u, &bar0) != 0)
-		return;
+		return 0;
 	/* BAR0 must be memory space (bit 0 == 0) */
 	if (bar0 & 1u)
-		return;
+		return 0;
 	/* If 64-bit BAR (bits 2:1 == 2), upper 32 bits must be 0 (< 4 GiB) */
 	if ((bar0 & 0x6u) == 0x4u) {
 		if (bios_pci_read32(bdf, 0x14u, &bar1) != 0 || bar1 != 0u)
-			return;
+			return 0;
 	}
 	bar0_base = bar0 & ~0xfu;
 	if (bar0_base == 0u || bar0_base == 0xfffffff0u)
-		return;
+		return 0;
 
 	/* Check optional BAR4 I/O mirror (config 0x20, 256 B I/O ports) */
 	if (bios_pci_read32(bdf, 0x20u, &bar4) == 0 && (bar4 & 1u) != 0u) {
@@ -429,34 +469,31 @@ void pm8011_rom_init(uint16_t bdf)
 
 	/* Ensure Memory (and BAR4 I/O) decoding is enabled; do NOT set BusMaster yet */
 	if (bios_pci_read16(bdf, 0x04u, &orig_cmd) != 0)
-		return;
+		return 0;
 	want_cmd = (uint16_t)(orig_cmd | 0x0002u | (has_bar4 ? 0x0001u : 0u));
 	if (want_cmd != orig_cmd) {
 		if (bios_pci_write16(bdf, 0x04u, want_cmd) != 0)
-			return;
+			return 0;
 		cmd_modified = true;
 	}
 
-	/* Fast check SCRATCHPAD: stock HPE firmware fails immediately (< 1 ms) */
+	/* Fast check SCRATCHPAD: fall back to BAR0 MMIO if BAR4 I/O reads 0xFFFFFFFF */
 	scratch = raw_reg_read32(bar0_base, bar4_base, has_bar4,
 				 PM8011_BIOS_REG_SCRATCHPAD);
+	if (has_bar4 && scratch == 0xffffffffu) {
+		has_bar4 = 0u;
+		scratch = raw_reg_read32(bar0_base, bar4_base, has_bar4,
+					 PM8011_BIOS_REG_SCRATCHPAD);
+	}
+
 	if (scratch == PM8011_BIOS_FW_BOOTING) {
-		uint32_t prev = bios_bda_ticks32();
-		uint32_t elapsed = 0;
-		uint32_t spins = 0;
+		struct pm8011_timer t;
 
+		timer_init(&t);
 		while (scratch == PM8011_BIOS_FW_BOOTING &&
-		       elapsed < (uint32_t)(5u * BDA_TICKS_PER_SEC) &&
-		       spins < POLL_SPIN_LIMIT) {
-			uint32_t cur = bios_bda_ticks32();
-
-			if (cur != prev) {
-				prev = cur;
-				elapsed++;
-			}
+		       timer_step(&t) < PM8011_BIOS_BOOT_WAIT_MS) {
 			scratch = raw_reg_read32(bar0_base, bar4_base, has_bar4,
 						 PM8011_BIOS_REG_SCRATCHPAD);
-			spins++;
 		}
 	}
 
@@ -483,29 +520,45 @@ void pm8011_rom_init(uint16_t bdf)
 	    (proto_w & 0xffffu) != PM8011_BIOS_PROTO_MAJOR)
 		goto bail_restore;
 
-	/* Reserve 8 KiB below EBDA via BDA 0x0040:0x0013 */
-	mem_kb = bios_bda_read16(BDA_BASE_MEM_KB);
-	if (mem_kb < 128u)
-		goto bail_restore;
-	mem_kb = (uint16_t)(mem_kb - PM8011_BIOS_RESERVE_KB);
-	bios_bda_write16(BDA_BASE_MEM_KB, mem_kb);
+	/* Reserve 12 KiB below both BDA base memory and EBDA (BDA 0x40:0x0E) */
+	orig_mem_kb = bios_bda_read16(BDA_BASE_MEM_KB);
+	ebda_seg = bios_bda_read16(BDA_EBDA_SEG);
+	top_kb = orig_mem_kb;
+	if (ebda_seg >= 0x8000u && ebda_seg < 0xa000u) {
+		uint16_t ebda_kb = (uint16_t)(ebda_seg >> 6);
 
-	state_seg = (uint16_t)(mem_kb * 64u);
+		if (ebda_kb < top_kb)
+			top_kb = ebda_kb;
+	}
+	if (top_kb < 128u + PM8011_BIOS_RESERVE_KB)
+		goto bail_restore;
+
+	new_mem_kb = (uint16_t)(top_kb - PM8011_BIOS_RESERVE_KB);
+	bios_bda_write16(BDA_BASE_MEM_KB, new_mem_kb);
+
+	state_seg = (uint16_t)(new_mem_kb * 64u);
 	bios_set_state_seg(state_seg);
+	if (bios_get_state_seg() != state_seg) {
+		/* Shadow RAM is write-protected: cannot persist g_state_seg */
+		bios_bda_write16(BDA_BASE_MEM_KB, orig_mem_kb);
+		goto bail_restore;
+	}
 
 	num_drives = bios_run_on_state_stack(state_seg, bdf, bar0_base, ctmem,
 					     bar4_base, has_bar4);
-	if (num_drives == 0) {
-		/* Release reservation cleanly if no drives or init failed */
+	if (num_drives == 0u) {
+		/* Release reservation and restore PCI Command cleanly on 0 drives / failure */
 		bios_set_state_seg(0u);
-		bios_bda_write16(BDA_BASE_MEM_KB,
-				 (uint16_t)(mem_kb + PM8011_BIOS_RESERVE_KB));
+		bios_bda_write16(BDA_BASE_MEM_KB, orig_mem_kb);
+		(void)bios_pci_write16(bdf, 0x04u, orig_cmd);
+		return 0;
 	}
-	return;
+	return num_drives;
 
 bail_restore:
 	if (cmd_modified)
 		(void)bios_pci_write16(bdf, 0x04u, orig_cmd);
+	return 0;
 }
 
 /* -------------------------------------------------------------------------

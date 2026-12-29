@@ -13,11 +13,11 @@
  *  10h Test Drive Ready
  *  11h Recalibrate
  *  15h Get Disk Type
- *  41h Check Extensions Present (EDD 3.0)
+ *  41h Check Extensions Present (EDD 1.1/2.0)
  *  42h Extended Read Sectors (EDD)
  *  43h Extended Write Sectors (EDD)
  *  44h Extended Verify Sectors (EDD)
- *  48h Extended Get Drive Parameters (EDD 2.x/3.0)
+ *  48h Extended Get Drive Parameters (EDD 1.1/2.0)
  */
 #include "pm8011_bios.h"
 
@@ -31,8 +31,10 @@ static void set_result(struct pm8011_bios_state *st, struct bios_regs *r,
 		r->flags |= EFLAGS_CF;
 	else
 		r->flags &= (uint16_t)~EFLAGS_CF;
-	if (record_status)
+	if (record_status) {
 		st->last_status = status;
+		bios_bda_write8(BDA_HD_STATUS, status);
+	}
 }
 
 bool pm8011_chs_to_lba(uint16_t cyl, uint8_t head, uint8_t sec, uint64_t *out_lba)
@@ -71,6 +73,7 @@ static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 {
 	uint16_t max_chunk = (uint16_t)(PM8011_BIOS_BOUNCE_SIZE / disk->sector_size);
 	uint16_t done = 0;
+	uint32_t total_bytes, linear_start, linear_end, state_linear, state_end;
 
 	if (max_chunk == 0u)
 		return INT13_ERR_CONTROLLER;
@@ -84,6 +87,27 @@ static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 		*done_out = 0u;
 		return INT13_ERR_SECTOR_NOT_FOUND;
 	}
+
+	/*
+	 * Validate caller linear range stays within conventional memory (< 640 KiB)
+	 * and does not overlap our reserved low-memory state/stack block.
+	 */
+	total_bytes = (uint32_t)total_count * disk->sector_size;
+	linear_start = ((uint32_t)buf_seg << 4) + (uint32_t)buf_off;
+	linear_end = linear_start + total_bytes;
+	if (linear_end < linear_start || linear_end > 0x000a0000u) {
+		*done_out = 0u;
+		return INT13_ERR_DMA_BOUNDARY;
+	}
+	state_linear = (uint32_t)st->state_seg << 4;
+	state_end = state_linear + PM8011_BIOS_RESERVE_BYTES;
+	if (state_linear != 0u && linear_start < state_end && linear_end > state_linear) {
+		*done_out = 0u;
+		return INT13_ERR_DMA_BOUNDARY;
+	}
+
+	/* Normalize buf_seg:buf_off so buf_off <= 0x0F (eliminating 64 KiB segment wrap) */
+	advance_seg_off(&buf_seg, &buf_off, 0u);
 
 	while (done < total_count) {
 		uint16_t rem = (uint16_t)(total_count - done);
@@ -192,6 +216,7 @@ static void handle_get_disk_type(struct pm8011_bios_state *st,
 	r->dx = (uint16_t)(total32 & 0xffffu);
 	r->flags &= (uint16_t)~EFLAGS_CF;
 	st->last_status = INT13_OK;
+	bios_bda_write8(BDA_HD_STATUS, INT13_OK);
 }
 
 static void handle_edd_check(struct pm8011_bios_state *st, struct bios_regs *r)
@@ -200,12 +225,13 @@ static void handle_edd_check(struct pm8011_bios_state *st, struct bios_regs *r)
 		set_result(st, r, INT13_ERR_INVALID_PARAM, true);
 		return;
 	}
-	/* AH = 0x30 (EDD 3.0), BX = 0xAA55, CX = 0x0001 (fixed disk subset), CF = 0 */
-	r->ax = (uint16_t)((r->ax & 0x00ffu) | 0x3000u);
+	/* AH = 0x21 (EDD 1.1/2.0), BX = 0xAA55, CX = 0x0001 (fixed disk subset), CF = 0 */
+	r->ax = (uint16_t)((r->ax & 0x00ffu) | 0x2100u);
 	r->bx = 0xaa55u;
 	r->cx = 0x0001u;
 	r->flags &= (uint16_t)~EFLAGS_CF;
 	st->last_status = INT13_OK;
+	bios_bda_write8(BDA_HD_STATUS, INT13_OK);
 }
 
 static void handle_edd_rw(struct pm8011_bios_state *st,
