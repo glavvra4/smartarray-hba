@@ -260,7 +260,7 @@ static long pm8011_ioctl_echo_dma(struct pm8011_cdev *cdev, void __user *uarg)
 {
 	struct pm8011_ioc_echo req;
 	struct pm8011_hba *hba;
-	struct pm8011_cqe cqe;
+	struct pm8011_cqe cqe = { 0 };
 	int ret;
 
 	if (copy_from_user(&req, uarg, sizeof(req)))
@@ -276,16 +276,13 @@ static long pm8011_ioctl_echo_dma(struct pm8011_cdev *cdev, void __user *uarg)
 	if (!ret)
 		ret = pm8011_cmd_echo_dma(&hba->queues[0], req.len, req.seed, &cqe);
 	pm8011_cdev_leave_admin(cdev, hba);
+	if (ret && ret != -EIO)
+		return ret;
 	pm8011_cdev_decode(&cqe, &req.fw_status, &req.fw_detail);
 	req.crc32 = le32_to_cpu(cqe.residual);
-	if (ret == -EIO) {
-		if (copy_to_user(uarg, &req, sizeof(req)))
-			return -EFAULT;
-		return -EIO;
-	}
-	if (ret)
-		return ret;
-	return copy_to_user(uarg, &req, sizeof(req)) ? -EFAULT : 0;
+	if (copy_to_user(uarg, &req, sizeof(req)))
+		return -EFAULT;
+	return ret;
 }
 
 static long pm8011_ioctl_phy_info(struct pm8011_cdev *cdev, void __user *uarg)
@@ -396,6 +393,8 @@ static int pm8011_cdev_load_wcs(struct pm8011_hba *hba, const u8 *microcode, str
 {
 	int ret;
 
+	if (!pm8011_is_live(hba) || !hba->num_queues || !hba->queues)
+		return -ENODEV;
 	if (READ_ONCE(hba->scsi_ready))
 		return -EBUSY;
 	/* If WCS was already loaded on an earlier attempt whose start_disks failed, finish starting disks. */

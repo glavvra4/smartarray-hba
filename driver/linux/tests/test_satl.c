@@ -190,7 +190,8 @@ static void test_ident(void)
 	CHECK(ident.wwn == 0x50014ee2b1234567ULL);
 	CHECK(ident.sector_size == 512 && ident.phys_sector_shift == 3 && ident.lowest_aligned_lba == 0);
 	CHECK(ident.ncq && ident.queue_depth == 32);
-	CHECK(ident.fua && ident.write_cache && ident.smart_supported && ident.smart_enabled);
+	CHECK(ident.fua && ident.flush_ext && ident.write_cache_supported && ident.write_cache &&
+	      ident.smart_supported && ident.smart_enabled);
 
 	CHECK(!ident.trim_supported && !ident.drat && !ident.rzat);
 	CHECK(ident.max_dsm_blocks == 1 && ident.rotation_rate == 0);
@@ -232,10 +233,13 @@ static void test_ident_variants(void)
 	CHECK(ident.ncq && ident.queue_depth == 1);
 	CHECK(!ident.write_cache && !ident.smart_enabled && ident.wwn == 0);
 
-	/* A disk without SATA capabilities */
+	/* A disk without SATA capabilities, without FLUSH CACHE EXT, and without write cache support */
 	fill_ident(data);
 	set_word(data, 76, 0xffff);
+	set_word(data, 82, 0x744b);
+	set_word(data, 83, 0x5d69);
 	CHECK(pm8011_ata_ident_parse(&ident, data) && !ident.ncq);
+	CHECK(!ident.flush_ext && !ident.write_cache_supported && !ident.write_cache);
 }
 
 static void test_ident_refusals(void)
@@ -360,16 +364,17 @@ static void test_block_vpd_pages(void)
 	static const u8 page_b0[] = { 0x12, 1, 0xb0, 0, 255, 0 };
 	static const u8 page_b1[] = { 0x12, 1, 0xb1, 0, 255, 0 };
 	static const u8 page_b2[] = { 0x12, 1, 0xb2, 0, 255, 0 };
-	/* 64 ranges of 65535 sectors are 0x3fffc0 */
+	/* 64 ranges of 65535 sectors are 0x3fffc0; 1 UNMAP descriptor; granularity 8 (phys_sector_shift=3) */
 	static const u8 ssd_b0[64] = {
-		0x00, 0xb0, 0x00, 0x3c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x00, 0x3f, 0xff, 0xc0, 0, 0, 0, 0x40, 0, 0, 0, 0x01,
+		0x00, 0xb0, 0x00, 0x3c, 0, 0, 0, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0x00, 0x3f, 0xff, 0xc0, 0, 0, 0, 0x01, 0, 0, 0, 0x01,
 	};
 	static const u8 ssd_b1[64] = { 0x00, 0xb1, 0x00, 0x3c, 0x00, 0x01 };
 	static const u8 ssd_b2[8] = { 0x00, 0xb2, 0x00, 0x04, 0x00, 0x84 };
-	static const u8 disk_b0[64] = { 0x00, 0xb0, 0x00, 0x3c };
+	static const u8 disk_b0[64] = { 0x00, 0xb0, 0x00, 0x3c, 0, 0, 0, 0x08 };
 	static const u8 disk_b1[64] = { 0x00, 0xb1, 0x00, 0x3c, 0x1c, 0x20 };
 	static const u8 disk_b2[8] = { 0x00, 0xb2, 0x00, 0x04 };
+	static const u8 disk_4kn_b0[64] = { 0x00, 0xb0, 0x00, 0x3c, 0, 0, 0, 0x01 };
 	struct pm8011_ata_ident ident = ssd();
 	struct pm8011_satl_reply reply;
 	u8 resp[PM8011_SATL_RESP_SIZE];
@@ -394,6 +399,12 @@ static void test_block_vpd_pages(void)
 	CHECK(memcmp(resp, disk_b1, sizeof(disk_b1)) == 0);
 	CHECK(emulate(&ident, page_b2, sizeof(page_b2), resp, &reply) == 8);
 	CHECK(memcmp(resp, disk_b2, sizeof(disk_b2)) == 0);
+
+	/* A 4Kn disk (phys_sector_shift == 0) has optimal transfer length granularity 1. */
+	ident.sector_size = 4096;
+	ident.phys_sector_shift = 0;
+	CHECK(emulate(&ident, page_b0, sizeof(page_b0), resp, &reply) == 64);
+	CHECK(memcmp(resp, disk_4kn_b0, sizeof(disk_4kn_b0)) == 0);
 }
 
 static void test_read_write(void)
@@ -416,9 +427,9 @@ static void test_read_write(void)
 		u8 protocol;
 		u8 fis[PM8011_FIS_SIZE];
 	} cases[] = {
-		/* READ FPDMA QUEUED with FUA, the tag 5 */
+		/* READ FPDMA QUEUED with FUA: bit 7 is reserved on reads in ACS-3, so DEVICE stays 0x40 */
 		{ read_10_fua, 10, 5, PM8011_SATL_DIR_FROM_DEVICE, 0x108 * 512, 7,
-		  { 0x27, 0x80, 0x60, 0x08, 0x04, 0x03, 0x02, 0xc0, 0x01, 0, 0, 0x01, 0x28 } },
+		  { 0x27, 0x80, 0x60, 0x08, 0x04, 0x03, 0x02, 0x40, 0x01, 0, 0, 0x01, 0x28 } },
 		/* WRITE FPDMA QUEUED, the tag 31, an LBA above 32 bits */
 		{ write_16, 16, 31, PM8011_SATL_DIR_TO_DEVICE, 0x102 * 512, 7,
 		  { 0x27, 0x80, 0x61, 0x02, 0x89, 0x67, 0x45, 0x40, 0x23, 0x01, 0, 0x01, 0xf8 } },
@@ -456,6 +467,18 @@ static void test_read_write(void)
 		check(!out.task.passthrough && !out.task.ck_cond, "no registers are returned", (int)i);
 	}
 
+	/* WRITE FPDMA QUEUED with FUA does not set bit 7 when the disk does not advertise FUA. */
+	ident.fua = false;
+	out = translate(&ident, write_12_fua, 12, 512, PM8011_SATL_DIR_TO_DEVICE, 0);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0x61 && out.task.fis[7] == 0x40);
+	ident.fua = true;
+
+	/* 4Kn disk scales transfer length by 4096 bytes per logical sector. */
+	ident.sector_size = 4096;
+	out = translate(&ident, write_16, 16, 0x102 * 4096, PM8011_SATL_DIR_TO_DEVICE, 31);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.data_len == 0x102 * 4096);
+	ident.sector_size = 512;
+
 	/* A disk without NCQ ignores a tag. */
 	pm8011_ata_ident_disable_ncq(&ident);
 	out = translate(&ident, write_16, 16, 0x102 * 512, PM8011_SATL_DIR_TO_DEVICE, 31);
@@ -471,14 +494,21 @@ static void test_read_write_limits(void)
 	static const u8 too_long[] = { 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0 };
 	static const u8 protected[] = { 0x28, 0x20, 0, 0, 0, 0, 0, 0, 1, 0 };
 	static const u8 nothing[] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const u8 last_zero[] = { 0x88, 0, 0, 0, 0, 1, 0xd1, 0xc0, 0xbe, 0xaf, 0, 0, 0, 0, 0, 0 };
+	static const u8 at_end_zero[] = { 0x88, 0, 0, 0, 0, 1, 0xd1, 0xc0, 0xbe, 0xb0, 0, 0, 0, 0, 0, 0 };
 	static const u8 one[] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
 	static const u8 one_fua[] = { 0x28, 0x08, 0, 0, 0, 0, 0, 0, 1, 0 };
+	static const u8 write_one_fua[] = { 0x2a, 0x08, 0, 0, 0, 0, 0, 0, 1, 0 };
 	const enum pm8011_satl_dir from = PM8011_SATL_DIR_FROM_DEVICE;
 	struct pm8011_ata_ident ident = disk();
 	struct outcome out;
 
 	out = translate(&ident, last, sizeof(last), 512, from, 0);
 	CHECK(out.action == PM8011_SATL_SEND);
+	out = translate(&ident, last_zero, sizeof(last_zero), 0, PM8011_SATL_DIR_NONE, 0);
+	CHECK(is_good(&out));
+	out = translate(&ident, at_end_zero, sizeof(at_end_zero), 0, PM8011_SATL_DIR_NONE, 0);
+	CHECK(is_refused(&out, 0x21));
 	out = translate(&ident, past_last, sizeof(past_last), 1024, from, 0);
 	CHECK(is_refused(&out, 0x21));
 	out = translate(&ident, highest_lba, sizeof(highest_lba), 512, from, 0);
@@ -498,8 +528,13 @@ static void test_read_write_limits(void)
 	out = translate(&ident, one, sizeof(one), 512, PM8011_SATL_DIR_TO_DEVICE, 0);
 	CHECK(is_refused(&out, 0x24));
 
-	/* A read without a queue has no FUA. */
+	/* FUA on reads is ignored (matching libata-scsi.c), including without NCQ. */
 	out = translate(&ident, one_fua, sizeof(one_fua), 512, from, PM8011_SATL_NO_TAG);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0x25 && out.task.fis[7] == 0x40);
+	/* Non-NCQ write with FUA is refused when the disk does not advertise FUA. */
+	ident.fua = false;
+	out = translate(&ident, write_one_fua, sizeof(write_one_fua), 512, PM8011_SATL_DIR_TO_DEVICE,
+			PM8011_SATL_NO_TAG);
 	CHECK(is_refused(&out, 0x24));
 }
 
@@ -536,6 +571,25 @@ static void test_read_capacity(void)
 	CHECK(memcmp(resp, long_answer, sizeof(long_answer)) == 0);
 	CHECK(emulate(&ident, other_action, sizeof(other_action), resp, &reply) == 0);
 	CHECK(has_sense(&reply, 0x05, 0x24, 0x00));
+	/* Nonzero LBA with PMI=0 or reserved bits in byte 14 of READ CAPACITY(16) are refused; PMI=1 is allowed. */
+	{
+		static const u8 rc16_bad_lba[] = { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 32, 0x00, 0 };
+		static const u8 rc16_bad_res[] = { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0x02, 0 };
+		static const u8 rc16_pmi_ok[] = { 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 32, 0x01, 0 };
+
+		CHECK(emulate(&ident, rc16_bad_lba, sizeof(rc16_bad_lba), resp, &reply) == 0 &&
+		      has_sense(&reply, 0x05, 0x24, 0x00));
+		CHECK(emulate(&ident, rc16_bad_res, sizeof(rc16_bad_res), resp, &reply) == 0 &&
+		      has_sense(&reply, 0x05, 0x24, 0x00));
+		CHECK(emulate(&ident, rc16_pmi_ok, sizeof(rc16_pmi_ok), resp, &reply) == 32 &&
+		      reply.status == GOOD);
+	}
+	/* 4Kn disk reports 4096-byte logical sectors and phys_sector_shift == 0. */
+	ident.sector_size = 4096;
+	ident.phys_sector_shift = 0;
+	ident.lowest_aligned_lba = 0;
+	CHECK(emulate(&ident, cdb_16, sizeof(cdb_16), resp, &reply) == 32);
+	CHECK(resp[8] == 0 && resp[9] == 0 && resp[10] == 0x10 && resp[11] == 0 && resp[13] == 0);
 
 	/* LBPME and LBPRZ stand above the alignment. */
 	ident = ssd();
@@ -585,7 +639,7 @@ static void test_commands_without_data(void)
 		{ sync_10, 10, { 0x27, 0x80, 0xea } },
 		{ sync_16, 16, { 0x27, 0x80, 0xea } },
 		{ stop, 6, { 0x27, 0x80, 0xe0 } },
-		{ start, 6, { 0x27, 0x80, 0x40, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 1 } },
+		{ start, 6, { 0x27, 0x80, 0x42, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 1 } },
 		{ verify_10, 10, { 0x27, 0x80, 0x42, 0, 0x04, 0x03, 0x02, 0x40, 0x01, 0, 0, 0, 0x08, 0x01 } },
 		/* 65536 sectors: the count is 0 */
 		{ verify_16, 16, { 0x27, 0x80, 0x42, 0, 0x89, 0x67, 0x45, 0x40, 0x23, 0x01 } },
@@ -596,6 +650,11 @@ static void test_commands_without_data(void)
 	static const u8 verify_too_long[] = { 0x8f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0 };
 	static const u8 eject[] = { 0x1b, 0, 0, 0, 2, 0 };
 	static const u8 power_condition[] = { 0x1b, 0, 0, 0, 0x30, 0 };
+	static const u8 start_immed[] = { 0x1b, 0x01, 0, 0, 1, 0 };
+	static const u8 start_bad_res[] = { 0x1b, 0x02, 0, 0, 1, 0 };
+	static const u8 sync_10_immed[] = { 0x35, 0x02, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const u8 sync_10_sync_nv[] = { 0x35, 0x04, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const u8 sync_16_bad_res[] = { 0x91, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	struct pm8011_ata_ident ident = disk();
 	struct outcome out;
 	size_t i;
@@ -610,6 +669,24 @@ static void test_commands_without_data(void)
 	CHECK(is_refused(&out, 0x24));
 	out = NO_DATA(&ident, power_condition);
 	CHECK(is_refused(&out, 0x24));
+	out = NO_DATA(&ident, start_immed);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0x42);
+	out = NO_DATA(&ident, start_bad_res);
+	CHECK(is_refused(&out, 0x24));
+	out = NO_DATA(&ident, sync_10_immed);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0xea);
+	out = NO_DATA(&ident, sync_10_sync_nv);
+	CHECK(is_refused(&out, 0x24));
+	out = NO_DATA(&ident, sync_16_bad_res);
+	CHECK(is_refused(&out, 0x24));
+	/* Without FLUSH CACHE EXT (word 83 bit 13), SYNCHRONIZE CACHE falls back to ATA FLUSH CACHE (0xe7). */
+	ident.flush_ext = false;
+	out = NO_DATA(&ident, sync_10);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0xe7);
+	out = NO_DATA(&ident, sync_16);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0xe7);
+	ident.flush_ext = true;
+
 	out = NO_DATA(&ident, verify_compare);
 	CHECK(is_refused(&out, 0x24));
 	out = NO_DATA(&ident, verify_too_long);
@@ -777,6 +854,10 @@ static void test_mode_sense(void)
 	pm8011_ata_ident_disable_ncq(&ident);
 	emulate(&ident, caching_6, sizeof(caching_6), resp, &reply);
 	CHECK(resp[2] == 0x00 && resp[14] == 0x00);
+	/* Without write_cache_supported, WCE is not reported as changeable. */
+	ident.write_cache_supported = false;
+	CHECK(emulate(&ident, changeable, sizeof(changeable), resp, &reply) == sizeof(answer_changeable));
+	CHECK(resp[6] == 0x00);
 }
 
 static void test_mode_select(void)
@@ -844,6 +925,13 @@ static void test_mode_select(void)
 		out = translate_param(&ident, cdb_6, sizeof(cdb_6), param, sizeof(param), dsm);
 		check(is_refused(&out, 0x26), "a wrong list is refused", (int)i);
 	}
+	/* Without write_cache_supported, enabling WCE is refused and keeping WCE=0 is a no-op. */
+	ident.write_cache_supported = false;
+	ident.write_cache = false;
+	out = translate_param(&ident, cdb_6, sizeof(cdb_6), param_on, sizeof(param_on), dsm);
+	CHECK(is_refused(&out, 0x26));
+	out = translate_param(&ident, cdb_10, sizeof(cdb_10), param_off, sizeof(param_off), dsm);
+	CHECK(is_good(&out));
 }
 
 static void test_report_luns_and_request_sense(void)
@@ -960,6 +1048,31 @@ static void test_passthrough_lengths(void)
 			      "the length", (int)i);
 		else
 			check(is_refused(&out, 0x24), "the command is refused", (int)i);
+	}
+
+	/* T_LENGTH=2, BYTE_BLOCK=1, COUNT=0: 256 sectors in 28-bit, 65536 sectors in 48-bit (EXTEND=1). */
+	{
+		static const u8 cnt0_28[] = { 0x85, 4 << 1, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0 };
+		static const u8 cnt0_28_log[] = { 0x85, 4 << 1, 0x1e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0 };
+		static const u8 cnt0_48[] = { 0x85, (4 << 1) | 1, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x24, 0 };
+		static const u8 cnt0_bytes[] = { 0x85, 4 << 1, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0 };
+		static const u8 multi_16[] = { 0x85, 0x20 | (4 << 1), 0x0e, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xc4, 0 };
+		static const u8 multi_12[] = { 0xa1, 0x40 | (4 << 1), 0x0e, 0, 1, 0, 0, 0, 0, 0xc4, 0, 0 };
+		const enum pm8011_satl_dir from = PM8011_SATL_DIR_FROM_DEVICE;
+
+		out = translate(&ident, cnt0_28, sizeof(cnt0_28), 256 * 512, from, PM8011_SATL_NO_TAG);
+		CHECK(out.action == PM8011_SATL_SEND && out.task.data_len == 256 * 512);
+		out = translate(&ident, cnt0_28_log, sizeof(cnt0_28_log), 256 * 4096, from, PM8011_SATL_NO_TAG);
+		CHECK(out.action == PM8011_SATL_SEND && out.task.data_len == 256 * 4096);
+		out = translate(&ident, cnt0_48, sizeof(cnt0_48), 65536 * 512, from, PM8011_SATL_NO_TAG);
+		CHECK(out.action == PM8011_SATL_SEND && out.task.data_len == 65536 * 512);
+		out = translate(&ident, cnt0_bytes, sizeof(cnt0_bytes), 512, from, PM8011_SATL_NO_TAG);
+		CHECK(is_refused(&out, 0x24));
+		/* Non-zero MULTIPLE_COUNT is refused on both 12-byte and 16-byte pass-through. */
+		out = translate(&ident, multi_16, sizeof(multi_16), 512, from, PM8011_SATL_NO_TAG);
+		CHECK(is_refused(&out, 0x24));
+		out = translate(&ident, multi_12, sizeof(multi_12), 512, from, PM8011_SATL_NO_TAG);
+		CHECK(is_refused(&out, 0x24));
 	}
 }
 

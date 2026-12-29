@@ -85,6 +85,7 @@ enum {
 	ATA_WRITE_FPDMA_QUEUED		= 0x61,
 	ATA_STANDBY_IMMEDIATE		= 0xe0,
 	ATA_CHECK_POWER_MODE		= 0xe5,
+	ATA_FLUSH_CACHE			= 0xe7,
 	ATA_FLUSH_CACHE_EXT		= 0xea,
 	ATA_IDENTIFY_DEVICE		= 0xec,
 	ATA_SET_FEATURES		= 0xef,
@@ -315,11 +316,13 @@ bool pm8011_ata_ident_parse(struct pm8011_ata_ident *ident, const u8 data[PM8011
 	ident_string(ident->model, data, 27, sizeof(ident->model) - 1);
 
 	ident->fua = supported_more & (1u << 6);
+	ident->flush_ext = supported_ext & (1u << 13);
+	ident->write_cache_supported = supported & (1u << 5);
 	ident->smart_supported = supported & (1u << 0);
 	/* Words 85 to 87 say what is on, and the marks of word 87 are of all three. */
 	if (default_word) {
 		ident->smart_enabled = enabled & (1u << 0);
-		ident->write_cache = enabled & (1u << 5);
+		ident->write_cache = ident->write_cache_supported && (enabled & (1u << 5));
 		if (default_word & (1u << 8))
 			for (i = 0; i < 4; i++)
 				ident->wwn = ident->wwn << 16 | ident_word(data, 108 + i);
@@ -490,7 +493,8 @@ static struct sector_range get_sector_range(const u8 *cdb)
 
 static bool is_inside(const struct pm8011_ata_ident *ident, u64 lba, u32 count)
 {
-	return lba <= ident->sectors && count <= ident->sectors - lba;
+	/* Per SBC-3, valid LBAs are strictly below capacity (0 .. sectors - 1), even when count == 0. */
+	return lba < ident->sectors && count <= ident->sectors - lba;
 }
 
 static enum pm8011_satl_action translate_rw(const struct pm8011_ata_ident *ident,
@@ -518,9 +522,9 @@ static enum pm8011_satl_action translate_rw(const struct pm8011_ata_ident *ident
 
 	if (queued) {
 		command = write ? ATA_WRITE_FPDMA_QUEUED : ATA_READ_FPDMA_QUEUED;
-	} else if (fua) {
-		/* Without a queue only a write has a form with FUA. */
-		if (!write || !ident->fua)
+	} else if (write && fua) {
+		/* Without a queue, WRITE DMA FUA EXT requires FUA support; FUA on reads is ignored (per libata). */
+		if (!ident->fua)
 			return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
 		command = ATA_WRITE_DMA_FUA_EXT;
 	} else {
@@ -539,7 +543,8 @@ static enum pm8011_satl_action translate_rw(const struct pm8011_ata_ident *ident
 		task->fis[FIS_FEATURES] = count & 0xff;
 		task->fis[FIS_FEATURES_EXP] = (count >> 8) & 0xff;
 		task->fis[FIS_COUNT] = (u8)(req->ncq_tag << 3);
-		if (fua)
+		/* ACS-3: bit 7 of DEVICE is reserved on READ FPDMA QUEUED; set FUA only on WRITE FPDMA QUEUED. */
+		if (write && fua && ident->fua)
 			task->fis[FIS_DEVICE] |= FIS_DEVICE_FUA;
 	} else {
 		task->fis[FIS_COUNT] = count & 0xff;
@@ -643,7 +648,7 @@ static u32 put_mode_page(const struct pm8011_ata_ident *ident, u8 page, bool cha
 	switch (page) {
 	case MODE_PAGE_CACHING:
 		len = MODE_PAGE_CACHING_SIZE;
-		if (changeable || ident->write_cache)
+		if (changeable ? ident->write_cache_supported : ident->write_cache)
 			p[2] = MODE_CACHING_WCE;
 		break;
 	case MODE_PAGE_CONTROL:
@@ -687,12 +692,12 @@ static u32 check_mode_page(const struct pm8011_ata_ident *ident, const u8 *page,
 	for (i = 2; i < len; i++) {
 		u8 difference = page[i] ^ current_page[i];
 
-		if (code == MODE_PAGE_CACHING && i == 2)
+		if (code == MODE_PAGE_CACHING && i == 2 && ident->write_cache_supported)
 			difference &= (u8)~MODE_CACHING_WCE;
 		if (difference)
 			return 0;
 	}
-	if (code == MODE_PAGE_CACHING)
+	if (code == MODE_PAGE_CACHING && ident->write_cache_supported)
 		*write_cache = page[2] & MODE_CACHING_WCE ? PM8011_SATL_WRITE_CACHE_ON : PM8011_SATL_WRITE_CACHE_OFF;
 	return len;
 }
@@ -745,17 +750,28 @@ static enum pm8011_satl_action translate_mode_select(const struct pm8011_ata_ide
 static enum pm8011_satl_action translate_start_stop(const u8 *cdb, struct pm8011_satl_task *task,
 						    struct pm8011_satl_reply *reply)
 {
-	/* Bits 7:4 are a power condition, bit 1 loads or ejects the medium. */
-	if (cdb[4] & 0xf2)
+	/* Byte 1 bits 7:1 are reserved (bit 0 is IMMED); byte 4 bits 7:4 are power condition, bit 1 is LOEJ. */
+	if ((cdb[1] & 0xfe) || (cdb[4] & 0xf2))
 		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
 	if (!(cdb[4] & 0x01)) {
 		start_task(task, ATA_STANDBY_IMMEDIATE, PM8011_STP_NON_DATA);
 		return PM8011_SATL_SEND;
 	}
-	/* ATA has no command to spin up; an access to the medium does it. */
-	start_task(task, ATA_READ_VERIFY, PM8011_STP_NON_DATA);
+	/* ATA has no command to spin up; READ VERIFY SECTOR(S) EXT accesses LBA 0 to bring the medium online. */
+	start_task(task, ATA_READ_VERIFY_EXT, PM8011_STP_NON_DATA);
 	task->fis[FIS_DEVICE] = FIS_DEVICE_LBA;
 	task->fis[FIS_COUNT] = 1;
+	return PM8011_SATL_SEND;
+}
+
+static enum pm8011_satl_action translate_sync_cache(const struct pm8011_ata_ident *ident, const u8 *cdb,
+						    struct pm8011_satl_task *task, struct pm8011_satl_reply *reply)
+{
+	/* Bit 1 is IMMED; bits 7:2 and bit 0 are reserved or obsolete (SYNC_NV). */
+	if (cdb[1] & 0xfd)
+		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
+	/* ATA flushes the whole cache, whatever the range. */
+	start_task(task, ident->flush_ext ? ATA_FLUSH_CACHE_EXT : ATA_FLUSH_CACHE, PM8011_STP_NON_DATA);
 	return PM8011_SATL_SEND;
 }
 
@@ -803,6 +819,9 @@ static u64 passthrough_len(const struct pm8011_ata_ident *ident, const struct pm
 		break;
 	case 2:
 		units = fis[FIS_COUNT] | (u32)fis[FIS_COUNT_EXP] << 8;
+		/* In sector/block mode (BYTE_BLOCK=1), ATA COUNT=0 encodes 256 (28-bit) or 65536 (48-bit) sectors. */
+		if (!units && (how & 0x04))
+			units = task->extend ? ATA_MAX_SECTORS : 256;
 		break;
 	case 3:
 		/* The length is that of the buffer. */
@@ -824,6 +843,10 @@ static enum pm8011_satl_action translate_passthrough(const struct pm8011_ata_ide
 	bool from_device = cdb[2] & 0x08;
 	u8 protocol;
 	u64 len;
+
+	/* MULTIPLE_COUNT (bits 7:5 of byte 1): READ/WRITE MULTIPLE are not supported. */
+	if (cdb[1] & 0xe0)
+		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
 
 	switch ((cdb[1] >> 1) & 0x0f) {
 	case PASS_NON_DATA:
@@ -904,9 +927,7 @@ static enum pm8011_satl_action translate(const struct pm8011_ata_ident *ident, c
 		return PM8011_SATL_SEND;
 	case SCSI_SYNCHRONIZE_CACHE_10:
 	case SCSI_SYNCHRONIZE_CACHE_16:
-		/* ATA flushes the whole cache, whatever the range. */
-		start_task(task, ATA_FLUSH_CACHE_EXT, PM8011_STP_NON_DATA);
-		return PM8011_SATL_SEND;
+		return translate_sync_cache(ident, req->cdb, task, reply);
 	case SCSI_START_STOP_UNIT:
 		return translate_start_stop(req->cdb, task, reply);
 	case SCSI_ATA_PASS_THROUGH_12:
@@ -1012,10 +1033,14 @@ static u32 emulate_vpd(const struct pm8011_ata_ident *ident, u8 page, u8 *resp)
 		len = 60 + PM8011_ATA_IDENT_SIZE;
 		break;
 	case 0xb0:
-		/* Block Limits: what one block of DATA SET MANAGEMENT holds */
+		/*
+		 * Block Limits: physical sector granularity, and 1 UNMAP block descriptor of up to 64 * 65535
+		 * sectors (matching libata-scsi.c so sd never overflows 64 ATA DSM entries).
+		 */
+		put_be16_at(&resp[6], (u16)(1u << ident->phys_sector_shift));
 		if (ident->trim_supported) {
 			put_be32_at(&resp[20], ATA_DSM_ENTRIES * ATA_DSM_ENTRY_SECTORS);
-			put_be32_at(&resp[24], ATA_DSM_ENTRIES);
+			put_be32_at(&resp[24], 1);
 			put_be32_at(&resp[28], 1);
 		}
 		len = 64;
@@ -1090,7 +1115,9 @@ static u32 emulate_read_capacity_10(const struct pm8011_ata_ident *ident, const 
 static u32 emulate_read_capacity_16(const struct pm8011_ata_ident *ident, const u8 *cdb, u8 *resp,
 				    struct pm8011_satl_reply *reply)
 {
-	if ((cdb[1] & 0x1f) != SCSI_SA_READ_CAPACITY_16) {
+	/* Service action must be READ CAPACITY(16); reserved bits in byte 14 or nonzero LBA with PMI=0 are invalid. */
+	if ((cdb[1] & 0x1f) != SCSI_SA_READ_CAPACITY_16 || (cdb[14] & ~0x01) ||
+	    (!(cdb[14] & 0x01) && get_be64_at(&cdb[2]))) {
 		refuse(reply, ASC_INVALID_FIELD_IN_CDB);
 		return 0;
 	}

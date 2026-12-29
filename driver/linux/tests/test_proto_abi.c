@@ -397,6 +397,7 @@ static void test_extract_log(void)
 		{ 3, PM8011_LOG_FLAG_WRAPPED, 8, "ijkdefgh", "defghijk" },
 		{ 0, PM8011_LOG_FLAG_WRAPPED, 8, "abcdefgh", "abcdefgh" },
 		{ 0xffffffffu, PM8011_LOG_FLAG_WRAPPED, 8, "abcdefgh", "habcdefg" },
+		{ 0xffffffffu, PM8011_LOG_FLAG_WRAPPED, 3, "abcdefgh", "efg" },
 	};
 	u8 out[8];
 	size_t i, len;
@@ -406,6 +407,11 @@ static void test_extract_log(void)
 					 cases[i].out_len);
 		CHECK(len == strlen(cases[i].text) && memcmp(out, cases[i].text, len) == 0);
 	}
+	/* Non-power-of-two capacity with write_pos = UINT32_MAX (0xffffffff % 7 == 3). */
+	len = pm8011_extract_log(7, 0xffffffffu, PM8011_LOG_FLAG_WRAPPED, (const u8 *)"0123456", out, 7);
+	CHECK(len == 7 && memcmp(out, "3456012", 7) == 0);
+	len = pm8011_extract_log(7, 0xffffffffu, PM8011_LOG_FLAG_WRAPPED, (const u8 *)"0123456", out, 2);
+	CHECK(len == 2 && memcmp(out, "12", 2) == 0);
 	CHECK(pm8011_extract_log(0, 5, 0, (const u8 *)"", out, sizeof(out)) == 0);
 }
 

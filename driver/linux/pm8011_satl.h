@@ -39,6 +39,8 @@ struct pm8011_ata_ident {
 	u8 queue_depth;			/* 1 to 32; 1 without NCQ */
 	bool ncq;
 	bool fua;
+	bool flush_ext;			/* FLUSH CACHE EXT supported (word 83 bit 13) */
+	bool write_cache_supported;	/* volatile write cache supported (word 82 bit 5) */
 	bool write_cache;		/* on now */
 	bool smart_supported;
 	bool smart_enabled;

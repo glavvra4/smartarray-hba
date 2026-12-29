@@ -28,7 +28,7 @@ struct pm8011_hba;
 struct scsi_cmnd;
 
 /* The slots of a queue that the SCSI host leaves for commands with a waiting caller, the error handling among them */
-#define PM8011_SYNC_SLOTS		4
+#define PM8011_SYNC_SLOTS		8
 
 /* pm8011_cmd_slot.tag of a free slot: no slot has the number 0xffff */
 #define PM8011_TAG_NONE			0xffffffffu
@@ -366,8 +366,11 @@ int pm8011_scsi_probe_disk(struct pm8011_hba *hba, u16 phy_id, enum pm8011_phy_p
 /* Takes the disks away; the queues must still work, so that the caches of the disks are flushed. May sleep. */
 void pm8011_scsi_remove(struct pm8011_hba *hba);
 
-/* Completes the command of a slot in the state PM8011_SLOT_DONE; the caller frees the slot. Any context, no locks. */
-void pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot);
+/*
+ * Completes the command of a slot in the state PM8011_SLOT_DONE and returns its PHY; the caller frees the slot and
+ * then decrements phy->inflight. Any context, no locks.
+ */
+struct pm8011_phy_state *pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot);
 
 /* Compares the disks with what the PHYs report now, removes the lost ones and adds the new ones. May sleep. */
 int pm8011_scsi_rescan(struct pm8011_hba *hba);

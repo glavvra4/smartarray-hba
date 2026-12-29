@@ -47,8 +47,13 @@
 #define PM8011_LINK_SCAN_MS		1000
 /* How long the commands of a SATA disk may take to make way for IDENTIFY DEVICE */
 #define PM8011_IDLE_WAIT_MS		5000
-/* Maximum time PM8011_ATA_WANT_UNQUEUED holds off new NCQ tags if the waiting unqueued command never returns */
-#define PM8011_WANT_UNQUEUED_EXPIRE_MS	200
+/*
+ * Idle expiration for PM8011_ATA_WANT_UNQUEUED once all NCQ tags have drained (no tags in flight),
+ * and a generous hard fallback timeout so an HDD draining 32 random NCQ I/Os in 1-2 s never starves
+ * SYNCHRONIZE CACHE / UNMAP / smartctl.
+ */
+#define PM8011_WANT_UNQUEUED_IDLE_MS	500
+#define PM8011_WANT_UNQUEUED_HARD_MS	10000
 
 #define PM8011_SECTOR_SHIFT		9
 
@@ -119,8 +124,9 @@ static enum pm8011_target_kind pm8011_phy_kind(const struct pm8011_hba *hba, con
  * tag or PM8011_ATA_UNQUEUED. Returns 0 when the command has to wait.
  *
  * PM8011_ATA_WANT_UNQUEUED holds back new queued tags until the waiting unqueued command claims the disk, avoiding
- * starvation under heavy NCQ load. If the waiting unqueued command was canceled and does not return within
- * PM8011_WANT_UNQUEUED_EXPIRE_MS, the bit is cleared automatically so NCQ never degrades permanently to QD=1.
+ * starvation under heavy NCQ load. Never expire it quickly while NCQ tags are actively draining; once all tags have
+ * drained (or after the hard fallback timeout), expire a stale bit so NCQ cannot stay blocked if the waiting command
+ * was canceled.
  */
 static u64 pm8011_claim_tag(struct pm8011_phy_state *phy)
 {
@@ -131,9 +137,14 @@ static u64 pm8011_claim_tag(struct pm8011_phy_state *phy)
 		if (busy & (PM8011_ATA_UNQUEUED | PM8011_ATA_DRAIN_MASK))
 			return 0;
 		if (busy & PM8011_ATA_WANT_UNQUEUED) {
-			unsigned long set_at = READ_ONCE(phy->want_unqueued_at);
+			unsigned long set_at, timeout;
 
-			if (!time_after(jiffies, set_at + msecs_to_jiffies(PM8011_WANT_UNQUEUED_EXPIRE_MS)))
+			/* Pairs with smp_wmb() before setting WANT_UNQUEUED or releasing the last claim. */
+			smp_rmb();
+			set_at = READ_ONCE(phy->want_unqueued_at);
+			timeout = (busy & PM8011_ATA_TAGS_MASK) ? msecs_to_jiffies(PM8011_WANT_UNQUEUED_HARD_MS) :
+								  msecs_to_jiffies(PM8011_WANT_UNQUEUED_IDLE_MS);
+			if (!time_after(jiffies, set_at + timeout))
 				return 0;
 			/* Stale WANT_UNQUEUED: clear it and continue claiming a tag. */
 			if (!atomic64_try_cmpxchg(&phy->ata_busy, &busy, busy & ~PM8011_ATA_WANT_UNQUEUED))
@@ -161,6 +172,17 @@ static u64 pm8011_claim_unqueued(struct pm8011_phy_state *phy)
 
 static void pm8011_release_claim(struct pm8011_phy_state *phy, u64 claim)
 {
+	if (!claim)
+		return;
+	/*
+	 * Refresh the idle timer before releasing the claim while an unqueued command is waiting, so the
+	 * 500 ms idle window starts only after the final NCQ/unqueued command actually drains.
+	 */
+	if (atomic64_read(&phy->ata_busy) & PM8011_ATA_WANT_UNQUEUED) {
+		WRITE_ONCE(phy->want_unqueued_at, jiffies);
+		/* Pairs with smp_rmb() in pm8011_claim_tag(). */
+		smp_wmb();
+	}
 	atomic64_andnot(claim, &phy->ata_busy);
 }
 
@@ -185,6 +207,8 @@ static int pm8011_wait_claim_unqueued(struct pm8011_phy_state *phy)
 static void pm8011_reset_begin(struct pm8011_phy_state *phy)
 {
 	atomic_inc(&phy->resetting);
+	/* Clear cached ITCT handle so an unrecovered/unplugged PHY can never alias another PHY later. */
+	WRITE_ONCE(phy->handle, 0);
 }
 
 static void pm8011_reset_end(struct pm8011_phy_state *phy)
@@ -404,8 +428,11 @@ static u16 pm8011_sqe_dir(enum pm8011_satl_dir dir)
 	return PM8011_SQE_DIR_NONE;
 }
 
+/* Return type of scsi_host_template.queuecommand: int on Linux < 6.19, enum scsi_qc_status on >= 6.19 / 7.0. */
+typedef typeof(((struct scsi_host_template *)0)->queuecommand(NULL, NULL)) pm8011_qc_ret_t;
+
 /* Completes a command the controller has not got. The return value is that of queuecommand. */
-static int pm8011_finish_host(struct scsi_cmnd *scmd, enum scsi_host_status status)
+static pm8011_qc_ret_t pm8011_finish_host(struct scsi_cmnd *scmd, enum scsi_host_status status)
 {
 	scsi_set_resid(scmd, scsi_bufflen(scmd));
 	scmd->result = status << 16;
@@ -416,11 +443,14 @@ static int pm8011_finish_host(struct scsi_cmnd *scmd, enum scsi_host_status stat
 static void pm8011_set_reply(struct scsi_cmnd *scmd, const struct pm8011_satl_reply *reply)
 {
 	scmd->result = reply->status;
-	if (reply->sense_len)
-		memcpy(scmd->sense_buffer, reply->sense, min_t(size_t, reply->sense_len, sizeof(reply->sense)));
+	if (reply->sense_len) {
+		memset(scmd->sense_buffer, 0, SCSI_SENSE_BUFFERSIZE);
+		memcpy(scmd->sense_buffer, reply->sense,
+		       min_t(size_t, reply->sense_len, min_t(size_t, sizeof(reply->sense), SCSI_SENSE_BUFFERSIZE)));
+	}
 }
 
-static int pm8011_finish_reply(struct scsi_cmnd *scmd, const struct pm8011_satl_reply *reply, u32 data_len)
+static pm8011_qc_ret_t pm8011_finish_reply(struct scsi_cmnd *scmd, const struct pm8011_satl_reply *reply, u32 data_len)
 {
 	scsi_set_resid(scmd, scsi_bufflen(scmd) - data_len);
 	pm8011_set_reply(scmd, reply);
@@ -429,8 +459,9 @@ static int pm8011_finish_reply(struct scsi_cmnd *scmd, const struct pm8011_satl_
 }
 
 /* The answer takes much of the stack, which the path of reads and writes should not pay for. */
-static noinline_for_stack int pm8011_emulate(struct scsi_cmnd *scmd, const struct pm8011_ata_ident *ident,
-					     const struct pm8011_satl_request *req)
+static noinline_for_stack pm8011_qc_ret_t pm8011_emulate(struct scsi_cmnd *scmd,
+							 const struct pm8011_ata_ident *ident,
+							 const struct pm8011_satl_request *req)
 {
 	struct pm8011_satl_reply reply;
 	u8 resp[PM8011_SATL_RESP_SIZE];
@@ -452,7 +483,8 @@ static void pm8011_unmap_data(struct scsi_cmnd *scmd)
 }
 
 /* Maps the buffer and describes its first priv->data_len bytes to the controller */
-static int pm8011_map_data(struct scsi_cmnd *scmd, struct pm8011_cmd_slot *slot, struct pm8011_sqe *sqe)
+static int pm8011_map_data(struct pm8011_hba *hba, struct scsi_cmnd *scmd, struct pm8011_cmd_slot *slot,
+			   struct pm8011_sqe *sqe)
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
 	unsigned int max_sgl = scmd->device->host->sg_tablesize;
@@ -460,9 +492,13 @@ static int pm8011_map_data(struct scsi_cmnd *scmd, struct pm8011_cmd_slot *slot,
 	struct scatterlist *sg;
 	int count, i;
 
+	if (left > le32_to_cpu(hba->table.max_transfer_bytes))
+		return -EINVAL;
 	count = scsi_dma_map(scmd);
-	if (count <= 0)
+	if (count < 0)
 		return -ENOMEM;
+	if (count == 0)
+		return -EINVAL;
 	priv->scsi_mapped = true;
 	/* The block layer keeps to sg_tablesize, and the IOMMU to the limit of a segment; the list has no room for more. */
 	if (count > (int)max_sgl || count > PM8011_MAX_SGL_ENTRIES)
@@ -526,7 +562,7 @@ static int pm8011_send(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, str
 	if (handle < PM8011_MAX_PHYS)
 		return -ENODEV;
 	if (priv->data_len) {
-		ret = pm8011_map_data(scmd, slot, sqe);
+		ret = pm8011_map_data(q->hba, scmd, slot, sqe);
 		if (ret)
 			return ret;
 	}
@@ -549,7 +585,7 @@ static int pm8011_send(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, str
 }
 
 /* Turns the error of pm8011_send() into the return value of queuecommand */
-static int pm8011_refuse(struct scsi_cmnd *scmd, int error)
+static pm8011_qc_ret_t pm8011_refuse(struct scsi_cmnd *scmd, int error)
 {
 	switch (error) {
 	case -ENODEV:
@@ -562,7 +598,7 @@ static int pm8011_refuse(struct scsi_cmnd *scmd, int error)
 	}
 }
 
-static int pm8011_queue_sas(struct pm8011_queue *q, struct scsi_cmnd *scmd)
+static pm8011_qc_ret_t pm8011_queue_sas(struct pm8011_queue *q, struct scsi_cmnd *scmd)
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
 	struct pm8011_ssp_exec_cmd cmd = {
@@ -627,7 +663,7 @@ static int pm8011_send_sata(struct pm8011_queue *q, struct pm8011_cmd_slot *slot
 }
 
 /* Translates a command and sends it. When it is not sent, the slot is put before the command is completed. */
-static int pm8011_queue_sata(struct pm8011_queue *q, struct scsi_cmnd *scmd)
+static pm8011_qc_ret_t pm8011_queue_sata(struct pm8011_queue *q, struct scsi_cmnd *scmd)
 {
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
 	struct pm8011_phy_state *phy = priv->phy;
@@ -685,9 +721,15 @@ static int pm8011_queue_sata(struct pm8011_queue *q, struct scsi_cmnd *scmd)
 		claim = pm8011_claim_unqueued(phy);
 		if (!claim) {
 			WRITE_ONCE(phy->want_unqueued_at, jiffies);
+			/* Pairs with smp_rmb() in pm8011_claim_tag(). */
+			smp_wmb();
 			atomic64_or(PM8011_ATA_WANT_UNQUEUED, &phy->ata_busy);
-			pm8011_slot_put(q, slot);
-			return SCSI_MLQUEUE_DEVICE_BUSY;
+			/* Re-check in case the last in-flight command finished before WANT_UNQUEUED was set. */
+			claim = pm8011_claim_unqueued(phy);
+			if (!claim) {
+				pm8011_slot_put(q, slot);
+				return SCSI_MLQUEUE_DEVICE_BUSY;
+			}
 		}
 	}
 
@@ -699,9 +741,6 @@ static int pm8011_queue_sata(struct pm8011_queue *q, struct scsi_cmnd *scmd)
 	pm8011_slot_put(q, slot);
 	return pm8011_refuse(scmd, ret);
 }
-
-/* Return type of scsi_host_template.queuecommand: int on Linux < 6.19, enum scsi_qc_status on >= 6.19 / 7.0. */
-typedef typeof(((struct scsi_host_template *)0)->queuecommand(NULL, NULL)) pm8011_qc_ret_t;
 
 static pm8011_qc_ret_t pm8011_queuecommand(struct Scsi_Host *shost, struct scsi_cmnd *scmd)
 {
@@ -755,8 +794,10 @@ static void pm8011_decode_sas(struct scsi_cmnd *scmd, const struct pm8011_cmd_sl
 	size_t sense_len = min_t(size_t, pm8011_ssp_sense_len(detail), SCSI_SENSE_BUFFERSIZE);
 
 	scmd->result = pm8011_ssp_scsi_status(detail);
-	if (pm8011_ssp_datapres(detail) == PM8011_DATAPRES_SENSE)
+	if (pm8011_ssp_datapres(detail) == PM8011_DATAPRES_SENSE) {
+		memset(scmd->sense_buffer, 0, SCSI_SENSE_BUFFERSIZE);
 		memcpy(scmd->sense_buffer, slot->dma->aux, sense_len);
+	}
 }
 
 static void pm8011_decode_sata(struct scsi_cmnd *scmd, const struct pm8011_cmd_slot *slot, bool success)
@@ -830,7 +871,7 @@ static void pm8011_decode(struct pm8011_hba *hba, struct scsi_cmnd *scmd, const 
 		scmd->result = DID_ERROR << 16;
 }
 
-void pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot)
+struct pm8011_phy_state *pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot)
 {
 	struct scsi_cmnd *scmd = slot->scmd;
 	struct pm8011_cmd_priv *priv = scsi_cmd_priv(scmd);
@@ -846,8 +887,7 @@ void pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot)
 	pm8011_release_claim(phy, priv->ata_claim);
 
 	scsi_done(scmd);
-	/* The error handling waits for this before it gives the commands of the PHY back to SCSI. */
-	atomic_dec(&phy->inflight);
+	return phy;
 }
 
 /* Error handling */
@@ -946,7 +986,13 @@ static int pm8011_eh_device_reset(struct scsi_cmnd *scmd)
 	pm8011_reset_end(&hba->phys[id]);
 	pm8011_scsi_await_links(hba);
 	sdev_printk(KERN_INFO, scmd->device, "reset of PHY %u: %d\n", id, ret);
-	return ret ? FAILED : SUCCESS;
+	/*
+	 * If PHY_HARD_RESET succeeded and all in-flight commands drained, return SUCCESS even when the disk
+	 * is unplugged (-ENOLINK) so SCSI EH offlines only this device without escalating to eh_host_reset.
+	 */
+	if (!ret || (ret == -ENOLINK && !atomic_read(&hba->phys[id].inflight)))
+		return SUCCESS;
+	return FAILED;
 }
 
 static int pm8011_eh_host_reset(struct scsi_cmnd *scmd)
@@ -1021,6 +1067,7 @@ static const struct scsi_host_template pm8011_sht = {
 	.map_queues = pm8011_map_queues,
 	.this_id = -1,
 	.sg_tablesize = PM8011_MAX_SGL_ENTRIES,
+	.max_segment_size = PM8011_SGL_MAX_LEN,
 	.cmd_per_lun = 32,
 	.cmd_size = sizeof(struct pm8011_cmd_priv),
 };
@@ -1038,6 +1085,7 @@ static void pm8011_remove_target(struct pm8011_hba *hba, unsigned int id)
 			break;
 		}
 	}
+	WRITE_ONCE(hba->phys[id].handle, 0);
 	smp_store_release(&hba->phys[id].kind, PM8011_TARGET_NONE);
 	atomic64_andnot(PM8011_ATA_WANT_UNQUEUED, &hba->phys[id].ata_busy);
 }
@@ -1317,7 +1365,7 @@ int pm8011_scsi_init(struct pm8011_hba *hba)
 	*(struct pm8011_hba **)shost_priv(shost) = hba;
 	shost->max_channel = 0;
 	shost->max_id = PM8011_MAX_PHYS;
-	shost->max_lun = 8;
+	shost->max_lun = 256;
 	shost->max_cmd_len = PM8011_MAX_CDB_SIZE;
 	shost->nr_hw_queues = hba->num_queues;
 	shost->can_queue = hba->queues[0].num_slots - PM8011_SYNC_SLOTS;

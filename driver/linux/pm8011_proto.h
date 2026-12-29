@@ -884,7 +884,7 @@ static inline bool pm8011_ring_head_valid(u16 head, u16 tail, u16 new_head, u16 
 static inline size_t pm8011_extract_log(u32 capacity, u32 write_pos, u32 flags, const u8 *data, u8 *out, size_t out_len)
 {
 	bool is_full;
-	size_t len, start, until_end;
+	size_t len, rem, start, until_end;
 
 	if (!capacity)
 		return 0;
@@ -894,7 +894,9 @@ static inline size_t pm8011_extract_log(u32 capacity, u32 write_pos, u32 flags, 
 		len = out_len;
 	if (!len)
 		return 0;
-	start = ((size_t)(write_pos % capacity) + capacity - len) % capacity;
+	/* Overflow-safe equivalent of ((write_pos % capacity) + (capacity - len)) % capacity. */
+	rem = write_pos % capacity;
+	start = rem >= len ? rem - len : rem + ((size_t)capacity - len);
 	until_end = len < capacity - start ? len : capacity - start;
 	memcpy(out, data + start, until_end);
 	memcpy(out + until_end, data, len - until_end);
