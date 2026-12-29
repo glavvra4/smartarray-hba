@@ -10,7 +10,7 @@ readonly NAME=pm8011-hba
 packaging_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$packaging_dir/.." && pwd -P)
 
-version=0.1.0
+version=''
 out_dir=$repo_root/dist
 src_dir=$repo_root/driver/linux
 work=''
@@ -21,9 +21,9 @@ Usage: packaging/build-dkms.sh [--version <version>] [--out <dir>] [--src <dir>]
 
 Builds DKMS packages for the pm8011_hba kernel module:
   pm8011-hba-dkms-<version>.tar.gz    sources, dkms.conf, softdep, and initramfs-tools hook
-  pm8011-hba-dkms_<version>_all.deb   Debian/Ubuntu package that builds the module on install
+  pm8011-hba-dkms_<version>_all.deb   Debian/Ubuntu/Proxmox VE package that builds the module on install
 
-  --version <version>  package version (default: 0.1.0)
+  --version <version>  package version (default: read from PACKAGE_VERSION in dkms.conf)
   --out <dir>          output directory (default: dist in repository root)
   --src <dir>          module source directory (default: driver/linux in repository root)
   -h, --help           show this help message
@@ -67,11 +67,20 @@ while (($# > 0)); do
     esac
 done
 
+[[ -d $src_dir ]] || die "source directory not found: $src_dir"
+src_dir=$(cd -- "$src_dir" && pwd -P)
+if [[ -z $version ]]; then
+    if [[ -f $src_dir/dkms.conf ]]; then
+        version=$(sed -nE "s/^PACKAGE_VERSION=[\"']?([^\"'[:space:]]+)[\"']?[[:space:]]*\$/\\1/p" \
+            "$src_dir/dkms.conf" | head -n 1)
+        [[ -n $version ]] || die "$src_dir/dkms.conf: failed to read PACKAGE_VERSION"
+    else
+        version=0.2.0
+    fi
+fi
 # The version goes into file names, dkms.conf, the maintainer scripts and the version field of Debian.
 [[ $version =~ ^[0-9][A-Za-z0-9.+~]*$ ]] ||
     usage_error "invalid version '$version': must start with a digit, followed by ASCII letters, digits, or . + ~"
-[[ -d $src_dir ]] || die "source directory not found: $src_dir"
-src_dir=$(cd -- "$src_dir" && pwd -P)
 for tool in dpkg-deb tar gzip install find sed; do
     command -v "$tool" >/dev/null || die "required tool not found: $tool"
 done
@@ -149,11 +158,12 @@ EOF
 fi
 chmod 0644 "$tree/dkms.conf" "$tree/LICENSE"
 
-# The Debian package gets only the sources in /usr/src: the softdep and the hook go to their places in /etc.
-mkdir -p -- "$deb/DEBIAN" "$deb/usr/src" "$deb/etc/modprobe.d" "$deb/etc/initramfs-tools/hooks"
+# The Debian package gets the sources in /usr/src, softdep in /etc/modprobe.d and the hook in
+# /usr/share/initramfs-tools/hooks (Debian Policy: /etc/initramfs-tools/hooks is reserved for local overrides).
+mkdir -p -- "$deb/DEBIAN" "$deb/usr/src" "$deb/etc/modprobe.d" "$deb/usr/share/initramfs-tools/hooks"
 cp -R -- "$tree" "$deb/usr/src/"
 install -m 0644 -- "$packaging_dir/modprobe.d/pm8011-hba.conf" "$deb/etc/modprobe.d/pm8011-hba.conf"
-install -m 0755 -- "$packaging_dir/initramfs-tools/hooks/pm8011-hba" "$deb/etc/initramfs-tools/hooks/pm8011-hba"
+install -m 0755 -- "$packaging_dir/initramfs-tools/hooks/pm8011-hba" "$deb/usr/share/initramfs-tools/hooks/pm8011-hba"
 
 mkdir -p -- "$tree/modprobe.d" "$tree/initramfs-tools/hooks"
 install -m 0644 -- "$packaging_dir/modprobe.d/pm8011-hba.conf" "$tree/modprobe.d/pm8011-hba.conf"
@@ -166,7 +176,7 @@ Architecture: all
 Section: kernel
 Priority: optional
 Depends: dkms (>= 2.1.0.0)
-Recommends: linux-headers-amd64 | linux-headers-generic
+Recommends: linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers
 Maintainer: PM8011-HBA Maintainers
 Description: HBA driver for HPE Smart Array cards with PM8011-HBA firmware (DKMS)
  Sources of the pm8011_hba kernel module, built by DKMS for the installed
@@ -254,6 +264,7 @@ esac
 EOF
 
 # Without it the initramfs would go on loading the removed module. prerm is too early: the hook is still installed.
+# Do not fail package removal if an unrelated old kernel image cannot rebuild its initramfs.
 maintainer_script postrm <<'EOF'
 #!/bin/bash
 set -euo pipefail
@@ -262,7 +273,9 @@ export PATH="/usr/sbin:/sbin:$PATH"
 case "${1:-}" in
     remove)
         if command -v update-initramfs >/dev/null; then
-            update-initramfs -u -k all
+            if ! update-initramfs -u -k all; then
+                echo "pm8011-hba-dkms: WARNING: update-initramfs -u -k all failed; continuing package removal" >&2
+            fi
         fi
         ;;
 esac

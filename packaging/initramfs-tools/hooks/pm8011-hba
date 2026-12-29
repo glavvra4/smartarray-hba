@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # initramfs-tools hook: the module pm8011_hba, its softdep and, when the owner of the card has put it on this host, the
 # microcode of the SAS block.
 #
 # mkinitramfs checks hooks with `sh -n` and silently skips one that fails, so the syntax here stays POSIX.
-set -euo pipefail
+set -eu
 
 PREREQ=""
 

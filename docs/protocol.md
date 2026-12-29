@@ -18,7 +18,7 @@ Wire protocol between the host OS driver and the open-source `pm8011-hba` firmwa
 
 `1.0` and `1.1` hosts work unmodified with `1.2` firmware.
 
-**Implementation status:** All commands are implemented in `pm8011-hba`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. On live P212 hardware (`0.1.0`), handshake, 4 queues, 4 MSI-X vectors, `ECHO_DMA` up to 1 MiB, `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK` have been verified; live SAS/SATA disk I/O and physical DMA addresses > 4 GiB (`iommu.forcedac=1`) remain pending (see §11).
+**Implementation status:** All commands are implemented in `pm8011-hba`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. On live P212 hardware (`0.2.0`), handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`), `DMA_BIT_MASK(40)` (`< 1 TiB`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS` and autonomous Flash WCS (`PM8011WC`), Bank 1 & Bank 2 `ExpROM` switching with `45,056 B` combined Legacy+UEFI x64 Option ROM readback, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm after `controller_reset`), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK` have been verified; live SAS/SATA disk I/O and physical DMA addresses > 4 GiB (`iommu.forcedac=1`, `< 1 TiB`) remain pending (see §11).
 
 This protocol is defined in three synchronized locations: this specification, the Rust crate [`driver/protocol/`](../driver/protocol/), and the C header [`driver/linux/pm8011_proto.h`](../driver/linux/pm8011_proto.h). Any wire-format change must update all three together.
 
@@ -72,7 +72,7 @@ Once `DB_SOFT_RESET` clears, firmware guarantees:
 
 Without this guarantee, the host cannot safely free ring and DMA buffer memory.
 
-`DB_SOFT_RESET` also restarts links on all PHYs that currently have a link or attached device, even if no commands are active, ensuring no stale devices or unfinished NCQ recovery persist from a prior host session. Immediately after returning to `READY`, `PHY_INFO` therefore reports no drives until links retrain. Disabled PHYs remain disabled.
+In `v0.2.0` (`SasTransport::reset()`), `DB_SOFT_RESET` preserves clean, idle `Attached` PHYs (no in-flight commands, idle BDMA, no active error/NCQ recovery) for fast Option ROM → OS handoff without unnecessary link retraining. Any PHY with active commands, busy BDMA, non-idle link-up state, or pending error/NCQ recovery is halted, drained of stale IMQ frames, and restarted so no unfinished session state survives. Disabled PHYs remain disabled.
 
 `DB_CFG_COMMIT` outside `READY` is ignored: firmware logs `CFG ignored` along with the current state, leaves `last_error` unchanged, and clears the doorbell bit.
 
@@ -179,7 +179,7 @@ On the MIPS side, queue #9 elements are 8 bytes wide, read via two 32-bit reads 
 | 10 | `CAP_EMERGENCY_BANK_SWITCH` | Supports `DB_EMERGENCY_SWITCH_BANK` (§3.6) |
 | 11 | `CAP_AEN` | Supports `ASYNC_EVENT`: asynchronous PHY event notifications (§7.15) |
 
-Even when `CAP_DMA_64BIT` is set, firmware rejects DMA ranges overlapping the controller's own internal address windows: `0x100_00000000`, `0x140_00000000`, and `0x180_00000000` (16 GiB each), plus the 64 KiB MSI window at `0x1c0_00000000`, as well as any range wrapping past 2⁶⁴.
+Even when `CAP_DMA_64BIT` is set, firmware rejects DMA ranges overlapping the controller's own internal address windows: `0x100_00000000`, `0x140_00000000`, and `0x180_00000000` (16 GiB each), plus the 64 KiB MSI window at `0x1c0_00000000`, as well as any range wrapping past 2⁶⁴. To guarantee host IOVAs stay strictly below those internal AXI/MSI windows, the Linux kernel driver configures `DMA_BIT_MASK(40)` (`< 1 TiB`, reported as `fw_dma_mask_bits = 40`).
 
 `PHY_INFO` and `PHY_CONTROL` are supported whenever either `CAP_SAS_STP` or `CAP_SAS_SSP` is set.
 
@@ -643,7 +643,7 @@ The host keeps one `ASYNC_EVENT` command armed on queue `0`. Firmware completes 
 | `[23:16]` | `event_flags` | Bit 0 `EVENT_PHY_CHANGE` (`link_state` or `itct_handle` changed); bit 1 `EVENT_BROADCAST` (expander BROADCAST received) |
 | `[31:24]` | — | `0` |
 
-`EVENT_BROADCAST` is currently reserved: firmware does not parse BROADCAST primitives yet and never sets this bit. An event only signals that a PHY changed — by the time the host reads `PHY_INFO`, a link may already have bounced back (check `itct_handle` to detect drive replacement). PHYs reset or toggled by the host via `PHY_CONTROL` are also reported in `phy_mask`.
+In `v0.2.0`, firmware samples `SSPA_BROADCAST` on active PHYs and sets `EVENT_BROADCAST` (bit 1) in `event_flags` alongside the corresponding bits in `phy_mask` whenever a BROADCAST primitive is observed (full SMP expander discovery/routing is still pending). An event only signals that a PHY changed or received a broadcast — by the time the host reads `PHY_INFO`, a link may already have bounced back (check `itct_handle` to detect drive replacement). PHYs reset or toggled by the host via `PHY_CONTROL` are also reported in `phy_mask`.
 
 An armed `ASYNC_EVENT` occupies one of the `N - 1` in-flight slots of queue `0` (§8). Firmware without `CAP_AEN` returns `INVALID_OPCODE`.
 
@@ -720,19 +720,21 @@ If a controller command exceeds `cmd_timeout_ms` (or the host watchdog) without 
 
 ## 11. Hardware Verification Matrix
 
-**Verified on live P212 hardware** (release `0.1.0`, protocol `1.2`, with `pm8011_hba.ko` DKMS on Linux 6.12): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL` across all 8 PHYs, `OP_ASYNC_EVENT` (`CAP_AEN`, `aen_events: 0 -> 4`), runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`.
+**Verified on live P212 hardware** (release `0.2.0`, protocol `1.2`, with `pm8011_hba.ko` DKMS `0.2.0` on Linux 6.12 across both **Bank 1 and Bank 2**): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), `DMA_BIT_MASK(40)` (`fw_dma_mask_bits = 40`, `< 1 TiB` avoiding PM8011 internal AXI/MSI windows at `0x100_0000_0000..0x1c0_0001_0000`), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS` and autonomous Flash WCS (`PM8011WC` @ `0x300000` / `0x700000`, CRC-32 `0x9abc28a7`), active-bank `ExpROM` window switching (`AXI 0x1840340000` on Bank 1 and `AXI 0x1840740000` on Bank 2) with exact readback of the `45,056 B` combined Legacy+UEFI x64 Option ROM, `PHY_INFO`, `PHY_CONTROL` across all 8 PHYs, `OP_ASYNC_EVENT` (`CAP_AEN`) with verified automatic re-arm across `controller_reset` (`aen_events: 0 -> 2` before reset, `2 -> 4` after reset), runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`. Firmware hardening in `v0.2.0` also adds `EVENT_BROADCAST` delivery and `SasTransport::reset()` preservation of clean idle attached PHYs across `DB_SOFT_RESET` (verified in host unit tests; live drive handoff pending).
 
 | Item | Status / Risk | How to Verify |
 |---|---|---|
-| MSI-X window `0x1c0_00000000` | Verified on P212 (4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
-| `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 (`ECHO_DMA` up to 1 MiB) | Long `ECHO_DMA` soak; no bad-tag warnings |
-| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`) | Verified on P212 (8 PHYs, `aen_events: 0 -> 4`) | Live drive hot-plug to confirm end-to-end SCSI rescan |
-| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (both banks + emergency switch + `controller_reset`) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
-| 64-bit DMA addresses ≥ 4 GiB (`CAP_DMA_64BIT`) | Partial (`CAP_DMA_64BIT` & `fw_dma_mask_bits = 64` active on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`) | `ECHO_DMA` with `iommu.forcedac=1` confirming `hi32 != 0` |
+| MSI-X window `0x1c0_00000000` | Verified on P212 (`0.2.0`, 4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
+| `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 (`0.2.0`, `ECHO_DMA` up to 1 MiB) | Long `ECHO_DMA` soak; no bad-tag warnings |
+| Autonomous Flash WCS (`PM8011WC`) & Bank 1 / Bank 2 `ExpROM` (`45,056 B` Option ROM) | Verified on P212 (`0.2.0`, Bank 1 & Bank 2) | `fw_log` Flash WCS CRC-32 + `/sys/bus/pci/devices/.../rom` readback + `inspect-rom` |
+| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, re-arm across `controller_reset`) | Verified on P212 (`0.2.0`, 8 PHYs, `aen_events` before & after `controller_reset`); `EVENT_BROADCAST` unit-tested | Live drive hot-plug to confirm end-to-end SCSI rescan |
+| `SasTransport::reset()` preserving clean idle attached PHYs across `DB_SOFT_RESET` | Implemented & unit-tested (`0.2.0`); live drive handoff pending | Boot Option ROM → OS handoff with attached drive |
+| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (`0.2.0`, both banks + emergency switch + `controller_reset`) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
+| >4 GiB DMA addresses within 40-bit mask (`CAP_DMA_64BIT`, `DMA_BIT_MASK(40)` `< 1 TiB`) | Partial (`CAP_DMA_64BIT` & `fw_dma_mask_bits = 40` active on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`) | `ECHO_DMA` with `iommu.forcedac=1` confirming `hi32 != 0` and `< 1 TiB` |
 | INTx and `OUTBOUND_INTR_MASK` | Pending hardware test | Boot with `pci=nomsi` or `msi_bus=0` |
 | Boards other than P212 (P410i, P410, etc.) | Pending hardware test | Check `board` and `state` in sysfs, run `ECHO_DMA` |
 | GSM queue #9 max depth | Pending hardware test | Saturate all queues concurrently |
-| Live SATA and SAS drives (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) | Pending live drive test | `phy-info`, `lsblk`, `fio --verify` |
+| Live SATA and SAS drives (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) | Pending live drive test (direct-attach 8-PHY only; SAS expanders not supported yet) | `phy-info`, `lsblk`, `fio --verify` |
 | Abort-before-complete ordering for `PHY_CONTROL` / `SSP_TMF` | Pending live drive test | Hot-unplug drive under I/O; zero unknown-tag logs |
 | Firmware NCQ `READ LOG EXT 10h` recovery | Pending live SATA drive test | Media error under queued NCQ reads |
 | `CK_COND` D2H FIS on success (`IOST` bit 21) | Pending live SATA drive test | `smartctl -H /dev/sdX` |

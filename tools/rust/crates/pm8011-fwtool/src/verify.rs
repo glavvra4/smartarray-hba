@@ -3,7 +3,8 @@
 
 use pm8011_image::checksum::ila_image_checksum8;
 use pm8011_image::{
-    BootCfg, FLASH_WCS_OFFSET, FirmwareImage, IlaCore, SlotCrcReport, SlotLayout, validate_ila_elf, verify_slot_crc,
+    BootCfg, FLASH_WCS_OFFSET, FirmwareImage, IlaCore, OptionRomImage, SlotCrcReport, SlotLayout, validate_ila_elf,
+    verify_slot_crc,
 };
 
 use crate::{inspect, summary};
@@ -65,7 +66,7 @@ pub(crate) fn check(bytes: &[u8], image: &FirmwareImage<'_>) -> Report {
     let boot_cfg = image.boot_cfg();
     report.add("initstring", check_initstring(boot_cfg));
     report.add("CLD tables", check_cld(boot_cfg));
-    report.add("Option ROM", Ok(inspect::option_rom_summary(image.option_rom())));
+    report.add("Option ROM", check_option_rom(image.option_rom()));
     if let Some(wcs) = image.flash_wcs {
         report.add(&format!("Flash WCS ({FLASH_WCS_OFFSET:#08x})"), Ok(inspect::format_flash_wcs(wcs)));
     }
@@ -113,6 +114,12 @@ fn check_cld(boot_cfg: &BootCfg<'_>) -> Result<String, String> {
     if boot_cfg.cld.iter().all(Option::is_some) { Ok(text) } else { Err(text) }
 }
 
+/// Checks that every Legacy x86 Option ROM in the chain has a valid 8-bit checksum.
+fn check_option_rom(chain: &[OptionRomImage]) -> Result<String, String> {
+    let text = inspect::option_rom_summary(chain);
+    if chain.iter().any(|rom| rom.checksum_ok == Some(false)) { Err(text) } else { Ok(text) }
+}
+
 fn check_contents(name: &str, data: &[u8]) -> Result<String, String> {
     let signature = COMPONENTS.iter().find(|component| component.0 == name).map_or(b"".as_slice(), |found| found.1);
     if !data.starts_with(signature) {
@@ -139,7 +146,28 @@ fn ila_version(strings: &[u8]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ila_version;
+    use pm8011_image::{CodeType, OptionRomImage};
+
+    use super::{check_option_rom, ila_version};
+
+    #[test]
+    fn option_rom_check_fails_when_any_legacy_checksum_is_bad() {
+        let rom = |code_type, checksum_ok| OptionRomImage {
+            offset: 0x34_0000,
+            length: 1024,
+            vendor_id: 0x103c,
+            device_id: 0x323a,
+            code_type,
+            efi_machine: None,
+            efi_subsystem: None,
+            efi_compression: None,
+            checksum_ok,
+            pnp_bcv: None,
+        };
+        assert!(check_option_rom(&[rom(CodeType::X86, Some(true)), rom(CodeType::Efi, None)]).is_ok());
+        let err = check_option_rom(&[rom(CodeType::X86, Some(false)), rom(CodeType::Efi, None)]).unwrap_err();
+        assert!(err.contains("checksum != 0x00"), "{err}");
+    }
 
     #[test]
     fn the_ila_version_is_printable_and_ends_with_its_line() {

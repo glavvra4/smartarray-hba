@@ -2,7 +2,7 @@
 
 Structured test plan spanning host unit tests through multi-hour drive integrity stress runs for P212 (`103c:3241`) and P410i (`103c:3245`). For backup, flashing, and rollback procedures, see [Flashing and Recovery](flashing-and-recovery.md).
 
-**Current status (`0.1.0`, 2026-12-29):** Level 0 (host & cross-compilation) passes completely on release `0.1.0`. On live P212 hardware (`103c:3241`), key Level 2 items and diskless Level 3 bringup have passed: dual-bank boot of `pm8011-hba 0.1.0` under stock ILA `02.31`, DKMS `initrd` autoload via `softdep hpsa pre: pm8011_hba`, BDMA self-test, handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS`, 8-PHY bringup, `PHY_CONTROL`, `AEN`, `emergency-switch-bank`, `controller_reset`, and dual-bank NOR CFI flashing. Real SAS/SATA disk I/O and forced >4 GiB IOVA (`iommu.forcedac=1`) remain pending; [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) and `fio` profiles in [`tools/scripts/fio/`](../tools/scripts/fio/) are ready for Level 3.
+**Current status (`0.2.0`, 2026-12-29):** Level 0 (host & cross-compilation, including Option ROM Legacy + UEFI x86_64 builds and tests) passes completely on release `0.2.0`. On live P212 hardware (`103c:3241`), key Level 2 items and diskless Level 3 / Stage 5 bringup have passed across both **Bank 1 and Bank 2**: dual-bank boot of `pm8011-hba 0.2.0` under stock ILA `02.31`, autonomous Flash WCS (`PM8011WC` @ `0x300000`, CRC-32 `0x9abc28a7`), active-bank `ExpROM` window switching (`AXI 0x1840340000` on Bank 1, `AXI 0x1840740000` on Bank 2) with exact readback of the `45,056 B` combined Option ROM (`13,824 B` Legacy BIOS + `31,232 B` UEFI x86_64), DKMS `0.2.0` `initrd` autoload via `softdep hpsa pre: pm8011_hba` and `/usr/share/initramfs-tools/hooks/pm8011-hba`, `fw_dma_mask_bits = 40` (`DMA_BIT_MASK(40)` `< 1 TiB`), BDMA self-test, handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS`, 8-PHY bringup, `PHY_CONTROL`, `AEN` (including automatic re-arm across `controller_reset`), `emergency-switch-bank`, `controller_reset`, and dual-bank NOR CFI flashing. Real direct-attach SAS/SATA disk I/O (SAS expanders — including P812 onboard expander and ProLiant expander backplanes with P410i — are not supported yet), live OS boot from attached drives, and forced >4 GiB IOVA within the 40-bit DMA mask (`iommu.forcedac=1`) remain pending; [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) and `fio` profiles in [`tools/scripts/fio/`](../tools/scripts/fio/) are ready for Level 3.
 
 ## 1. Testing Rules
 
@@ -71,15 +71,15 @@ echo 65536 | sudo tee /sys/bus/pci/devices/0000:01:00.0/echo_test
 | ID | Test | Procedure | Pass Criterion | Status |
 |---|---|---|---|---|
 | C1 | Stock card protection | [Flashing & Recovery §4.4](flashing-and-recovery.md#44-stock-card-protection-test) | `probe` returns `-ENODEV`; `hpsa` continues working afterward | bench |
-| C2 | Firmware BDMA self-test | UART or `pm8011-vfio drv … read-log` | `BDMA : DDR2 to DDR2 ok` | **verified (P212, `0.1.0`)** |
-| C3 | Handshake | DKMS autoload of `pm8011_hba` | `self-test passed`, correct `board`, `state` = `running 0x504d0003`, `heartbeat` advancing | **verified (P212, `0.1.0`)** |
-| C4 | `ECHO_DMA` standard sizes | Write `64`, `4096`, `65536`, `1048576` to `echo_test` or `pm8011-vfio drv … echo-dma` | Succeeds (driver checks CRC-32 and every byte) | **verified (P212, `0.1.0`, up to `1048576` B)** |
+| C2 | Firmware BDMA self-test | UART or `pm8011-vfio drv … read-log` | `BDMA : DDR2 to DDR2 ok` | **verified (P212, `0.2.0`)** |
+| C3 | Handshake | DKMS autoload of `pm8011_hba` | `self-test passed`, correct `board`, `state` = `running 0x504d0003`, `heartbeat` advancing | **verified (P212, `0.2.0`)** |
+| C4 | `ECHO_DMA` standard sizes | Write `64`, `4096`, `65536`, `1048576` to `echo_test` or `pm8011-vfio drv … echo-dma` | Succeeds (driver checks CRC-32 and every byte) | **verified (P212, `0.2.0`, up to `1048576` B)** |
 | C5 | Boundary lengths | `1`, `63`, `65`, `4095`, `4097`, `65535`, `65537` | Same as C4 | bench |
 | C6 | Invalid lengths | `0` and `1048577` | Write fails cleanly; subsequent `64` succeeds | bench |
 | C7 | Ring wraparound | 100,000 sequential `echo_test` runs (loop below) | Zero errors, no `unknown tag` or `invalid SQ head` (~390 wraps on depth-256 ring) | bench |
 | C8 | Multi-queue concurrency | Parallel load across all 4 queues | Same as C7 | blocked (`echo_test` targets queue 0 only; other queues run 1 `NOP` at probe) |
-| C9 | DMA buffers ≥ 4 GiB | `ECHO_DMA` on host booted with `iommu.forcedac=1` | Same as C4 with > 4 GiB DMA address (`hi32 != 0`) confirmed | partial (`CAP_DMA_64BIT` and `fw_dma_mask_bits=64` work on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`; needs run with `iommu.forcedac=1`) |
-| C10 | MSI-X | Default mode, inspect `/proc/interrupts` | Queue 0 counter increments by 1 per echo; `missed_irqs = 0`; no `completed without an interrupt` | **verified (P212, `0.1.0`, 4 vectors with `PCI_IRQ_AFFINITY`)** |
+| C9 | DMA buffers ≥ 4 GiB (within 40-bit mask `< 1 TiB`) | `ECHO_DMA` on host booted with `iommu.forcedac=1` | Same as C4 with `4 GiB <= IOVA < 1 TiB` (`hi32 != 0`) confirmed | partial (`CAP_DMA_64BIT` and `fw_dma_mask_bits=40` / `DMA_BIT_MASK(40)` avoiding PM8011's internal AXI/MSI windows at `0x100_0000_0000..0x1c0_0001_0000` work on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`; needs run with `iommu.forcedac=1`) |
+| C10 | MSI-X | Default mode, inspect `/proc/interrupts` | Queue 0 counter increments by 1 per echo; `missed_irqs = 0`; no `completed without an interrupt` | **verified (P212, `0.2.0`, 4 vectors with `PCI_IRQ_AFFINITY`)** |
 | C11 | Legacy INTx | Set card `msi_bus` to `0` before probe or boot with `pci=nomsi` | C3, C4, C7 pass | bench |
 | C12 | MSI | Build firmware without `CAP_MSIX` | C3, C4, C7 pass | blocked (driver prefers MSI-X when advertised) |
 | C13 | `DB_SOFT_RESET` stability | 1,000 `unbind`/`bind` cycles | Every probe succeeds, zero `soft reset failed` | bench |
@@ -104,7 +104,7 @@ sudo dmesg | grep -iE 'dmar|iommu|aer|pm8011_hba'
 
 ## 5. Level 3: PHY, Drives, and Data Integrity
 
-Status: **bench** — firmware commands (`PHY_INFO`, `PHY_CONTROL`, `STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) and the Linux SCSI host driver are implemented, and diskless PHY bringup (`LOAD_WCS`, 8 PHYs, `PHY_CONTROL`, `AEN`) has passed on P212, while live drive I/O remains pending. Requires WCS microcode extracted from your own dump ([Flashing & Recovery §3.4](flashing-and-recovery.md#34-pm8011-hba)); see [Architecture §11.5](architecture.md#115-hardware-verification-status-and-open-items) for unverified SAS/SATA details. Close C9 (or explicitly lock in 32-bit DMA) and a full DDR2 memory test before starting Level 3.
+Status: **bench** — firmware commands (`PHY_INFO`, `PHY_CONTROL`, `STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) and the Linux SCSI host driver (`max_lun = 256`) are implemented, and diskless PHY bringup (`LOAD_WCS`, autonomous Flash WCS `PM8011WC`, 8 PHYs, `PHY_CONTROL`, `AEN` across `controller_reset`) has passed on P212, while live drive I/O remains pending. Currently **direct-attach 8-PHY backplanes only** (SAS expanders — including the **P812** onboard expander and ProLiant expander backplanes with **P410i** — are not supported yet). Requires WCS microcode extracted from your own dump ([Flashing & Recovery §3.4](flashing-and-recovery.md#34-pm8011-hba)); see [Architecture §11.5](architecture.md#115-hardware-verification-status-and-open-items) for unverified SAS/SATA details. Close C9 (within the 40-bit DMA mask `< 1 TiB`) and a full DDR2 memory test before starting Level 3.
 
 For automated quick and soak verification runs on a dedicated test disk, use [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) and the `fio` profiles in [`tools/scripts/fio/`](../tools/scripts/fio/) (`quick-verify.fio` and `soak-verify.fio`); see [`packaging/README.md`](../packaging/README.md#disk-verification).
 
@@ -183,7 +183,8 @@ General (any PM8011 board):
 - [ ] Level 0 passes on the release commit.
 - [ ] Levels 1–3 pass on P212 with the exact release firmware + driver pair.
 - [ ] D10, D13, and C16 pass on the target production kernel.
-- [x] Autonomous boot from flash verified (no debugger required): on P212, standalone boot of `pm8011-hba 0.1.0` under stock ILA `02.31` and DKMS `pm8011_hba` autoload from `initrd` via `softdep hpsa pre: pm8011_hba` are confirmed.
+- [x] Autonomous boot from flash verified (no debugger required): on P212, standalone boot of `pm8011-hba 0.2.0` under stock ILA `02.31` from both Bank 1 and Bank 2, autonomous Flash WCS (`PM8011WC`), active-bank `ExpROM` (`45,056 B` combined Legacy BIOS `13,824 B` + UEFI x86_64 `31,232 B` Option ROM), and DKMS `0.2.0` `pm8011_hba` autoload from `initrd` via `softdep hpsa pre: pm8011_hba` are confirmed.
+- [ ] Live Legacy BIOS and UEFI x86_64 OS boot verified from attached SATA/SAS drives via the combined Option ROM.
 - [ ] 50 consecutive cold boots with all drives enumerating cleanly and zero manual intervention.
 - [x] Full rollback to stock firmware verified on P212 after running `pm8011-hba` (`flash-update-inactive` + `flash-switch-bank`, `emergency-switch-bank` + `controller_reset`, and ZMR without DDR2).
 - [ ] Controller ASIC thermals and server fan-control behavior verified (some HPE servers ramp chassis fans when stock RAID telemetry is absent).
@@ -191,9 +192,10 @@ General (any PM8011 board):
 
 Additional gates for a soldered P410i:
 
-- [ ] Two verified full 8 MiB dumps of *that specific P410i* stored off-host; both flash banks inspected.
+- [ ] Two verified full 8 MiB dumps of *that specific P410i* stored off-host; both flash banks inspected (NOR sector geometry confirmed `<= 64 KiB` in `0x010000..0x800000`; stock firmware updated to HPE `6.64` / `ILA 02.31` first).
 - [ ] Stock HPE ILA bootblock (first 64 KiB) remains completely unmodified.
 - [ ] Persistent `pm8011-hba` boot and rollback proven on P212 first, including bank selector behavior.
+- [ ] Direct-attach 8-PHY backplane confirmed (no SAS expander backplane) and recovery plan verified (note: servers with soldered onboard DDR2 for P410i cannot use ZMR fallback).
 - [ ] External programmer verified stable for in-circuit readback on the server board (if applicable).
 - [ ] Levels 1–3 repeated directly on the P410i across all 8 PHYs and the server drive backplane.
 - [ ] OS boots from media independent of the P410i.

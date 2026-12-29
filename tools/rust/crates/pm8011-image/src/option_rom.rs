@@ -38,6 +38,11 @@ const MACHINE_EBC: u16 = 0x0ebc;
 const MACHINE_X64: u16 = 0x8664;
 const MACHINE_AARCH64: u16 = 0xaa64;
 
+/// COFF Characteristics bit indicating base relocations were stripped from the image.
+const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
+/// Minimum `$PnP` expansion header size in bytes (PnP BIOS Specification 1.0a, Table 2).
+const PNP_MIN_LEN: usize = 32;
+
 /// PE Optional Header magic values.
 const PE32_MAGIC: u16 = 0x010b;
 const PE32_PLUS_MAGIC: u16 = 0x020b;
@@ -249,7 +254,7 @@ pub fn build_option_rom_chain(
 
     let mut chain = Vec::new();
     if let Some(legacy_bytes) = legacy {
-        let legacy_img = prepare_legacy_image(legacy_bytes, efi_pe.is_none())?;
+        let legacy_img = prepare_legacy_image(legacy_bytes, efi_pe.is_none(), vendor_id, device_id)?;
         chain.extend_from_slice(&legacy_img);
     }
     if let Some(pe_bytes) = efi_pe {
@@ -264,7 +269,7 @@ pub fn build_option_rom_chain(
 }
 
 /// Validates a Legacy x86 Option ROM, updates its `PCIR.Indicator` bit 7 and balances its 8-bit sum to 0.
-fn prepare_legacy_image(bytes: &[u8], is_last: bool) -> Result<Vec<u8>, Error> {
+fn prepare_legacy_image(bytes: &[u8], is_last: bool, vendor_id: u16, device_id: u16) -> Result<Vec<u8>, Error> {
     let bad = |reason: &str| Error::BadOptionRomInput { reason: reason.to_owned() };
     if bytes.is_empty() || !bytes.len().is_multiple_of(BLOCK) {
         return Err(Error::BadOptionRomInput {
@@ -274,11 +279,30 @@ fn prepare_legacy_image(bytes: &[u8], is_last: bool) -> Result<Vec<u8>, Error> {
     if !bytes.starts_with(&[0x55, 0xaa]) {
         return Err(bad("Legacy ROM does not start with 55 AA"));
     }
+    let header_len = usize::from(bytes[0x02]) * BLOCK;
+    if header_len == 0 || (bytes.len() <= usize::from(u8::MAX) * BLOCK && header_len != bytes.len()) {
+        return Err(Error::BadOptionRomInput {
+            reason: format!(
+                "Legacy ROM header size ({header_len} B, byte 0x02 = {:#04x}) does not match file size ({} B)",
+                bytes[0x02],
+                bytes.len()
+            ),
+        });
+    }
     let pcir_off = usize::from(read::u16_le(bytes, PCIR_POINTER).ok_or_else(|| bad("missing PCIR pointer"))?);
     let pcir =
         bytes.get(pcir_off..pcir_off + PCIR_LENGTH).ok_or_else(|| bad("PCIR structure extends past end of image"))?;
     if !pcir.starts_with(b"PCIR") {
         return Err(bad("missing PCIR signature"));
+    }
+    let legacy_vid = read::u16_le(pcir, 0x04).ok_or_else(|| bad("missing Vendor ID in PCIR"))?;
+    let legacy_did = read::u16_le(pcir, 0x06).ok_or_else(|| bad("missing Device ID in PCIR"))?;
+    if (legacy_vid, legacy_did) != (vendor_id, device_id) {
+        return Err(Error::BadOptionRomInput {
+            reason: format!(
+                "Legacy ROM PCIR has {legacy_vid:04x}:{legacy_did:04x}, expected {vendor_id:04x}:{device_id:04x}"
+            ),
+        });
     }
     let image_len = usize::from(read::u16_le(pcir, 0x10).ok_or_else(|| bad("missing image length in PCIR"))?) * BLOCK;
     if image_len == 0 || image_len != bytes.len() {
@@ -291,6 +315,22 @@ fn prepare_legacy_image(bytes: &[u8], is_last: bool) -> Result<Vec<u8>, Error> {
         return Err(Error::BadOptionRomInput {
             reason: format!("Legacy ROM code type is {code_type:#04x}, expected 0x00 (x86)"),
         });
+    }
+    if let Some(pnp_off) = read::u16_le(bytes, PNP_POINTER).map(usize::from).filter(|off| *off != 0)
+        && bytes.get(pnp_off..).is_some_and(|pnp| pnp.starts_with(b"$PnP"))
+    {
+        let pnp_para = *bytes.get(pnp_off + 5).ok_or_else(|| bad("truncated $PnP header"))?;
+        let pnp_len = usize::from(pnp_para) * 16;
+        let pnp = bytes
+            .get(pnp_off..pnp_off.saturating_add(pnp_len))
+            .filter(|_| pnp_len >= PNP_MIN_LEN && pnp_off + pnp_len < bytes.len())
+            .ok_or_else(|| Error::BadOptionRomInput { reason: format!("invalid $PnP header length ({pnp_len} B)") })?;
+        let pnp_sum = sum8(pnp);
+        if pnp_sum != 0 {
+            return Err(Error::BadOptionRomInput {
+                reason: format!("invalid $PnP header checksum ({pnp_sum:#04x}, expected 0x00)"),
+            });
+        }
     }
 
     let mut out = bytes.to_vec();
@@ -320,11 +360,18 @@ fn parse_efi_pe_header(pe_bytes: &[u8]) -> Result<(u16, u16), Error> {
     }
     let coff_off = pe_off + 4;
     let machine = read::u16_le(pe_bytes, coff_off).ok_or_else(|| bad("truncated COFF header".to_owned()))?;
-    if !matches!(machine, MACHINE_X64 | MACHINE_IA32 | MACHINE_AARCH64) {
-        return Err(bad(format!("unsupported COFF machine {machine:#06x}")));
-    }
+    let expected_magic = match machine {
+        MACHINE_X64 | MACHINE_AARCH64 => PE32_PLUS_MAGIC,
+        MACHINE_IA32 => PE32_MAGIC,
+        _ => return Err(bad(format!("unsupported COFF machine {machine:#06x}"))),
+    };
     let opt_size =
         usize::from(read::u16_le(pe_bytes, coff_off + 16).ok_or_else(|| bad("truncated COFF header".to_owned()))?);
+    let characteristics =
+        read::u16_le(pe_bytes, coff_off + 18).ok_or_else(|| bad("truncated COFF header".to_owned()))?;
+    if characteristics & IMAGE_FILE_RELOCS_STRIPPED != 0 {
+        return Err(bad("EFI PE image has base relocations stripped (IMAGE_FILE_RELOCS_STRIPPED)".to_owned()));
+    }
     if opt_size < 70 {
         return Err(bad(format!("Optional Header too short ({opt_size} B)")));
     }
@@ -334,8 +381,10 @@ fn parse_efi_pe_header(pe_bytes: &[u8]) -> Result<(u16, u16), Error> {
         .and_then(|end| pe_bytes.get(opt_off..end))
         .ok_or_else(|| bad("Optional Header extends past end of file".to_owned()))?;
     let magic = read::u16_le(opt, 0).ok_or_else(|| bad("truncated Optional Header".to_owned()))?;
-    if !matches!(magic, PE32_PLUS_MAGIC | PE32_MAGIC) {
-        return Err(bad(format!("unsupported Optional Header magic {magic:#06x}")));
+    if magic != expected_magic {
+        return Err(bad(format!(
+            "Optional Header magic {magic:#06x} does not match COFF machine {machine:#06x} (expected {expected_magic:#06x})"
+        )));
     }
     let subsystem = read::u16_le(opt, 0x44).ok_or_else(|| bad("truncated Optional Header".to_owned()))?;
     if !matches!(

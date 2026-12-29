@@ -3,8 +3,8 @@
 use pm8011_image::checksum::{crc32_ieee, ila_image_checksum8};
 use pm8011_image::{
     AsicRevision, ElfDefect, Error, FLASH_WCS_FLAG_REV1, FLASH_WCS_FLAG_REV2, FLASH_WCS_HEADER_SIZE, FLASH_WCS_MAGIC,
-    FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FLASH_WCS_VERSION, FlashWcsInfo, IMAGE_SIZE, WcsDefect, encode_flash_wcs,
-    extract_wcs_from_aap2_elf, parse_flash_wcs,
+    FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FLASH_WCS_VERSION, FlashWcsInfo, IMAGE_SIZE, KNOWN_WCS, WcsDefect,
+    encode_flash_wcs, extract_wcs_from_aap2_elf, known_wcs_name, parse_flash_wcs,
 };
 
 #[path = "common/aap2.rs"]
@@ -150,4 +150,20 @@ fn flash_wcs_package_encodes_and_validates_byte_for_byte() {
 
     // Verify ila_image_checksum8 works alongside.
     let _ = ila_image_checksum8(&filler);
+}
+
+#[test]
+fn known_wcs_digests_match_published_6_64_values_and_require_matching_revision() {
+    let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(KNOWN_WCS[0].0, "6.64 rev B");
+    assert_eq!(KNOWN_WCS[0].1, AsicRevision::RevB);
+    assert_eq!(hex(&KNOWN_WCS[0].2), "0259ca0efc87d78e946de301ccb4842accef9fcf81f43abf5f81c36230ca2534");
+    assert_eq!(KNOWN_WCS[1].0, "6.64 rev C");
+    assert_eq!(KNOWN_WCS[1].1, AsicRevision::RevC);
+    assert_eq!(hex(&KNOWN_WCS[1].2), "0dd1ba4a5a73287d9a60fda31120d59f5bf87b8de1c17fcc23485793942a9f4a");
+
+    assert_eq!(known_wcs_name(AsicRevision::RevB, &KNOWN_WCS[0].2), Some("6.64 rev B"));
+    assert_eq!(known_wcs_name(AsicRevision::RevC, &KNOWN_WCS[1].2), Some("6.64 rev C"));
+    assert_eq!(known_wcs_name(AsicRevision::RevB, &KNOWN_WCS[1].2), None);
+    assert_eq!(known_wcs_name(AsicRevision::RevC, &[0; 32]), None);
 }

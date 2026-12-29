@@ -21,8 +21,8 @@ use std::process::ExitCode;
 use pm8011_image::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
     BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump, HbaBuildOptions, IlaCore,
-    IlaElfReport, ReplacedContainer, build_hba_image_with_options, build_option_rom_chain, parse_standalone_chain,
-    patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
+    IlaElfReport, ReplacedContainer, build_hba_image_with_options, build_option_rom_chain, known_wcs_name,
+    parse_standalone_chain, patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
 };
 
 use crate::args::{Command, USAGE};
@@ -35,12 +35,6 @@ use crate::summary::Summary;
 const FAILURE: u8 = 1;
 /// The exit code of wrong arguments.
 const WRONG_USAGE: u8 = 2;
-
-/// The SHA-256 of the WCS tables of the firmware 6.64 (`re/registers/pm8011-sas-phy.md`, 5.7).
-const KNOWN_WCS: [(&str, &str); 2] = [
-    ("6.64 rev B", "0259ca0efc87d78e946de301ccb4842accef9fcf81f43abf5f81c36230ca2534"),
-    ("6.64 rev C", "0dd1ba4a5a73287d9a60fda31120d59f5bf87b8de1c17fcc23485793942a9f4a"),
-];
 
 /// Warning printed to stderr by `patch-bootblock`.
 const BOOTBLOCK_WARNING: &str = "\
@@ -118,8 +112,8 @@ fn run(command: &Command) -> Result<(), ToolError> {
         Command::BuildOptionRom { legacy, uefi, vendor_id, device_id, output } => {
             build_option_rom(legacy.as_deref(), uefi.as_deref(), *vendor_id, *device_id, output)
         }
-        Command::BuildHbaImage { base, elf, output, with_wcs, option_rom } => {
-            build_hba(base, elf, output, *with_wcs, option_rom.as_deref())
+        Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom } => {
+            build_hba(base, elf, output, *with_wcs, *allow_unknown_wcs, option_rom.as_deref())
         }
     }
 }
@@ -158,6 +152,7 @@ fn build_hba(
     elf: &Path,
     output: &Path,
     with_wcs: bool,
+    allow_unknown_wcs: bool,
     option_rom_path: Option<&Path>,
 ) -> Result<(), ToolError> {
     let image = read(base)?;
@@ -165,10 +160,10 @@ fn build_hba(
     let option_rom = option_rom_path.map(read).transpose()?;
     // The builder checks the program too; here its error gets the name of the right file.
     check_elf(elf, &program, IlaCore::Aap1)?;
-    let options = HbaBuildOptions { embed_wcs: with_wcs, option_rom: option_rom.as_deref() };
+    let options = HbaBuildOptions { embed_wcs: with_wcs, allow_unknown_wcs, option_rom: option_rom.as_deref() };
     let built = build_hba_image_with_options(&image, &program, options).map_err(|source| match &source {
         Error::SlotOverflow { slot, .. } => ToolError::Component { name: slot.to_string(), source },
-        Error::BadWcsTable { .. } | Error::BadWcsContents { .. } => {
+        Error::BadWcsTable { .. } | Error::BadWcsContents { .. } | Error::UnknownWcs { .. } => {
             ToolError::Component { name: "aap2.mem".to_owned(), source }
         }
         Error::BadOptionRom { .. } | Error::BadOptionRomInput { .. } | Error::OptionRomTooLarge { .. }
@@ -203,9 +198,10 @@ fn extract_wcs(image: &Path, directory: &Path) -> Result<(), ToolError> {
         .map(|(name, table)| Component { name: (*name).to_owned(), data: table.to_le_bytes().to_vec() });
     write_all_new(directory, &files)?;
     for (name, table) in tables {
-        let (vma, offset, digest) = (table.vma, table.elf_offset, hex(&table.sha256()));
-        let known = match KNOWN_WCS.iter().find(|known| known.1 == digest) {
-            Some((version, _)) => format!("matches {version}"),
+        let digest_bytes = table.sha256();
+        let (vma, offset, digest) = (table.vma, table.elf_offset, hex(&digest_bytes));
+        let known = match known_wcs_name(table.revision, &digest_bytes) {
+            Some(version) => format!("matches {version}"),
             None => "not from 6.64: unknown table".to_owned(),
         };
         print(&format!("{name}  VMA {vma:#010x}  ELF {offset:#08x}  SHA-256 {digest}  {known}"))?;

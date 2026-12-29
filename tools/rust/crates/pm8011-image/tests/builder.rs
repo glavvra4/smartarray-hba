@@ -4,10 +4,11 @@
 
 use pm8011_image::checksum::{crc32_bzip2, crc32_ieee, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
-    CodeType, ContainerName, CpqLzhContainer, EfiMachine, ElfDefect, Error, FIRMWARE_SLOTS, FLASH_WCS_OFFSET,
-    FLASH_WCS_PACKAGE_SIZE, FirmwareImage, FlashWcsInfo, HbaBuildOptions, HbaImage, IMAGE_SIZE, OPTION_ROM_MAX_SIZE,
-    ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image, build_hba_image_with_options, build_mips_park_elf,
-    build_option_rom_chain, patch_ila_bootblock, replace_container, verify_checksums, verify_slot_crc,
+    AsicRevision, CodeType, ContainerName, CpqLzhContainer, EfiMachine, ElfDefect, Error, FIRMWARE_SLOTS,
+    FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FirmwareImage, FlashWcsInfo, HbaBuildOptions, HbaImage, IMAGE_SIZE,
+    OPTION_ROM_MAX_SIZE, ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image, build_hba_image_with_options,
+    build_mips_park_elf, build_option_rom_chain, patch_ila_bootblock, replace_container, verify_checksums,
+    verify_slot_crc,
 };
 
 #[path = "common/aap2.rs"]
@@ -317,8 +318,23 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
 
     let hba = hba_elf(0x2000);
     let rom = build_option_rom_chain(None, Some(&sample_efi_pe_x64()), 0x103c, 0x323a).unwrap();
-    let built =
-        build_hba_image_with_options(&base, &hba, HbaBuildOptions { embed_wcs: true, option_rom: Some(&rom) }).unwrap();
+
+    // Unknown (synthetic, non-6.64) WCS is rejected unless allow_unknown_wcs is explicitly set.
+    assert!(matches!(
+        build_hba_image_with_options(
+            &base,
+            &hba,
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: Some(&rom) }
+        ),
+        Err(Error::UnknownWcs { revision: AsicRevision::RevB, .. })
+    ));
+
+    let built = build_hba_image_with_options(
+        &base,
+        &hba,
+        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: Some(&rom) },
+    )
+    .unwrap();
 
     let expected_wcs = FlashWcsInfo {
         has_rev1: true,
@@ -337,12 +353,38 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
     assert_eq!(parsed.option_rom()[0].code_type, CodeType::Efi);
     assert_eq!(parsed.option_rom()[0].efi_machine, Some(EfiMachine::X64));
 
+    // Rebuilding from an already-built HBA image (where aap2.mem is the park stub) reuses the validated PM8011WC.
+    assert!(matches!(
+        build_hba_image_with_options(
+            &built.image,
+            &hba,
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: None }
+        ),
+        Err(Error::UnknownWcs { revision: AsicRevision::RevB, .. })
+    ));
+    let rebuilt = build_hba_image_with_options(
+        &built.image,
+        &hba,
+        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None },
+    )
+    .unwrap();
+    assert_eq!(rebuilt.flash_wcs, Some(expected_wcs));
+    assert_eq!(
+        rebuilt.image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE],
+        built.image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE]
+    );
+    assert_eq!(verify_checksums(&rebuilt.image), Ok(()));
+
     // Non-erased non-PM8011WC region at 0x300000 is refused when embed_wcs is true.
     let mut occupied = base.clone();
     occupied[FLASH_WCS_OFFSET + 100] = 0x42;
     recalculate_checksum8(&mut occupied).unwrap();
     assert!(matches!(
-        build_hba_image_with_options(&occupied, &hba, HbaBuildOptions { embed_wcs: true, option_rom: None }),
+        build_hba_image_with_options(
+            &occupied,
+            &hba,
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None }
+        ),
         Err(Error::BadFlashWcs { .. })
     ));
 
@@ -352,8 +394,12 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         .copy_from_slice(&built.image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE]);
     recalculate_checksum8(&mut base_with_wcs).unwrap();
     assert!(
-        build_hba_image_with_options(&base_with_wcs, &hba, HbaBuildOptions { embed_wcs: true, option_rom: None })
-            .is_ok()
+        build_hba_image_with_options(
+            &base_with_wcs,
+            &hba,
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None }
+        )
+        .is_ok()
     );
 
     // Oversized Option ROM is refused.
@@ -368,7 +414,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &base_with_wcs,
             &hba,
-            HbaBuildOptions { embed_wcs: false, option_rom: Some(&big_rom) }
+            HbaBuildOptions { embed_wcs: false, allow_unknown_wcs: false, option_rom: Some(&big_rom) }
         ),
         Err(Error::OptionRomTooLarge { .. })
     ));

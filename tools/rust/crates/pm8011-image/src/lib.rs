@@ -45,8 +45,8 @@ pub use slots::{
 };
 pub use wcs::{
     AsicRevision, FLASH_WCS_FLAG_REV1, FLASH_WCS_FLAG_REV2, FLASH_WCS_HEADER_SIZE, FLASH_WCS_MAGIC, FLASH_WCS_OFFSET,
-    FLASH_WCS_PACKAGE_SIZE, FLASH_WCS_VERSION, FlashWcsInfo, WCS_BYTES, WCS_WORDS, WcsSet, WcsTable, encode_flash_wcs,
-    extract_wcs_from_aap2_elf, parse_flash_wcs,
+    FLASH_WCS_PACKAGE_SIZE, FLASH_WCS_VERSION, FlashWcsInfo, KNOWN_WCS, WCS_BYTES, WCS_WORDS, WcsSet, WcsTable,
+    encode_flash_wcs, extract_wcs_from_aap2_elf, known_wcs_name, parse_flash_wcs,
 };
 
 /// The largest unpacked size a container may claim: twice the flash, well above the 1.1 MiB of the stock `firmware.stp`.

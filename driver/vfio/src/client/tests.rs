@@ -5,6 +5,7 @@ use pm8011_proto::regs::FwState;
 use pm8011_proto::sas::PhyAction;
 
 use super::{AtaIdentity, Client, ClientError, EchoReport, PhyId, ScsiIdentity, Session, printable};
+use crate::bmic::EmbeddedPolicy;
 use crate::transport::mock::{Fault, MockDevice};
 
 fn probe_error(device: &MockDevice) -> ClientError {
@@ -353,4 +354,25 @@ fn a_phy_has_a_number_below_8() {
 #[test]
 fn a_text_of_a_device_does_not_control_the_terminal() {
     assert_eq!(printable(b"  P212 \x1b[2J \0\0x"), "P212 ?[2J");
+}
+
+#[test]
+fn switch_bank_guards_embedded_controllers_and_refuses_invalid_target_bank() {
+    for (subsys_device, expected_name) in [(0x3245_u16, "P410i"), (0x324a_u16, "P712m"), (0x324b_u16, "P711m")] {
+        let device = MockDevice::autonomous(2);
+        device.card_mut().table.subsys_device = subsys_device;
+        let mut sess = Client::probe(device.clone()).unwrap().with_pci_bdf("0000:02:00.0").init_polled_queue().unwrap();
+        let error = sess.switch_bank(FlashBank::First, EmbeddedPolicy::Refuse).unwrap_err();
+        assert!(
+            matches!(&error, ClientError::EmbeddedController { board } if board.contains(expected_name) && board.contains("0000:02:00.0")),
+            "{subsys_device:#06x}: {error}"
+        );
+        assert_eq!(device.card().flash[0x40_0000], 2);
+
+        // Even with --allow-embedded, an invalid target bank is still refused before FLASH_SWITCH_BANK.
+        device.card_mut().flash[0x1_0000] = 0;
+        let error = sess.switch_bank(FlashBank::First, EmbeddedPolicy::Allow).unwrap_err();
+        assert!(matches!(error, ClientError::EmptyBank(FlashBank::First)), "{error}");
+        assert_eq!(device.card().flash[0x40_0000], 2);
+    }
 }

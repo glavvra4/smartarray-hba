@@ -51,9 +51,9 @@ Commands for a card running PM8011-HBA firmware via vfio-pci:
   flash-info           flash chip, banks and their image status
   flash-read <offset> <length> <file>
                        read flash range into a new file; numbers are decimal or 0x...
-  flash-switch-bank <1|2>
+  flash-switch-bank <1|2> [--allow-embedded]
                        select boot bank for next start; firmware rejects banks without a valid image
-  flash-update-inactive <4 MiB image>
+  flash-update-inactive <4 MiB image> [--allow-embedded]
                        write image to the inactive bank and select it; ILA bootblock is not written
                        and must match the flash
   emergency-switch-bank <1|2>
@@ -117,8 +117,10 @@ pub(crate) enum Command {
     LoadWcs(PathBuf),
     /// `FLASH_READ` to a new file.
     FlashRead { range: FlashRange, output: PathBuf },
+    /// `FLASH_SWITCH_BANK` with optional embedded-controller confirmation.
+    FlashSwitchBank { bank: FlashBank, embedded: EmbeddedPolicy },
     /// `FLASH_WRITE_SECTOR` of the image to the bank that does not run, then `FLASH_SWITCH_BANK`.
-    FlashUpdateInactive(PathBuf),
+    FlashUpdateInactive { image: PathBuf, embedded: EmbeddedPolicy },
     /// The choice of the bank through the registers alone, without a queue.
     EmergencySwitchBank(FlashBank),
 }
@@ -142,8 +144,6 @@ pub(crate) enum Action {
     ScsiInquiry(PhyId),
     /// `FLASH_INFO`.
     FlashInfo,
-    /// `FLASH_SWITCH_BANK`.
-    FlashSwitchBank(FlashBank),
 }
 
 /// A command that needs neither a queue nor DMA, so BAR0 alone is enough for it.
@@ -184,10 +184,10 @@ pub(crate) enum KernelFlashCommand {
     Info,
     /// [`Command::FlashRead`].
     Read { range: FlashRange, output: PathBuf },
-    /// [`Action::FlashSwitchBank`].
-    SwitchBank(FlashBank),
+    /// [`Command::FlashSwitchBank`].
+    SwitchBank { bank: FlashBank, embedded: EmbeddedPolicy },
     /// [`Command::FlashUpdateInactive`].
-    UpdateInactive(PathBuf),
+    UpdateInactive { image: PathBuf, embedded: EmbeddedPolicy },
 }
 
 /// Whether the card may be opened when the kernel is going to reset its bus.
@@ -303,10 +303,15 @@ impl Invocation {
                         let output = parse_path(FLASH_OUTPUT, args.next())?;
                         KernelFlashCommand::Read { range, output }
                     }
-                    "flash-switch-bank" => KernelFlashCommand::SwitchBank(parse_bank(args.next())?),
+                    "flash-switch-bank" => {
+                        let bank = parse_bank(args.next())?;
+                        let embedded = parse_optional_embedded(&mut args)?;
+                        KernelFlashCommand::SwitchBank { bank, embedded }
+                    }
                     "flash-update-inactive" => {
                         let image = parse_path(IMAGE_FILE, args.next())?;
-                        KernelFlashCommand::UpdateInactive(image)
+                        let embedded = parse_optional_embedded(&mut args)?;
+                        KernelFlashCommand::UpdateInactive { image, embedded }
                     }
                     _ => {
                         let command = KernelCardCommand::parse(command, &mut args)?;
@@ -416,8 +421,21 @@ impl Args {
                 let output = parse_path(FLASH_OUTPUT, args.next())?;
                 Command::FlashRead { range, output }
             }
-            "flash-switch-bank" => Command::Run(Action::FlashSwitchBank(parse_bank(args.next())?)),
-            "flash-update-inactive" => Command::FlashUpdateInactive(parse_path(IMAGE_FILE, args.next())?),
+            "flash-switch-bank" => {
+                let bank = parse_bank(args.next())?;
+                let (embedded, bus_reset) = parse_vfio_flash_flags(&mut args)?;
+                return Ok(Self { group, address, command: Command::FlashSwitchBank { bank, embedded }, bus_reset });
+            }
+            "flash-update-inactive" => {
+                let image = parse_path(IMAGE_FILE, args.next())?;
+                let (embedded, bus_reset) = parse_vfio_flash_flags(&mut args)?;
+                return Ok(Self {
+                    group,
+                    address,
+                    command: Command::FlashUpdateInactive { image, embedded },
+                    bus_reset,
+                });
+            }
             "emergency-switch-bank" => Command::EmergencySwitchBank(parse_bank(args.next())?),
             _ => return Err(ArgsError::Invalid("command", command)),
         };
@@ -450,6 +468,31 @@ fn refuse_extra(arg: Option<OsString>) -> Result<(), ArgsError> {
         Some(extra) => Err(ArgsError::Extra(extra.to_string_lossy().into_owned())),
         None => Ok(()),
     }
+}
+
+/// Parses an optional `--allow-embedded` trailing flag.
+fn parse_optional_embedded(args: &mut impl Iterator<Item = OsString>) -> Result<EmbeddedPolicy, ArgsError> {
+    match args.next() {
+        None => Ok(EmbeddedPolicy::Refuse),
+        Some(flag) if flag.as_os_str() == "--allow-embedded" => Ok(EmbeddedPolicy::Allow),
+        Some(extra) => Err(ArgsError::Extra(extra.to_string_lossy().into_owned())),
+    }
+}
+
+/// Parses optional `--allow-embedded` and `--allow-bus-reset` trailing flags in either order, without duplicates.
+fn parse_vfio_flash_flags(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<(EmbeddedPolicy, BusResetPolicy), ArgsError> {
+    let mut embedded = EmbeddedPolicy::Refuse;
+    let mut bus_reset = BusResetPolicy::Refuse;
+    for flag in args {
+        match flag.as_os_str().to_str() {
+            Some("--allow-embedded") if embedded == EmbeddedPolicy::Refuse => embedded = EmbeddedPolicy::Allow,
+            Some("--allow-bus-reset") if bus_reset == BusResetPolicy::Refuse => bus_reset = BusResetPolicy::Allow,
+            _ => return Err(ArgsError::Extra(flag.to_string_lossy().into_owned())),
+        }
+    }
+    Ok((embedded, bus_reset))
 }
 
 /// Parses a decimal number of digits only: `FromStr` would accept a plus as well.
@@ -655,8 +698,22 @@ mod tests {
         for (line, command) in [
             ("flash-info", KernelFlashCommand::Info),
             ("flash-read 0x400000 65536 a.bin", KernelFlashCommand::Read { range, output: "a.bin".into() }),
-            ("flash-switch-bank 1", KernelFlashCommand::SwitchBank(FlashBank::First)),
-            ("flash-update-inactive a.bin", KernelFlashCommand::UpdateInactive("a.bin".into())),
+            (
+                "flash-switch-bank 1",
+                KernelFlashCommand::SwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse },
+            ),
+            (
+                "flash-switch-bank 2 --allow-embedded",
+                KernelFlashCommand::SwitchBank { bank: FlashBank::Second, embedded: EmbeddedPolicy::Allow },
+            ),
+            (
+                "flash-update-inactive a.bin",
+                KernelFlashCommand::UpdateInactive { image: "a.bin".into(), embedded: EmbeddedPolicy::Refuse },
+            ),
+            (
+                "flash-update-inactive a.bin --allow-embedded",
+                KernelFlashCommand::UpdateInactive { image: "a.bin".into(), embedded: EmbeddedPolicy::Allow },
+            ),
         ] {
             let expected = Invocation::Kernel { device: "/dev/pm8011_hba0".into(), command };
             assert_eq!(invocation(&format!("drv /dev/pm8011_hba0 {line}")), Ok(expected), "{line}");
@@ -737,11 +794,34 @@ mod tests {
             ("sat-identify 3", Action::SatIdentify(phy(3))),
             ("scsi-inquiry 7", Action::ScsiInquiry(phy(7))),
             ("flash-info", Action::FlashInfo),
-            ("flash-switch-bank 1", Action::FlashSwitchBank(FlashBank::First)),
-            ("flash-switch-bank 2", Action::FlashSwitchBank(FlashBank::Second)),
         ] {
             let args = parse(&format!("1 0000:01:00.0 {line}")).unwrap();
             assert_eq!(args.command, Command::Run(action), "{line}");
+        }
+        for (line, command, bus_reset) in [
+            (
+                "flash-switch-bank 1",
+                Command::FlashSwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse },
+                BusResetPolicy::Refuse,
+            ),
+            (
+                "flash-switch-bank 2 --allow-embedded",
+                Command::FlashSwitchBank { bank: FlashBank::Second, embedded: EmbeddedPolicy::Allow },
+                BusResetPolicy::Refuse,
+            ),
+            (
+                "flash-switch-bank 2 --allow-bus-reset --allow-embedded",
+                Command::FlashSwitchBank { bank: FlashBank::Second, embedded: EmbeddedPolicy::Allow },
+                BusResetPolicy::Allow,
+            ),
+            (
+                "flash-update-inactive a.bin --allow-embedded --allow-bus-reset",
+                Command::FlashUpdateInactive { image: "a.bin".into(), embedded: EmbeddedPolicy::Allow },
+                BusResetPolicy::Allow,
+            ),
+        ] {
+            let args = parse(&format!("1 0000:01:00.0 {line}")).unwrap();
+            assert_eq!((args.command, args.bus_reset), (command, bus_reset), "{line}");
         }
     }
 
@@ -762,7 +842,10 @@ mod tests {
             ("load-wcs a.bin", Command::LoadWcs("a.bin".into())),
             ("flash-read 0x400000 65536 a.bin", read(0x40_0000, 0x1_0000)),
             ("flash-read 0 0x800000 a.bin", read(0, 0x80_0000)),
-            ("flash-update-inactive a.bin", Command::FlashUpdateInactive("a.bin".into())),
+            (
+                "flash-update-inactive a.bin",
+                Command::FlashUpdateInactive { image: "a.bin".into(), embedded: EmbeddedPolicy::Refuse },
+            ),
         ] {
             assert_eq!(parse(&format!("1 0000:01:00.0 {line}")).unwrap().command, command, "{line}");
         }

@@ -5,7 +5,7 @@
 use std::io;
 use std::time::Duration;
 
-use super::{Bank, BmicTransport, Cdb, CommandFailure, ControllerInquiry};
+use super::{Bank, BmicTransport, Cdb, CommandFailure, ControllerInquiry, PciIds};
 use crate::sys::SgDirection;
 
 #[path = "../../../../tools/rust/crates/pm8011-image/tests/common/mod.rs"]
@@ -35,6 +35,9 @@ pub(crate) struct MockBmicDevice {
     pub(crate) commands: Vec<(Cdb, usize, u64)>,
     pub(crate) is_paused: bool,
     pub(crate) inquiry: Option<ControllerInquiry>,
+    pub(crate) inquiry_fails: bool,
+    pub(crate) pci_ids: Option<PciIds>,
+    pub(crate) pci_lookup_fails: bool,
     collected: Vec<u8>,
 }
 
@@ -56,6 +59,9 @@ impl MockBmicDevice {
             commands: Vec::new(),
             is_paused: false,
             inquiry: None,
+            inquiry_fails: false,
+            pci_ids: None,
+            pci_lookup_fails: false,
             collected: Vec::new(),
         }
     }
@@ -125,6 +131,16 @@ impl BmicTransport for MockBmicDevice {
     }
 
     fn inquiry(&mut self) -> Result<Option<ControllerInquiry>, CommandFailure> {
+        if self.inquiry_fails {
+            return Err(CommandFailure::Io(io::Error::other("INQUIRY failed")));
+        }
         Ok(self.inquiry.clone())
+    }
+
+    fn pci_ids(&mut self) -> io::Result<Option<PciIds>> {
+        if self.pci_lookup_fails {
+            return Err(io::Error::other("sysfs unreadable"));
+        }
+        Ok(self.pci_ids)
     }
 }

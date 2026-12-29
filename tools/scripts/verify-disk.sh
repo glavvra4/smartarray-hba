@@ -16,7 +16,7 @@ repo_root=$(cd -- "$script_dir/../.." && pwd -P)
 device=''
 pci=''
 mode=quick
-out_dir=$repo_root/.cache/verify-disk
+out_dir=$repo_root/dist/verify-disk
 confirmed=0
 runtime=${RUNTIME:-1800}
 
@@ -34,7 +34,7 @@ DESTROYS ALL DATA ON THE TARGET DISK.
                      Auto-detected from sysfs if omitted
   --mode <mode>      quick (default) — 512 B, 4 KiB, 128 KiB, 1 MiB blocks at queue depths 1 and 32;
                      soak — mixed workload for RUNTIME seconds (env var, default: 1800)
-  --out <dir>        parent directory for the run log directory (default: .cache/verify-disk in repo root)
+  --out <dir>        parent directory for the run log directory (default: dist/verify-disk in repo root)
   -h, --help         show this help message
 
 Before writing, the script refuses partitions, the system disk, any disk with a mount point or swap,
@@ -95,15 +95,32 @@ done
 ((confirmed)) ||
     refuse "this run will destroy all data on $device; if intended, pass --i-understand-this-destroys-data"
 
-for tool in lsblk findmnt readlink; do
+for tool in lsblk findmnt readlink blkid awk; do
     command -v "$tool" >/dev/null || refuse "required tool '$tool' not found; cannot verify disk safety"
 done
+
+# Matches stdin lines whose first whitespace-delimited token equals one of the exact device paths/names in "$1"
+# (newline-separated). Uses awk hash-table lookup — no regex matching on device paths.
+zfs_mentions_token() {
+    awk -v raw_tokens="$1" '
+        BEGIN {
+            n = split(raw_tokens, arr, "\n")
+            for (i = 1; i <= n; i++) {
+                if (arr[i] != "") want[arr[i]] = 1
+            }
+        }
+        NF > 0 && ($1 in want) { found = 1; exit 0 }
+        END { exit(found ? 0 : 1) }
+    '
+}
 
 # Refuses unless the device is a whole disk that nothing uses, behind the controller. Sets disk, name, pci, pci_dir and
 # identity. It runs twice: the state could change while the first snapshot was taken.
 identity=''
 check_disk() {
-    local sys mounts types signatures holders holder root_source root_disks pools addresses driver found
+    local sys mounts types signatures holders holder target mount_src mount_disks swap_dev swap_real swap_disks
+    local parttypes devnode blkid_rc blkid_type zfs_tokens link_path link_target pools importable addresses driver found
+    local -a disk_nodes=()
 
     disk=$(readlink -e -- "$device") || refuse "device not found: $device"
     [[ -b $disk ]] || refuse "$device is not a block device"
@@ -120,14 +137,38 @@ check_disk() {
         refuse "lsblk failed to read mount points for $disk"
     [[ ! $mounts =~ [^[:space:]] ]] || refuse "$disk or one of its partitions is mounted: ${mounts//[[:space:]]/ }"
 
-    # The source of a btrfs subvolume ends with its path in brackets. A root without a block device has no disk.
-    root_source=$(findmnt -nro SOURCE --target /) || refuse 'cannot determine root filesystem device'
-    root_source=${root_source%%\[*}
-    if [[ -b $root_source ]]; then
-        root_disks=$(lsblk -snro KNAME -- "$root_source") || refuse "cannot determine underlying disk for root filesystem $root_source"
-        if grep -qxF -- "$name" <<<"$root_disks"; then
-            refuse "$disk is the system disk"
+    # Check critical system mount points (/, /boot, /boot/efi, /var). The source of a btrfs subvolume ends with its path
+    # in brackets. A mount without a block device has no disk.
+    for target in / /boot /boot/efi /var; do
+        if [[ $target != / && ! -e $target ]]; then
+            continue
         fi
+        mount_src=$(findmnt -nro SOURCE --target "$target" 2>/dev/null) || {
+            [[ $target == / ]] && refuse 'cannot determine root filesystem device'
+            continue
+        }
+        mount_src=${mount_src%%\[*}
+        if [[ -b $mount_src ]]; then
+            mount_disks=$(lsblk -snro KNAME -- "$mount_src") ||
+                refuse "cannot determine underlying disk for filesystem $target ($mount_src)"
+            if grep -qxF -- "$name" <<<"$mount_disks"; then
+                refuse "$disk is a system disk ($target)"
+            fi
+        fi
+    done
+
+    # Check active swaps in /proc/swaps directly (including swap on LVM/dm backed by this disk).
+    if [[ -r /proc/swaps ]]; then
+        while read -r swap_dev _; do
+            [[ -n $swap_dev && $swap_dev != Filename ]] || continue
+            swap_real=$(readlink -e -- "$swap_dev" 2>/dev/null || true)
+            if [[ -b $swap_real ]]; then
+                swap_disks=$(lsblk -snro KNAME -- "$swap_real" 2>/dev/null || true)
+                if grep -qxF -- "$name" <<<"$swap_disks"; then
+                    refuse "$disk is used as swap ($swap_dev)"
+                fi
+            fi
+        done </proc/swaps
     fi
 
     for holders in "$sys/holders" "$sys/$name"*/holders; do
@@ -139,15 +180,64 @@ check_disk() {
     if grep -qvxE 'disk|part' <<<"$types"; then
         refuse "other devices exist on top of $disk: ${types//$'\n'/, }"
     fi
+
+    # Refuse EFI System Partition (GPT c12a7328-... / MBR 0xef) and Linux swap (GPT 0657fd6d-... / MBR 0x82).
+    parttypes=$(lsblk -nro PARTTYPE -- "$disk" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    parttypes=$(grep -xE 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b|0657fd6d-a4ab-43c4-84e5-0933c84b4f4f|0xef|0x82' \
+        <<<"$parttypes" || true)
+    [[ -z $parttypes ]] ||
+        refuse "$disk contains a system partition (PARTTYPE: ${parttypes//$'\n'/, })"
+
     # ZFS has no holders, btrfs shows the mount point on one of its disks only, and an array may be stopped.
     signatures=$(lsblk -nro FSTYPE -- "$disk") || refuse "lsblk failed to read filesystem signatures for $disk"
-    signatures=$(grep -E '_member$|^(btrfs|crypto_LUKS|bcache|bcachefs|drbd|ceph_bluestore)$' <<<"$signatures" || true)
+    signatures=$(grep -E '_member$|^(btrfs|crypto_LUKS|bcache|bcachefs|drbd|ceph_bluestore|swap)$' <<<"$signatures" || true)
     [[ -z $signatures ]] ||
         refuse "$disk has signature(s) ${signatures//$'\n'/, }; if the disk is truly empty, clear them with: wipefs -a"
+
+    mapfile -t disk_nodes < <(lsblk -nrpo NAME -- "$disk") || refuse "lsblk failed to list device nodes for $disk"
+
+    # Direct superblock probe on the whole disk and every partition, bypassing any stale udev cache.
+    if ((EUID == 0)); then
+        for devnode in "${disk_nodes[@]}"; do
+            [[ -n $devnode ]] || continue
+            blkid_rc=0
+            blkid_type=$(blkid -p -o value -s TYPE -- "$devnode" 2>/dev/null) || blkid_rc=$?
+            if ((blkid_rc != 0 && blkid_rc != 2)); then
+                refuse "blkid -p failed to probe $devnode (exit code $blkid_rc)"
+            fi
+            [[ -z $blkid_type ]] ||
+                refuse "signature detected on $devnode (blkid -p): ${blkid_type//$'\n'/, }; if the disk is truly empty, clear it with: wipefs -a"
+        done
+    fi
+
+    # Build exact token set for ZFS checks: canonical paths, basenames and /dev/disk/by-* symlinks for disk + partitions.
+    zfs_tokens=''
+    for devnode in "${disk_nodes[@]}"; do
+        [[ -n $devnode ]] || continue
+        zfs_tokens+="$devnode"$'\n'"${devnode##*/}"$'\n'
+    done
+    if [[ -d /dev/disk ]]; then
+        for link_path in /dev/disk/*/*; do
+            [[ -L $link_path ]] || continue
+            link_target=$(readlink -e -- "$link_path" 2>/dev/null || true)
+            for devnode in "${disk_nodes[@]}"; do
+                if [[ -n $link_target && $link_target == "$devnode" ]]; then
+                    zfs_tokens+="$link_path"$'\n'"${link_path##*/}"$'\n'
+                    break
+                fi
+            done
+        done
+    fi
     if [[ -e /sys/module/zfs ]] && command -v zpool >/dev/null; then
         pools=$(zpool status -LP 2>/dev/null) || refuse 'zfs module is loaded, but zpool status failed'
-        if grep -qE "$disk(p?[0-9]+)?([[:space:]]|\$)" <<<"$pools"; then
+        if zfs_mentions_token "$zfs_tokens" <<<"$pools"; then
             refuse "$disk belongs to a ZFS pool"
+        fi
+    fi
+    if ((EUID == 0)) && command -v zpool >/dev/null; then
+        importable=$(zpool import 2>/dev/null || true)
+        if [[ -n $importable ]] && zfs_mentions_token "$zfs_tokens" <<<"$importable"; then
+            refuse "$disk belongs to an exported ZFS pool (zpool import)"
         fi
     fi
 

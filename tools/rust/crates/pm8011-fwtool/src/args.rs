@@ -38,7 +38,7 @@ Usage: pm8011-fwtool <command>
   check-elf <file.elf> [aap1|aap2|iop]      run ILA ELF load checks for a core (default: aap1)
   build-option-rom [--legacy <legacy.rom>] [--uefi <driver.efi>] [--vid <hex>] [--did <hex>] <out.rom>
                                             build a PCI Option ROM chain (default 103c:323a)
-  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--option-rom <rom>]
+  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--allow-unknown-wcs] [--option-rom <rom>]
                                             write a 4 MiB copy with pm8011-hba in aap1.mem and park stubs
                                             in aap2.mem and firmware.stp; ILA bootblock is preserved
   --help                                    show this help
@@ -50,21 +50,74 @@ Exit codes: 0 — success, 1 — data, verification or I/O error, 2 — invalid 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Help,
-    Inspect { image: PathBuf },
-    InspectRom { rom: PathBuf },
-    Verify { image: PathBuf },
-    Extract { image: PathBuf, directory: PathBuf },
-    ExtractWcs { image: PathBuf, directory: PathBuf },
-    ExtractBank { dump: PathBuf, bank: Bank, output: PathBuf },
-    DiffImages { a: PathBuf, b: PathBuf },
-    DiffBanks { dump: PathBuf },
-    PackLzh { name: ContainerName, input: PathBuf, output: PathBuf },
-    PatchIlaChecksum { input: PathBuf, output: PathBuf },
-    PatchBootblock { base: PathBuf, bootblock: PathBuf, output: PathBuf },
-    ReplaceContainer { base: PathBuf, name: ContainerName, payload: PathBuf, output: PathBuf },
-    CheckElf { elf: PathBuf, core: IlaCore },
-    BuildOptionRom { legacy: Option<PathBuf>, uefi: Option<PathBuf>, vendor_id: u16, device_id: u16, output: PathBuf },
-    BuildHbaImage { base: PathBuf, elf: PathBuf, output: PathBuf, with_wcs: bool, option_rom: Option<PathBuf> },
+    Inspect {
+        image: PathBuf,
+    },
+    InspectRom {
+        rom: PathBuf,
+    },
+    Verify {
+        image: PathBuf,
+    },
+    Extract {
+        image: PathBuf,
+        directory: PathBuf,
+    },
+    ExtractWcs {
+        image: PathBuf,
+        directory: PathBuf,
+    },
+    ExtractBank {
+        dump: PathBuf,
+        bank: Bank,
+        output: PathBuf,
+    },
+    DiffImages {
+        a: PathBuf,
+        b: PathBuf,
+    },
+    DiffBanks {
+        dump: PathBuf,
+    },
+    PackLzh {
+        name: ContainerName,
+        input: PathBuf,
+        output: PathBuf,
+    },
+    PatchIlaChecksum {
+        input: PathBuf,
+        output: PathBuf,
+    },
+    PatchBootblock {
+        base: PathBuf,
+        bootblock: PathBuf,
+        output: PathBuf,
+    },
+    ReplaceContainer {
+        base: PathBuf,
+        name: ContainerName,
+        payload: PathBuf,
+        output: PathBuf,
+    },
+    CheckElf {
+        elf: PathBuf,
+        core: IlaCore,
+    },
+    BuildOptionRom {
+        legacy: Option<PathBuf>,
+        uefi: Option<PathBuf>,
+        vendor_id: u16,
+        device_id: u16,
+        output: PathBuf,
+    },
+    BuildHbaImage {
+        base: PathBuf,
+        elf: PathBuf,
+        output: PathBuf,
+        with_wcs: bool,
+        allow_unknown_wcs: bool,
+        option_rom: Option<PathBuf>,
+    },
 }
 
 /// Why the arguments make no command.
@@ -172,6 +225,7 @@ impl Command {
 fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
     let mut positional = Vec::new();
     let mut with_wcs = false;
+    let mut allow_unknown_wcs = false;
     let mut option_rom: Option<PathBuf> = None;
     let mut index = 0;
     while index < rest.len() {
@@ -182,6 +236,12 @@ fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
                     return Err(UsageError::DuplicateOption("--with-wcs"));
                 }
                 with_wcs = true;
+            }
+            Some("--allow-unknown-wcs") => {
+                if allow_unknown_wcs {
+                    return Err(UsageError::DuplicateOption("--allow-unknown-wcs"));
+                }
+                allow_unknown_wcs = true;
             }
             Some("--option-rom") => {
                 if option_rom.is_some() {
@@ -197,7 +257,7 @@ fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
         index += 1;
     }
     let [base, elf, output]: [PathBuf; 3] = positional.try_into().map_err(|_| UsageError::ArgumentCount)?;
-    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, option_rom })
+    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom })
 }
 
 fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
@@ -313,9 +373,18 @@ mod tests {
     #[test]
     fn build_hba_image_accepts_optional_flags() {
         let cmd = Command::parse(
-            ["build-hba-image", "base.bin", "hba.elf", "out.bin", "--with-wcs", "--option-rom", "opt.rom"]
-                .iter()
-                .map(Into::into),
+            [
+                "build-hba-image",
+                "base.bin",
+                "hba.elf",
+                "out.bin",
+                "--with-wcs",
+                "--allow-unknown-wcs",
+                "--option-rom",
+                "opt.rom",
+            ]
+            .iter()
+            .map(Into::into),
         );
         assert_eq!(
             cmd,
@@ -324,6 +393,7 @@ mod tests {
                 elf: "hba.elf".into(),
                 output: "out.bin".into(),
                 with_wcs: true,
+                allow_unknown_wcs: true,
                 option_rom: Some("opt.rom".into()),
             })
         );
@@ -373,7 +443,7 @@ mod tests {
 
     #[test]
     fn wrong_arguments_are_told_apart() {
-        let cases: [(&[&str], UsageError); 26] = [
+        let cases: [(&[&str], UsageError); 27] = [
             (&[], UsageError::NoCommand),
             (&["flash"], UsageError::UnknownCommand("flash".into())),
             (&["inspect"], UsageError::ArgumentCount),
@@ -396,6 +466,10 @@ mod tests {
             (
                 &["build-hba-image", "a", "b", "c", "--with-wcs", "--with-wcs"],
                 UsageError::DuplicateOption("--with-wcs"),
+            ),
+            (
+                &["build-hba-image", "a", "b", "c", "--allow-unknown-wcs", "--allow-unknown-wcs"],
+                UsageError::DuplicateOption("--allow-unknown-wcs"),
             ),
             (&["build-option-rom", "out.rom"], UsageError::NoOptionRomInput),
             (

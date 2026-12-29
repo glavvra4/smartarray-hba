@@ -6,6 +6,7 @@
 use std::mem::offset_of;
 use std::time::Duration;
 
+use pm8011_image::BoardModel;
 use pm8011_proto::cfg::{Capabilities, CfgTable};
 use pm8011_proto::flash::{
     EMERGENCY_SWITCH_MAGIC, FLASH_SIZE, FlashBank, FlashFault, FlashInfoData, FlashRwParams, FlashSwitchParams,
@@ -15,6 +16,7 @@ use pm8011_proto::queue::{Direction, Opcode, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::regs;
 
 use super::{Client, ClientError, Session, check_length};
+use crate::bmic::{EmbeddedPolicy, is_guarded_embedded_board};
 use crate::transport::{BarTransport, DmaBuffer};
 
 /// The erase of the sector of the selector alone may take 5 seconds.
@@ -45,8 +47,44 @@ impl FlashRange {
     }
 }
 
+/// Board subsystem identity and PCI BDF of the controller backing a [`FlashBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlashBoardIdentity {
+    pub(crate) subsys_vendor: u16,
+    pub(crate) subsys_device: u16,
+    pub(crate) pci_bdf: Option<String>,
+}
+
+impl FlashBoardIdentity {
+    /// Returns the board model identified by the subsystem IDs.
+    pub(crate) fn board_model(&self) -> BoardModel {
+        BoardModel::from_subsys(self.subsys_vendor, self.subsys_device)
+    }
+
+    /// Formats board model, subsystem IDs and optional PCI BDF for human-facing flash plans and errors.
+    pub(crate) fn describe(&self) -> String {
+        let model = self.board_model();
+        let name = model.name().unwrap_or("unknown");
+        match &self.pci_bdf {
+            Some(bdf) => format!("{name} ({:04x}:{:04x}), PCI {bdf}", self.subsys_vendor, self.subsys_device),
+            None => format!("{name} ({:04x}:{:04x})", self.subsys_vendor, self.subsys_device),
+        }
+    }
+
+    /// Refuses embedded controllers (`P410i`, `P711m`, `P712m`) unless `embedded == EmbeddedPolicy::Allow`.
+    pub(crate) fn check_embedded(&self, embedded: EmbeddedPolicy) -> Result<(), ClientError> {
+        if embedded == EmbeddedPolicy::Refuse && is_guarded_embedded_board(self.board_model()) {
+            return Err(ClientError::EmbeddedController { board: self.describe() });
+        }
+        Ok(())
+    }
+}
+
 /// The commands of the flash as the firmware has them, without any check of the bank.
 pub(crate) trait FlashBackend {
+    /// Returns the board identity (subsystem IDs and optional PCI BDF) for safety guards and flash plans.
+    fn board_identity(&mut self) -> Result<FlashBoardIdentity, ClientError>;
+
     /// Runs `FLASH_INFO`.
     fn flash_info(&mut self) -> Result<FlashInfoData, ClientError>;
 
@@ -74,13 +112,20 @@ pub(crate) fn read_flash_range(backend: &mut impl FlashBackend, range: FlashRang
     Ok(bytes)
 }
 
-/// Selects the bank of the next start and reads the choice back.
+/// Selects the bank of the next start after checking the embedded-controller guard and re-reading `FLASH_INFO` to
+/// confirm target bank validity, then reads the choice back.
 ///
 /// # Errors
 ///
-/// [`ClientError::EmptyBank`] when the bank has no image, [`ClientError::BankNotSwitched`] when the selector has not
-/// changed.
-pub(crate) fn switch_bank_checked(backend: &mut impl FlashBackend, target: FlashBank) -> Result<(), ClientError> {
+/// [`ClientError::EmbeddedController`] when targeting an embedded board without `--allow-embedded`,
+/// [`ClientError::EmptyBank`] when the bank has no valid image, [`ClientError::BankNotSwitched`] when the selector has
+/// not changed.
+pub(crate) fn switch_bank_checked(
+    backend: &mut impl FlashBackend,
+    target: FlashBank,
+    embedded: EmbeddedPolicy,
+) -> Result<(), ClientError> {
+    backend.board_identity()?.check_embedded(embedded)?;
     let info = backend.flash_info()?;
     let is_valid = match target {
         FlashBank::First => info.bank1_valid,
@@ -140,6 +185,14 @@ impl<T: BarTransport> Client<T> {
 }
 
 impl<T: BarTransport> FlashBackend for Session<T> {
+    fn board_identity(&mut self) -> Result<FlashBoardIdentity, ClientError> {
+        Ok(FlashBoardIdentity {
+            subsys_vendor: self.client.table.subsys_vendor,
+            subsys_device: self.client.table.subsys_device,
+            pci_bdf: self.client.pci_bdf.clone(),
+        })
+    }
+
     fn flash_info(&mut self) -> Result<FlashInfoData, ClientError> {
         self.require(Capabilities::FLASH_OPS, Opcode::FlashInfo)?;
         let data = self.read_from_controller(Opcode::FlashInfo)?;
@@ -185,8 +238,8 @@ impl<T: BarTransport> FlashBackend for Session<T> {
 
 impl<T: BarTransport> Session<T> {
     /// Selects the bank of the next start, [`switch_bank_checked`].
-    pub(crate) fn switch_bank(&mut self, target: FlashBank) -> Result<(), ClientError> {
-        switch_bank_checked(self, target)
+    pub(crate) fn switch_bank(&mut self, target: FlashBank, embedded: EmbeddedPolicy) -> Result<(), ClientError> {
+        switch_bank_checked(self, target, embedded)
     }
 
     /// Runs a command that changes the flash and names the failure of the chip.

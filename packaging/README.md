@@ -5,23 +5,23 @@
 | [`build-dkms.sh`](build-dkms.sh) | Builds `pm8011-hba-dkms-<version>.tar.gz` and `pm8011-hba-dkms_<version>_all.deb` |
 | [`modprobe.d/pm8011-hba.conf`](modprobe.d/pm8011-hba.conf) | `softdep hpsa pre: pm8011_hba` |
 | [`initramfs-tools/hooks/pm8011-hba`](initramfs-tools/hooks/pm8011-hba) | `initramfs-tools` hook bundling the module, local WCS microcode, and `softdep` config |
-| [`../tools/scripts/build-release.sh`](../tools/scripts/build-release.sh) | Builds the complete release bundle (firmware, host CLI tools, DKMS packages, checksums) |
+| [`../tools/scripts/build-release.sh`](../tools/scripts/build-release.sh) | Builds the complete release bundle (firmware, PCI Option ROM, host CLI tools, DKMS packages, checksums) |
 | [`../tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) | Automated data-integrity test harness on a dedicated test disk; **destroys all data on target disk** |
 
 Every script supports `--help`.
 
 ## DKMS Packages
 
-Building the DKMS packages requires `dpkg-deb`, `tar`, and `gzip` (kernel headers are not needed at package build time):
+Building the DKMS packages requires `dpkg-deb`, `tar`, and `gzip` (kernel headers are not needed at package build time; the default version is read from `PACKAGE_VERSION` in `driver/linux/dkms.conf`):
 
 ```sh
-packaging/build-dkms.sh --version 0.1.0 --out .cache/release
+packaging/build-dkms.sh --version 0.2.0 --out dist
 ```
 
-Installing on Debian and Ubuntu compiles `pm8011_hba.ko` for every installed kernel that has headers and updates `initramfs` for those kernels:
+Installing on Debian, Ubuntu, and Proxmox VE compiles `pm8011_hba.ko` for every installed kernel that has headers (`linux-headers-*`, `proxmox-default-headers` / `pve-headers`), installs the `initramfs-tools` hook to `/usr/share/initramfs-tools/hooks/pm8011-hba`, and updates `initramfs` for those kernels:
 
 ```sh
-sudo apt install ./.cache/release/pm8011-hba-dkms_0.1.0_all.deb
+sudo apt install ./dist/pm8011-hba-dkms_0.2.0_all.deb
 dkms status -m pm8011-hba
 ```
 
@@ -30,10 +30,10 @@ If the module fails to build for the currently running kernel, installation fail
 Manual installation from the source tarball (without `.deb`):
 
 ```sh
-sudo tar -xzf pm8011-hba-dkms-0.1.0.tar.gz -C /usr/src
-sudo dkms install -m pm8011-hba -v 0.1.0
-sudo install -m 0644 /usr/src/pm8011-hba-0.1.0/modprobe.d/pm8011-hba.conf /etc/modprobe.d/
-sudo install -m 0755 /usr/src/pm8011-hba-0.1.0/initramfs-tools/hooks/pm8011-hba /etc/initramfs-tools/hooks/
+sudo tar -xzf pm8011-hba-dkms-0.2.0.tar.gz -C /usr/src
+sudo dkms install -m pm8011-hba -v 0.2.0
+sudo install -m 0644 /usr/src/pm8011-hba-0.2.0/modprobe.d/pm8011-hba.conf /etc/modprobe.d/
+sudo install -m 0755 /usr/src/pm8011-hba-0.2.0/initramfs-tools/hooks/pm8011-hba /etc/initramfs-tools/hooks/
 sudo update-initramfs -u
 ```
 
@@ -60,29 +60,35 @@ lsinitramfs /boot/initrd.img-$(uname -r) | grep pm8011
 
 ## Release Bundle
 
-Building a full release bundle requires `rustup` with the toolchain pinned in `firmware/rust-toolchain.toml` (`1.100.1` + `rust-src`), `binutils-mipsel-linux-gnu`, `dpkg-deb`, and optionally the `musl` target for statically linked host CLI binaries:
+Building a full release bundle requires `rustup` with the toolchain pinned in `firmware/rust-toolchain.toml` (`1.100.1` + `rust-src`), `binutils-mipsel-linux-gnu`, `dpkg-deb`, `gcc` (with `-m16` / multilib support for the 16-bit Legacy Option ROM), `make`, `python3`, the `x86_64-unknown-uefi` target for the UEFI Option ROM driver, and optionally the `musl` target for statically linked host CLI binaries:
 
 ```sh
-rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl
-tools/scripts/build-release.sh --version 0.1.0 --out .cache/release
+rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl x86_64-unknown-uefi
+tools/scripts/build-release.sh --version 0.2.0 --out dist
 ```
 
 If the `musl` target is not installed, native-architecture CLI binaries are built dynamically with a warning; cross-architecture CLI builds require `musl`. The git tree must be clean unless `--allow-dirty` is passed.
 
-The release bundle contains **only** artifacts built from this repository — never stock HPE firmware images or `wcs_rev*.bin` files — and `build-release.sh` refuses to write into a directory containing unrelated files. Verify downloaded release artifacts with:
+The release bundle contains **only** artifacts built from this repository — never stock HPE firmware images or `wcs_rev*.bin` files — and `build-release.sh` refuses to write into a directory containing unrelated files:
+
+| Artifact | Contents |
+|---|---|
+| `pm8011-hba-<version>.elf`, `.stripped.elf` | HBA firmware (MIPS32r2) with and without debug symbols |
+| `pm8011-boot-<version>.bin` | `ila-boot` bootloader block |
+| `pm8011-payload-<version>.elf` | `pm8011-boot` payload for ILA boot (`ila-payload`) |
+| `pm8011-legacy-<version>.rom` | 16-bit Legacy BIOS Option ROM (`INT 13h`, ≤ 16 KiB) |
+| `pm8011-uefi-<version>.efi` | UEFI x86_64 Boot Service Driver (PE32+) |
+| `pm8011-option-rom-<version>.bin` | Combined PCI Option ROM (Legacy + UEFI x64) |
+| `pm8011-fwtool-<version>-linux-<arch>` | Host flash/image utility (`x86_64` / `aarch64`) |
+| `pm8011-vfio-<version>-linux-<arch>` | Host VFIO diagnostic utility (`x86_64` / `aarch64`) |
+| `pm8011-hba-dkms-<version>.tar.gz`, `pm8011-hba-dkms_<version>_all.deb` | Linux DKMS driver packages |
+| `SHA256SUMS` | SHA-256 checksums of all bundle files |
+
+Verify downloaded release artifacts with:
 
 ```sh
 sha256sum -c SHA256SUMS
 ```
-
-Metadata fields recorded in `pm8011-hba-<version>.build-info`:
-
-| Field | Meaning |
-|---|---|
-| `source_commit`, `source_dirty` | Latest commit touching `firmware/` or `driver/protocol/`, and whether either has uncommitted changes |
-| `project_commit`, `project_dirty` | Repository `HEAD` commit and overall dirty flag |
-| `overlay_sha256` | SHA-256 over the sorted `(digest, path)` listing of all files in `firmware/` and `driver/protocol/` as built |
-| `build_date` | `SOURCE_DATE_EPOCH` or `HEAD` commit timestamp (UTC) |
 
 ## Disk Verification
 
@@ -93,4 +99,4 @@ sudo tools/scripts/verify-disk.sh --device /dev/disk/by-id/<test-disk> --pci 000
 sudo RUNTIME=3600 tools/scripts/verify-disk.sh --device /dev/disk/by-id/<test-disk> --mode soak --i-understand-this-destroys-data
 ```
 
-Exit codes: `0` = PASS, `1` = FAIL, `2` = pre-flight refusal before any write. Run logs are written under `.cache/verify-disk/`. For the full verification matrix, see [Verification and Stress-Testing Plan §5](../docs/testing.md#5-level-3-phy-drives-and-data-integrity).
+Exit codes: `0` = PASS, `1` = FAIL, `2` = pre-flight refusal before any write. Run logs are written under `dist/verify-disk/`. For the full verification matrix, see [Verification and Stress-Testing Plan §5](../docs/testing.md#5-level-3-phy-drives-and-data-integrity).

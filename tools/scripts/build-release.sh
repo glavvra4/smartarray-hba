@@ -17,7 +17,12 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$script_dir/../.." && pwd -P)
 build_dir=$repo_root/target/release-build
 
-version=0.2.0
+default_version=''
+if [[ -f $repo_root/driver/linux/dkms.conf ]]; then
+    default_version=$(sed -nE "s/^PACKAGE_VERSION=[\"']?([^\"'[:space:]]+)[\"']?[[:space:]]*\$/\\1/p" \
+        "$repo_root/driver/linux/dkms.conf" | head -n 1 || true)
+fi
+version=${default_version:-0.2.0}
 out_dir=$repo_root/dist
 target_arch=x86_64
 with_firmware=1
@@ -43,7 +48,7 @@ Builds the release artifact bundle from repository sources:
   pm8011-hba-dkms-<version>.tar.gz, pm8011-hba-dkms_<version>_all.deb
   SHA256SUMS                                 checksums of all bundle files
 
-  --version <version>     bundle version (default: 0.2.0)
+  --version <version>     bundle version (default: read from driver/linux/dkms.conf, fallback 0.2.0)
   --out <dir>             output directory (default: dist in repository root).
                           Existing files of the same version are replaced; any foreign file aborts the build
   --target-arch <arch>    x86_64, aarch64, or both for host CLI tools (default: x86_64)
@@ -153,6 +158,13 @@ if ((with_option_rom)); then
     need gcc 'C compiler for 16-bit Legacy Option ROM'
     need make 'Legacy Option ROM build'
     need python3 'Legacy Option ROM finalizer'
+    printf 'void _start(void) {}\n' | gcc -m16 -ffreestanding -nostdlib -x c -c - -o /dev/null 2>/dev/null ||
+        die 'gcc -m16 failed (16/32-bit x86 toolchain support is required, e.g. gcc-multilib)'
+fi
+if ((with_dkms)); then
+    mod_version=$(sed -nE 's/^MODULE_VERSION\("([^"]+)"\);$/\1/p' "$repo_root/driver/linux/pm8011_main.c" | head -n 1 || true)
+    [[ $mod_version == "$version" ]] ||
+        die "MODULE_VERSION in driver/linux/pm8011_main.c ('${mod_version:-not found}') does not match --version $version"
 fi
 
 # The names a set of this version may have, for every architecture.
@@ -229,6 +241,13 @@ check_toolchain() {
     [[ $found == "rustc $wanted "* ]] || die "$1: expected rustc $wanted, found $found"
 }
 
+if ((with_option_rom)); then
+    check_toolchain "$repo_root/option-rom/uefi"
+    uefi_sysroot=$(cd -- "$repo_root/option-rom/uefi" && rustc --print sysroot)
+    [[ -d $uefi_sysroot/lib/rustlib/$UEFI_TARGET/lib ]] ||
+        die "target $UEFI_TARGET not installed in $repo_root/option-rom/uefi toolchain: run 'rustup target add $UEFI_TARGET'"
+fi
+
 # run_cargo <workspace> <state> <argument>...: cargo in the directory of a workspace, so that its rust-toolchain.toml
 # and its .cargo/config.toml apply. The paths of this machine are cut from the debug information and the panic messages.
 # extra_rustflags are the flags of rustc for one kind of program; only build_firmware sets them.
@@ -273,7 +292,7 @@ build_firmware() {
     chmod 0644 "$stage/$stem.stripped.elf"
     # The version the controller reports is a constant of the firmware.
     grep -aqF "pm8011-hba $version" "$stage/$stem.stripped.elf" ||
-        warn "firmware does not report version $version to host: check FW_VERSION and FW_BUILD in firmware/crates/pm8011-hba/src/hw/mod.rs"
+        die "firmware does not report version $version to host: update FW_VERSION and FW_BUILD in firmware/crates/pm8011-hba/src/hw/mod.rs"
 
     # Both modes of pm8011-boot write the same file, so each one is taken before the next build.
     step 'boot block pm8011-boot (ila-boot)'

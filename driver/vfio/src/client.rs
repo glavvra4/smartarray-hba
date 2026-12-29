@@ -21,7 +21,9 @@ use pm8011_proto::sas::{
 };
 use pm8011_proto::{MIN_QUEUE_DEPTH, PROTO_MAJOR, PROTO_MINOR};
 
-pub(crate) use self::flash::{FlashBackend, FlashRange, decode_flash_status, read_flash_range, switch_bank_checked};
+pub(crate) use self::flash::{
+    FlashBackend, FlashBoardIdentity, FlashRange, decode_flash_status, read_flash_range, switch_bank_checked,
+};
 pub(crate) use self::log::FirmwareLog;
 use crate::transport::{BarTransport, DmaBuffer, TransportError};
 
@@ -109,6 +111,8 @@ pub(crate) enum ClientError {
     EmptyBank(FlashBank),
     /// The firmware has reported success, but the selector has another number.
     BankNotSwitched { target: FlashBank, active: u8 },
+    /// Refused a flash write or bank switch on an embedded controller without `--allow-embedded`.
+    EmbeddedController { board: String },
     /// The firmware does not have the emergency switch of the bank.
     NoEmergencySwitch,
     /// The emergency switch has failed with the value of `last_error`.
@@ -166,6 +170,9 @@ impl fmt::Display for ClientError {
             Self::EmptyBank(bank) => write!(f, "bank {} has no valid image; bank selection unchanged", *bank as u8),
             Self::BankNotSwitched { target, active } => {
                 write!(f, "selector did not change: bank {active} selected instead of {}", *target as u8)
+            }
+            Self::EmbeddedController { board } => {
+                write!(f, "detected embedded controller {board}: flash modification refused without --allow-embedded")
             }
             Self::NoEmergencySwitch => {
                 f.write_str("firmware does not support emergency bank switch; nothing written to card")
@@ -296,6 +303,7 @@ pub(crate) struct Client<T> {
     transport: T,
     table: CfgTable,
     table_offset: u32,
+    pci_bdf: Option<String>,
 }
 
 impl<T: BarTransport> Client<T> {
@@ -312,7 +320,13 @@ impl<T: BarTransport> Client<T> {
             return Err(ClientError::StillBooting);
         }
         let (table, table_offset) = find_table(&mut transport)?;
-        Ok(Self { transport, table, table_offset })
+        Ok(Self { transport, table, table_offset, pci_bdf: None })
+    }
+
+    /// Attaches the known PCI BDF string (e.g. `0000:01:00.0`) for human-facing flash plans and safety errors.
+    pub(crate) fn with_pci_bdf(mut self, bdf: impl Into<String>) -> Self {
+        self.pci_bdf = Some(bdf.into());
+        self
     }
 
     /// Returns the table as it was at the probe.

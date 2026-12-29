@@ -56,7 +56,7 @@ fn every_structure_of_an_image_is_parsed() {
             efi_machine: None,
             efi_subsystem: None,
             efi_compression: None,
-            checksum_ok: Some(false),
+            checksum_ok: Some(true),
             pnp_bcv: None,
         },
         OptionRomImage {
@@ -216,7 +216,7 @@ fn sample_efi_pe(machine: u16, magic: u16, subsystem: u16, total_len: usize) -> 
     pe
 }
 
-/// Builds a minimal Legacy x86 Option ROM with a `$PnP` header and BCV.
+/// Builds a minimal Legacy x86 Option ROM with a valid `$PnP` header and BCV.
 fn sample_legacy_rom(blocks: u16, bcv: u16) -> Vec<u8> {
     let mut rom = vec![0_u8; usize::from(blocks) * 512];
     rom[0..2].copy_from_slice(&[0x55, 0xaa]);
@@ -231,7 +231,11 @@ fn sample_legacy_rom(blocks: u16, bcv: u16) -> Vec<u8> {
     rom[0x34] = 0; // x86
     rom[0x35] = 0x80; // last image initially
     rom[0x40..0x44].copy_from_slice(b"$PnP");
+    rom[0x40 + 4] = 1; // revision 1.0
+    rom[0x40 + 5] = 2; // 2 * 16 = 32 bytes
     rom[0x40 + 0x16..0x40 + 0x18].copy_from_slice(&bcv.to_le_bytes());
+    let pnp_sum = sum8(&rom[0x40..0x60]);
+    rom[0x40 + 9] = pnp_sum.wrapping_neg();
     rom
 }
 
@@ -280,8 +284,12 @@ fn malformed_or_oversized_efi_pe_is_refused() {
         ("truncated DOS", vec![b'M', b'Z', 0]),
         ("bad PE signature", with(0x80, b"XX\0\0")),
         ("bad machine", with(0x84, &0x0200_u16.to_le_bytes())),
+        ("relocs stripped", with(0x84 + 18, &0x0001_u16.to_le_bytes())),
         ("short opt header", with(0x84 + 16, &40_u16.to_le_bytes())),
         ("bad opt magic", with(0x84 + 20, &0x9999_u16.to_le_bytes())),
+        ("x64 with PE32 magic", with(0x84 + 20, &0x010b_u16.to_le_bytes())),
+        ("ia32 with PE32+ magic", sample_efi_pe(0x014c, 0x020b, 11, 512)),
+        ("aarch64 with PE32 magic", sample_efi_pe(0xaa64, 0x010b, 11, 512)),
         ("non-EFI subsystem", with(0x84 + 20 + 0x44, &3_u16.to_le_bytes())),
     ];
     for (case, pe) in bad_cases {
@@ -332,10 +340,48 @@ fn option_rom_chain_combines_legacy_and_efi_and_balances_checksum() {
         build_option_rom_chain(Some(&legacy[..500]), None, 0x103c, 0x323a),
         Err(Error::BadOptionRomInput { .. })
     ));
-    let mut efi_as_legacy = legacy;
+    let mut efi_as_legacy = legacy.clone();
     efi_as_legacy[0x34] = 3;
     assert!(matches!(
         build_option_rom_chain(Some(&efi_as_legacy), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+
+    // Legacy header size field (bytes[2]) mismatch is refused.
+    let mut bad_header_blocks = legacy.clone();
+    bad_header_blocks[2] = 1;
+    assert!(matches!(
+        build_option_rom_chain(Some(&bad_header_blocks), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+    let mut zero_header_blocks = legacy.clone();
+    zero_header_blocks[2] = 0;
+    assert!(matches!(
+        build_option_rom_chain(Some(&zero_header_blocks), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+
+    // Bad $PnP header checksum and invalid $PnP length are refused.
+    let mut bad_pnp_sum = legacy.clone();
+    bad_pnp_sum[0x40 + 9] ^= 1;
+    assert!(matches!(
+        build_option_rom_chain(Some(&bad_pnp_sum), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+    let mut bad_pnp_len = legacy.clone();
+    bad_pnp_len[0x40 + 5] = 1; // 16 bytes < 32 minimum
+    assert!(matches!(
+        build_option_rom_chain(Some(&bad_pnp_len), None, 0x103c, 0x323a),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+
+    // Mismatched Legacy PCIR VID:DID vs requested vendor_id:device_id is refused.
+    assert!(matches!(
+        build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x9999),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+    assert!(matches!(
+        build_option_rom_chain(Some(&legacy), None, 0x9999, 0x323a),
         Err(Error::BadOptionRomInput { .. })
     ));
 }

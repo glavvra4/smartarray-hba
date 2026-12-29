@@ -87,11 +87,11 @@ fn execute(invocation: &Invocation) -> Result<(), String> {
 }
 
 fn run_on_card(args: &Args, out: &mut impl Write) -> Result<(), CardError> {
-    run(VfioDevice::open(args.group, &args.address, args.bus_reset)?, &args.command, out)
+    run(VfioDevice::open(args.group, &args.address, args.bus_reset)?, Some(args.address.as_str()), &args.command, out)
 }
 
 fn run_on_bar0(address: &PciAddress, command: Bar0Command, out: &mut impl Write) -> Result<(), CardError> {
-    run(SysfsBarDevice::open(address, command.needs_write())?, &Command::from(command), out)
+    run(SysfsBarDevice::open(address, command.needs_write())?, Some(address.as_str()), &Command::from(command), out)
 }
 
 /// Runs the command on the card of the module and prints its result.
@@ -168,39 +168,55 @@ fn run_on_flash<B: FlashBackend>(
     match command {
         KernelFlashCommand::Info => print(out, &describe_flash(&open()?.flash_info()?)),
         KernelFlashCommand::Read { range, output } => read_flash_with(open, *range, output, out),
-        KernelFlashCommand::SwitchBank(bank) => {
-            switch_bank_checked(&mut open()?, *bank)?;
+        KernelFlashCommand::SwitchBank { bank, embedded } => {
+            switch_bank_checked(&mut open()?, *bank, *embedded)?;
             print(out, &describe_choice(*bank))
         }
-        KernelFlashCommand::UpdateInactive(image) => update_inactive_with(open, image, out),
+        KernelFlashCommand::UpdateInactive { image, embedded } => update_inactive_with(open, image, *embedded, out),
     }
 }
 
 /// Runs the command on the card and prints its result.
-fn run<T: BarTransport>(mut transport: T, command: &Command, out: &mut impl Write) -> Result<(), CardError> {
+fn run<T: BarTransport>(
+    mut transport: T,
+    pci_bdf: Option<&str>,
+    command: &Command,
+    out: &mut impl Write,
+) -> Result<(), CardError> {
+    let probe = |transport: T| -> Result<Client<T>, ClientError> {
+        let client = Client::probe(transport)?;
+        Ok(match pci_bdf {
+            Some(bdf) => client.with_pci_bdf(bdf),
+            None => client,
+        })
+    };
     match command {
         Command::Probe => {
-            let mut client = Client::probe(transport)?;
+            let mut client = probe(transport)?;
             let state = client.state();
             print(out, &describe_card(client.table(), state))
         }
         // The probe would wait for a firmware that has stopped during the boot.
         Command::ReadLog => print(out, &describe_log(&FirmwareLog::read(&mut transport)?)),
         Command::Run(action) => {
-            let mut session = start(Client::probe(transport)?)?;
+            let mut session = start(probe(transport)?)?;
             print(out, &run_action(&mut session, *action)?)
         }
         Command::LoadWcs(path) => {
             let microcode = read_microcode(path)?;
-            let report = start(Client::probe(transport)?)?.load_wcs(&microcode)?;
+            let report = start(probe(transport)?)?.load_wcs(&microcode)?;
             let capabilities = describe_capabilities(report.capabilities);
             print(out, &format!("LOAD_WCS: CRC-32 {:#010x}\nCapabilities: {capabilities}\n", report.crc))
         }
-        Command::FlashRead { range, output } => read_flash(Client::probe(transport)?, *range, output, out),
-        Command::FlashUpdateInactive(image) => update_inactive(Client::probe(transport)?, image, out),
+        Command::FlashRead { range, output } => read_flash(probe(transport)?, *range, output, out),
+        Command::FlashSwitchBank { bank, embedded } => {
+            start(probe(transport)?)?.switch_bank(*bank, *embedded)?;
+            print(out, &describe_choice(*bank))
+        }
+        Command::FlashUpdateInactive { image, embedded } => update_inactive(probe(transport)?, image, *embedded, out),
         // No queue is started: the firmware may have stopped because its DMA does not work.
         Command::EmergencySwitchBank(bank) => {
-            let fw_state = Client::probe(transport)?.emergency_switch_bank(*bank)?;
+            let fw_state = probe(transport)?.emergency_switch_bank(*bank)?;
             print(out, &describe_emergency_choice(*bank, fw_state))
         }
     }
@@ -234,10 +250,6 @@ fn run_action<T: BarTransport>(session: &mut Session<T>, action: Action) -> Resu
             format!("PHY {phy}: SAS {vendor} {product}, firmware {revision}, device type {kind:#04x}\n")
         }
         Action::FlashInfo => describe_flash(&session.flash_info()?),
-        Action::FlashSwitchBank(bank) => {
-            session.switch_bank(bank)?;
-            describe_choice(bank)
-        }
     })
 }
 
@@ -357,12 +369,13 @@ mod tests {
     use pm8011_proto::flash::FlashBank;
 
     use super::{Action, CardError, Command, KernelFlashCommand, run_on_flash, start};
+    use crate::bmic::EmbeddedPolicy;
     use crate::client::{Client, PhyId};
     use crate::transport::mock::{Fault, MockDevice};
 
     fn run(device: MockDevice, command: Command) -> Result<String, CardError> {
         let mut out = Vec::new();
-        super::run(device, &command, &mut out)?;
+        super::run(device, Some("0000:01:00.0"), &command, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -444,7 +457,9 @@ mod tests {
 
     #[test]
     fn the_choice_of_a_bank_is_checked_before_and_after() {
-        let switch = |device: &MockDevice| run(device.clone(), Command::Run(Action::FlashSwitchBank(FlashBank::First)));
+        let switch = |device: &MockDevice| {
+            run(device.clone(), Command::FlashSwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse })
+        };
         let device = MockDevice::autonomous(2);
         assert_eq!(switch(&device).unwrap(), "Bank 1 selected for next start\n");
         assert_eq!(device.card().flash[0x40_0000], 1);
@@ -461,16 +476,20 @@ mod tests {
 
     #[test]
     fn a_command_of_the_flash_prints_the_same_for_every_way_to_it() {
-        for (kernel, action, selected) in [
-            (KernelFlashCommand::Info, Action::FlashInfo, 2),
-            (KernelFlashCommand::SwitchBank(FlashBank::First), Action::FlashSwitchBank(FlashBank::First), 1),
+        for (kernel, card_cmd, selected) in [
+            (KernelFlashCommand::Info, Command::Run(Action::FlashInfo), 2),
+            (
+                KernelFlashCommand::SwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse },
+                Command::FlashSwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse },
+                1,
+            ),
         ] {
             let device = MockDevice::autonomous(2);
             let mut out = Vec::new();
             run_on_flash(|| Ok(start(Client::probe(device.clone())?)?), &kernel, &mut out).unwrap();
-            let expected = run(MockDevice::autonomous(2), Command::Run(action)).unwrap();
+            let expected = run(MockDevice::autonomous(2), card_cmd.clone()).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), expected);
-            assert_eq!(device.card().flash[0x40_0000], selected, "{action:?}");
+            assert_eq!(device.card().flash[0x40_0000], selected, "{card_cmd:?}");
         }
     }
 

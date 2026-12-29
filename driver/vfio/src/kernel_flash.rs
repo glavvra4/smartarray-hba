@@ -7,18 +7,22 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+use pm8011_proto::cfg::CfgTable;
 use pm8011_proto::flash::{FlashBank, FlashInfoData, SECTOR_SIZE, SWITCH_MAGIC};
 use pm8011_proto::queue::Opcode;
 
-use crate::client::{ClientError, FlashBackend, decode_flash_status};
-use crate::sys;
+use crate::client::{ClientError, FlashBackend, FlashBoardIdentity, decode_flash_status};
+use crate::sys::{self, IocInfo};
 use crate::transport::{TransportError, failed};
 
 /// The error of the module for a firmware without the commands of the flash.
 const EOPNOTSUPP: i32 = 95;
 
-/// The four requests to the module. A pair in a result is the status and the detail of the firmware.
+/// The requests to the module. A pair in a result is the status and the detail of the firmware.
 pub(crate) trait KernelFlashIo {
+    /// Runs `GET_INFO` to obtain the controller's `CfgTable` and PCI BDF.
+    fn get_info(&mut self) -> io::Result<IocInfo>;
+
     /// Runs `FLASH_INFO`; the last part of the result is its data.
     fn flash_info(&mut self) -> io::Result<(u32, u32, [u8; FlashInfoData::SIZE])>;
 
@@ -37,6 +41,10 @@ pub(crate) trait KernelFlashIo {
 pub(crate) struct OsKernelFlashIo(File);
 
 impl KernelFlashIo for OsKernelFlashIo {
+    fn get_info(&mut self) -> io::Result<IocInfo> {
+        sys::info_ioctl(&self.0)
+    }
+
     fn flash_info(&mut self) -> io::Result<(u32, u32, [u8; FlashInfoData::SIZE])> {
         sys::flash_info_ioctl(&self.0)
     }
@@ -87,6 +95,17 @@ fn check_status(opcode: Opcode, status: u32, detail: u32) -> Result<(), ClientEr
 }
 
 impl<I: KernelFlashIo> FlashBackend for KernelFlashDevice<I> {
+    fn board_identity(&mut self) -> Result<FlashBoardIdentity, ClientError> {
+        let info = self.io.get_info().map_err(|err| failed("GET_INFO via pm8011_hba module".to_owned())(err))?;
+        let table = CfgTable::from_bytes(&info.cfg_table);
+        let bdf = format!("{:04x}:{:02x}:{:02x}.{}", info.pci_domain, info.pci_bus, info.pci_dev, info.pci_fn);
+        Ok(FlashBoardIdentity {
+            subsys_vendor: table.subsys_vendor,
+            subsys_device: table.subsys_device,
+            pci_bdf: Some(bdf),
+        })
+    }
+
     fn flash_info(&mut self) -> Result<FlashInfoData, ClientError> {
         let opcode = Opcode::FlashInfo;
         let (status, detail, data) = self.io.flash_info().map_err(request_failed(opcode))?;
@@ -123,9 +142,11 @@ mod tests {
     use pm8011_proto::queue::{Opcode, StatusCode};
 
     use super::{KernelFlashDevice, KernelFlashIo};
+    use crate::bmic::EmbeddedPolicy;
     use crate::bmic::mock::image;
     use crate::card_command::update_inactive_with;
     use crate::client::{ClientError, FlashBackend, FlashRange, read_flash_range, switch_bank_checked};
+    use crate::sys::IocInfo;
     use crate::transport::mock::{Fault, MockDevice};
 
     const SECTOR: usize = 0x1_0000;
@@ -172,6 +193,12 @@ mod tests {
     }
 
     impl KernelFlashIo for MockIo {
+        fn get_info(&mut self) -> io::Result<IocInfo> {
+            let mut info = IocInfo::zeroed_for_test();
+            info.cfg_table = self.card.card().table.to_bytes();
+            Ok(info)
+        }
+
         fn flash_info(&mut self) -> io::Result<(u32, u32, [u8; 64])> {
             self.take(Request::Info)?;
             Ok((0, 0, self.card.card().flash_info().to_bytes()))
@@ -277,7 +304,7 @@ mod tests {
     fn an_empty_bank_is_not_even_asked_for() {
         let io = MockIo::new();
         io.card.card_mut().flash[SECTOR] = 0;
-        let error = switch_bank_checked(&mut io.device(), FlashBank::First).unwrap_err();
+        let error = switch_bank_checked(&mut io.device(), FlashBank::First, EmbeddedPolicy::Refuse).unwrap_err();
         assert!(matches!(error, ClientError::EmptyBank(FlashBank::First)), "{error}");
         assert_eq!(io.requests(), [Request::Info]);
     }
@@ -286,7 +313,7 @@ mod tests {
     fn a_selector_that_has_not_changed_is_noticed() {
         let io = MockIo::new();
         io.card.card_mut().fault = Fault::StuckSelector;
-        let error = switch_bank_checked(&mut io.device(), FlashBank::First).unwrap_err();
+        let error = switch_bank_checked(&mut io.device(), FlashBank::First, EmbeddedPolicy::Refuse).unwrap_err();
         assert!(matches!(error, ClientError::BankNotSwitched { target: FlashBank::First, active: 2 }), "{error}");
         assert_eq!(io.requests(), [Request::Info, Request::Switch { target_bank: 1 }, Request::Info]);
     }
@@ -299,10 +326,11 @@ mod tests {
         let path = env::temp_dir().join(format!("pm8011-vfio-kernel-update-{}", process::id()));
         fs::write(&path, image()).unwrap();
         let mut out = Vec::new();
-        let updated = update_inactive_with(|| Ok(io.device()), &path, &mut out);
+        let updated = update_inactive_with(|| Ok(io.device()), &path, EmbeddedPolicy::Refuse, &mut out);
         fs::remove_file(&path).unwrap();
         updated.unwrap();
         let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Board:        P212 (103c:3241), PCI 0000:01:00.0\n"), "{text}");
         assert!(text.ends_with("Sectors written: 56. Bank 1 selected for next start\n"), "{text}");
 
         let card = io.card.card();

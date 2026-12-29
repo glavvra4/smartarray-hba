@@ -38,6 +38,62 @@ const FLASH_WCS_REV2_OFFSET: usize = FLASH_WCS_HEADER_SIZE + WCS_BYTES;
 /// instructions need.
 const MIN_DISTINCT_WORDS: usize = 8;
 
+/// SHA-256 digests of the known stock firmware 6.64 WCS tables (`re/registers/pm8011-sas-phy.md`, 5.7).
+pub const KNOWN_WCS: [(&str, AsicRevision, [u8; 32]); 2] = [
+    (
+        "6.64 rev B",
+        AsicRevision::RevB,
+        [
+            0x02, 0x59, 0xca, 0x0e, 0xfc, 0x87, 0xd7, 0x8e, 0x94, 0x6d, 0xe3, 0x01, 0xcc, 0xb4, 0x84, 0x2a, 0xcc, 0xef,
+            0x9f, 0xcf, 0x81, 0xf4, 0x3a, 0xbf, 0x5f, 0x81, 0xc3, 0x62, 0x30, 0xca, 0x25, 0x34,
+        ],
+    ),
+    (
+        "6.64 rev C",
+        AsicRevision::RevC,
+        [
+            0x0d, 0xd1, 0xba, 0x4a, 0x5a, 0x73, 0x28, 0x7d, 0x9a, 0x60, 0xfd, 0xa3, 0x11, 0x20, 0xd5, 0x9f, 0x5b, 0xf8,
+            0x7b, 0x8d, 0xe1, 0xc1, 0x7f, 0xcc, 0x23, 0x48, 0x57, 0x93, 0x94, 0x2a, 0x9f, 0x4a,
+        ],
+    ),
+];
+
+/// Returns the version label when `digest` matches a known stock WCS table for `revision`.
+pub fn known_wcs_name(revision: AsicRevision, digest: &[u8; 32]) -> Option<&'static str> {
+    KNOWN_WCS.iter().find(|(_, rev, known)| *rev == revision && known == digest).map(|(name, _, _)| *name)
+}
+
+/// Checks that both extracted WCS tables match [`KNOWN_WCS`].
+pub(crate) fn verify_known_wcs_set(wcs: &WcsSet) -> Result<(), Error> {
+    for table in [&wcs.rev_b, &wcs.rev_c] {
+        let digest = table.sha256();
+        if known_wcs_name(table.revision, &digest).is_none() {
+            return Err(Error::UnknownWcs { revision: table.revision, sha256: digest });
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every present table in a validated `PM8011WC` flash package matches [`KNOWN_WCS`].
+pub(crate) fn verify_known_flash_wcs(pkg: &[u8; FLASH_WCS_PACKAGE_SIZE], info: FlashWcsInfo) -> Result<(), Error> {
+    if !info.has_rev1 && !info.has_rev2 {
+        return Err(Error::BadFlashWcs { reason: "PM8011WC package contains no WCS tables".to_owned() });
+    }
+    if info.has_rev1 {
+        let digest = sha256(&pkg[FLASH_WCS_REV1_OFFSET..FLASH_WCS_REV1_OFFSET + WCS_BYTES]);
+        if known_wcs_name(AsicRevision::RevB, &digest).is_none() {
+            return Err(Error::UnknownWcs { revision: AsicRevision::RevB, sha256: digest });
+        }
+    }
+    if info.has_rev2 {
+        let digest = sha256(&pkg[FLASH_WCS_REV2_OFFSET..FLASH_WCS_REV2_OFFSET + WCS_BYTES]);
+        if known_wcs_name(AsicRevision::RevC, &digest).is_none() {
+            return Err(Error::UnknownWcs { revision: AsicRevision::RevC, sha256: digest });
+        }
+    }
+    Ok(())
+}
+
 /// A revision of the PM8011 that has a table of its own; the firmware reads it from `0xbf800024`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsicRevision {

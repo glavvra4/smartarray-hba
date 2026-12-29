@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "clippy exempts the test functions, but not their helpers")]
 
-use pm8011_image::checksum::recalculate_checksum8;
+use pm8011_image::checksum::{recalculate_checksum8, sum8};
 use pm8011_image::{CpqLzhContainer, FIRMWARE_SLOTS, IMAGE_SIZE, build_mips_park_elf, update_slot_crc};
 
 /// Returns the containers of the stock image, with a payload that starts as the stock one does.
@@ -83,6 +83,7 @@ pub(crate) fn synthetic_image() -> Vec<u8> {
     // One image for the BIOS and one for UEFI, 1024 and 512 bytes long.
     for (offset, device, blocks, code_type, indicator) in [(0x34_0000, 0x3a, 2, 0, 0), (0x34_0400, 0x30, 1, 3, 0x80)] {
         put(offset, b"\x55\xaa");
+        put(offset + 0x02, &[blocks]);
         put(offset + 0x18, b"\x1c\x00");
         put(offset + 0x1c, b"PCIR\x3c\x10");
         put(offset + 0x22, &[device, 0x32]);
@@ -98,6 +99,8 @@ pub(crate) fn synthetic_image() -> Vec<u8> {
         put(slot.end - 0x209, b"\x38");
         put(slot.end - 8, &((slot.end - 8 - slot.start) as u32).to_be_bytes());
     }
+    let rom_sum = sum8(&image[0x34_0000..0x34_0400]);
+    image[0x34_03ff] = image[0x34_03ff].wrapping_sub(rom_sum);
     for slot in &FIRMWARE_SLOTS {
         update_slot_crc(&mut image, slot).unwrap();
     }

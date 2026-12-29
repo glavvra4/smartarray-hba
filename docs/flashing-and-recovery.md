@@ -13,7 +13,7 @@ Hands-on operational guide for backing up flash, flashing `pm8011-hba` or `pm801
 > **CRITICAL — `vfio-pci` Bus Reset & `D3hot` Host Lockup Warning:**
 > On certain Intel Xeon E5 / X99 PCIe Root Ports (e.g., `8086:6f02`), opening a PM8011 card via `vfio-pci` immediately freezes the host hard — requiring a full AC power removal (a warm reboot does not recover it). See §4.2 for root cause and safe alternatives. For diagnostics and emergency bank switching, **do not use `vfio-pci`**: use `pm8011-vfio bar0` or the native kernel driver `pm8011_hba.ko` (`pm8011-vfio drv`).
 
-**Verified on P212 hardware (`0.1.0`):** The full programmer-less software chain has been verified on P212 (`103c:3241`): Macronix `MX29LV640EBTI-70G` parallel NOR flash (`00c2:22cb`, 8 MiB, dual 4 MiB banks), verified 8 MiB BMIC dump and bank-2 flashing via stock firmware, booting release `pm8011-hba 0.1.0` (protocol `1.2`, `CAP_DMA_64BIT`, `CAP_AEN`) from both banks via stock ILA `02.31`, automatic DKMS driver binding from `initrd` ahead of `hpsa` (`softdep hpsa pre: pm8011_hba`), `wcs_rev2.bin` microcode loading, live NOR CFI flashing and bidirectional bank switching via `/dev/pm8011_hba0`, `emergency-switch-bank` with queue recovery via `sysfs/controller_reset`, and programmer-less rollback via ZMR mode (removing the DDR2 cache DIMM, §5.1). UART and JTAG test pads are unpopulated on P212 and have not yet been mapped.
+**Verified on P212 hardware (`0.2.0`):** The full programmer-less software chain has been verified on P212 (`103c:3241`) across both **Bank 1 and Bank 2**: Macronix `MX29LV640EBTI-70G` parallel NOR flash (`00c2:22cb`, 8 MiB, dual 4 MiB banks), verified 8 MiB BMIC dump and bank-2 flashing via stock firmware, booting release `pm8011-hba 0.2.0` (protocol `1.2`, `CAP_DMA_64BIT`, `CAP_AEN`, autonomous Flash WCS `PM8011WC` @ `0x300000`, active-bank `ExpROM` with `45,056 B` combined Legacy+UEFI x64 Option ROM) from both banks via stock ILA `02.31`, automatic DKMS `0.2.0` driver binding from `initrd` ahead of `hpsa` (`softdep hpsa pre: pm8011_hba`, `/usr/share/initramfs-tools/hooks/pm8011-hba`, `fw_dma_mask_bits=40`), `wcs_rev2.bin` microcode loading (from flash or `initrd`), live NOR CFI flashing and bidirectional bank switching via `/dev/pm8011_hba0`, `emergency-switch-bank` with queue and `AEN` recovery via `sysfs/controller_reset`, and programmer-less rollback via ZMR mode (removing the DDR2 cache DIMM, §5.1). UART and JTAG test pads are unpopulated on P212 and have not yet been mapped.
 
 ## 0. Known Hardware Facts vs. Open Items
 
@@ -153,8 +153,11 @@ Before flashing custom firmware on a P212, prove your recovery path by flashing 
 1. **Never flash `ila-boot` or modify the first 64 KiB** until the entire workflow has been proven on P212. `patch-bootblock` prints a warning if the image's `boot_cfg` identifies an embedded controller (P410i), *but* the unified HPE 6.64 image carries `103c:3241` (P212) in flash `boot_cfg` — never rely solely on that warning.
 2. **Test `ila-payload` via JTAG first** if JTAG is available (lives only in DDR2; power cycle restores stock).
 3. **Bank 2 is not an automatic fallback sandbox:** its first byte is the selector. ILA falls back to bank 1 automatically only on checksum failure, not if a valid payload hangs ([`stock-6.64-layout.md`](../re/firmware-layout/stock-6.64-layout.md) §3.5).
-4. **Do not run `bmic-flash` on P410i** until the full dual-bank dump of *that specific P410i* has been verified and recovery has been proven on P212. By default, `bmic-flash` checks the controller's PCI subsystem ID and refuses to flash an embedded P410i unless `--allow-embedded` is explicitly passed; do not pass `--allow-embedded` until all preconditions are satisfied.
-5. **FFR mode required:** `ila-payload` / `pm8011-hba` require a working DDR2 cache module (ZMR mode leaves DDR2 uninitialized).
+4. **`--allow-embedded` safety guard enforced on all flash commands:** `bmic-flash`, `flash-update-inactive`, and `flash-switch-bank` all check the controller's PCI subsystem ID via sysfs (plus SCSI `INQUIRY` for `bmic-flash`) and refuse to write or switch banks on an embedded controller (`P410i`, `P711m`, `P712m`) unless `--allow-embedded` is explicitly passed. Do not pass `--allow-embedded` until a full verified 8 MiB dump of *that specific P410i* is archived off-host and all preconditions below are satisfied.
+5. **Confirm dual-bank layout and NOR sector geometry (`<= 64 KiB`):** On *that specific P410i*, verify from the full dump and CFI discovery that the writable flash region (`0x010000..0x800000`) has uniform or sub-divided erase sectors **`<= 64 KiB`** — do not assume P212's Macronix NOR geometry applies unchanged.
+6. **FFR mode & soldered onboard DDR2 warning (no ZMR fallback):** `ila-payload` / `pm8011-hba` require `>= 256 MiB` DDR2 (ZMR mode leaves DDR2 uninitialized). **Critical:** On ProLiant servers where the P410i's 256 MiB DDR2 is **soldered directly onto the system board** (no removable DIMM), programmer-less ZMR fallback (§5.1) is **physically impossible** — an external programmer is the only recovery path if both banks fail.
+7. **Update stock firmware to HPE `6.64` (`ILA 02.31`) first:** Before dumping and building an HBA image for P410i, update stock firmware to **HPE `6.64` (`ILA 02.31`)** so `build-hba-image --with-wcs` matches the verified `KNOWN_WCS` SHA-256 digests and ILA `02.31` ELF/handoff behavior.
+8. **Direct-attach backplane only (no SAS expanders yet):** `pm8011-hba` currently supports direct-attach 8-PHY backplanes only. ProLiant servers with SAS expander backplanes behind a P410i (as well as P812's onboard expander) are **not supported yet**.
 
 ## 2. UART Console, POST LEDs, and Scratchpad Diagnostics
 
@@ -295,11 +298,12 @@ mipsel-linux-gnu-strip -o firmware/out/pm8011-hba.stripped.elf firmware/out/pm80
 pm8011-fwtool check-elf firmware/out/pm8011-hba.stripped.elf
 ```
 
-`-Zunstable-options -Cpanic=immediate-abort` strips panic formatting (`core::fmt`) and produces a compressed `aap1.mem` slot of ~`50.8 KiB` out of `65,007 B` (~14 KiB headroom). Pass `--features embedded-wcs` (disabled by default) only when loading WCS into symbol `PM8011_WCS` via a JTAG debugger. Always keep the unstripped `pm8011-hba.elf` alongside every flashed image to decode any `EPC` addresses.
+`-Zunstable-options -Cpanic=immediate-abort` strips panic formatting (`core::fmt`) and produces a compressed `aap1.mem` slot of ~`52.5 KiB` (`52,540 B` out of `65,007 B`, ~`12.5 KiB` headroom). Pass `--features embedded-wcs` (disabled by default) only when loading WCS into symbol `PM8011_WCS` via a JTAG debugger. Always keep the unstripped `pm8011-hba.elf` alongside every flashed image to decode any `EPC` addresses.
 
 **Supplying WCS microcode for disk support:** Extract `wcs_rev2.bin` (rev C) or `wcs_rev1.bin` (rev B) from your own dump (§1.4) and deliver it via one of:
 
-- **Linux kernel driver + DKMS (recommended):** Place the file at `/lib/firmware/pm8011/wcs_rev2.bin` (or `wcs_rev1.bin`). `pm8011_hba.ko` loads it automatically on probe, and installing the DKMS package (`pm8011-hba-dkms`) includes an `initramfs-tools` hook that automatically bundles `/lib/firmware/pm8011/wcs_rev*.bin` into `initrd` on `update-initramfs -u`.
+- **Autonomous Flash WCS (`PM8011WC` @ `0x300000`, recommended for Legacy BIOS / UEFI OS boot):** Build the 4 MiB HBA image with `--with-wcs` (and `--option-rom dist/pm8011-option-rom.bin`, see §4.1). `pm8011-hba` loads and CRC-32-verifies WCS directly from the active NOR bank before BIOS/UEFI Option ROM execution, so `/lib/firmware/pm8011/` is not required at runtime.
+- **Linux kernel driver + DKMS:** If Flash WCS is not embedded, place the file at `/lib/firmware/pm8011/wcs_rev2.bin` (or `wcs_rev1.bin`). `pm8011_hba.ko` loads it automatically on probe, and installing the DKMS package (`pm8011-hba-dkms`) installs `/usr/share/initramfs-tools/hooks/pm8011-hba` to automatically bundle `/lib/firmware/pm8011/wcs_rev*.bin` into `initrd` on `update-initramfs -u`.
 - **Via driver char device:** `sudo pm8011-vfio drv /dev/pm8011_hba0 load-wcs wcs-bank1/wcs_rev2.bin`
 - **Via VFIO (only on hosts confirmed safe for bus reset, §4.2):** `pm8011-vfio <group> 0000:01:00.0 load-wcs wcs-bank1/wcs_rev2.bin --allow-bus-reset`
 - **Via JTAG/GDB (requires `--features embedded-wcs`) before jumping to `0x80180000`:**
@@ -308,11 +312,11 @@ pm8011-fwtool check-elf firmware/out/pm8011-hba.stripped.elf
   restore wcs-bank1/wcs_rev2.bin binary &PM8011_WCS
   ```
 
-On success, the firmware log prints `SAS : microcode with CRC-32 ...` (for HPE 6.64 `wcs_rev2.bin`, `0x9abc28a7`). Without WCS, the controller still runs `NOP`, `IDENTIFY_CONTROLLER`, `ECHO_DMA`, and `FLASH_*`, while drive commands return `UNSUPPORTED`.
+On success, the firmware log prints `SAS : microcode from flash ...` (when loaded from `PM8011WC`) or `SAS : microcode with CRC-32 ...` (for HPE 6.64 `wcs_rev2.bin`, `0x9abc28a7`). Without WCS, the controller still runs `NOP`, `IDENTIFY_CONTROLLER`, `ECHO_DMA`, and `FLASH_*`, while drive commands return `UNSUPPORTED`.
 
 ### 3.5. Linux Kernel Module and DKMS
 
-Requires Linux kernel headers (kernels 6.1–6.15+ supported; tested on Linux 6.12):
+Requires Linux kernel headers (kernels **6.1–7.0+** supported; tested on Linux 6.12):
 
 ```sh
 make -C driver/linux test
@@ -321,11 +325,11 @@ make -C driver/linux WERROR=1 modules KDIR=/lib/modules/$(uname -r)/build
 
 Produces `driver/linux/pm8011_hba.ko`.
 
-For persistent installation with automatic rebuilds on kernel upgrades, `softdep hpsa pre: pm8011_hba` (so `pm8011_hba` binds to HBA-flashed cards ahead of `hpsa` without blacklisting `hpsa` for co-installed stock Smart Array controllers), and the `initramfs-tools` hook that bundles `wcs_rev*.bin` into `initrd`, build and install the DKMS package (see [`packaging/README.md`](../packaging/README.md)):
+For persistent installation with automatic rebuilds on kernel upgrades (`Recommends: linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers`), `softdep hpsa pre: pm8011_hba` (so `pm8011_hba` binds to HBA-flashed cards ahead of `hpsa` without blacklisting `hpsa` for co-installed stock Smart Array controllers), and the initramfs hook `/usr/share/initramfs-tools/hooks/pm8011-hba` that bundles `wcs_rev*.bin` into `initrd`, build and install the DKMS package (see [`packaging/README.md`](../packaging/README.md)):
 
 ```sh
-bash packaging/build-dkms.sh --version 0.1.0 --out .cache/dkms
-sudo apt install ./.cache/dkms/pm8011-hba-dkms_0.1.0_all.deb
+bash packaging/build-dkms.sh --version 0.2.0 --out dist
+sudo dpkg -i dist/pm8011-hba-dkms_0.2.0_all.deb
 ```
 
 ### 3.6. `pm8011-vfio` Userspace CLI
@@ -353,15 +357,18 @@ For every image flashed to hardware, record `git rev-parse HEAD` (from a clean t
 
 #### Flashing `pm8011-hba` via Stock ILA (P212, No JTAG Required)
 
-Build the 4 MiB HBA image from **your own** `bank1.bin` so the ILA bootblock stays byte-identical:
+Build a boot-capable 4 MiB HBA image from **your own** `bank1.bin` (keeping the ILA bootblock byte-identical) with `--with-wcs` (extracts WCS from `bank1.bin` into the autonomous `PM8011WC` package at `+0x300000`) and `--option-rom` (embeds the combined Legacy BIOS + UEFI x86_64 Option ROM):
 
 ```sh
-pm8011-fwtool build-hba-image bank1.bin firmware/out/pm8011-hba.stripped.elf pm8011-hba-image.bin
+pm8011-fwtool build-hba-image bank1.bin firmware/out/pm8011-hba.stripped.elf pm8011-hba-image.bin \
+  --with-wcs --option-rom dist/pm8011-option-rom.bin
 pm8011-fwtool verify pm8011-hba-image.bin
 cmp -n 65536 bank1.bin pm8011-hba-image.bin
 ```
 
 `verify` must exit `0` and `cmp` must be silent.
+
+> **`KNOWN_WCS` verification (`--allow-unknown-wcs`):** When `--with-wcs` is passed, `pm8011-fwtool` validates the extracted `wcs_rev1.bin` and `wcs_rev2.bin` SHA-256 digests against the known HPE `6.64` (`KNOWN_WCS`) table (§1.4) and refuses to embed unrecognized tables by default. Update stock firmware to HPE `6.64` first; pass `--allow-unknown-wcs` **only** if you have independently verified the WCS pointer offsets and table integrity for another stock firmware revision.
 
 **Preconditions:** §1 completed with off-host backups; BMIC rollback drill (§1.6) passed; card under `hpsa` with no mounted volumes and stable AC power. Perform first bringup on a bench host with no drives attached.
 
@@ -373,6 +380,7 @@ sudo driver/vfio/target/release/pm8011-vfio bmic-flash /dev/sg0 pm8011-hba-image
 
 - Takes up to 3 minutes. **Do not interrupt** (`Ctrl-C` leaves background activity paused and flash partially written).
 - **Do not pass `--allow-ila-change`**: the ILA bootblock has no redundant copy.
+- On embedded controllers (`P410i`, `P711m`, `P712m`), `bmic-flash` refuses to write unless `--allow-embedded` is passed (§1.7).
 - Before rebooting (while stock firmware is still running), verify the written bank:
 
 ```sh
@@ -394,9 +402,9 @@ With `pm8011_hba.ko` bound (`dmesg` shows `self-test passed`, `/dev/pm8011_hba0`
 ```sh
 sudo pm8011-vfio drv /dev/pm8011_hba0 flash-info
 sudo pm8011-vfio drv /dev/pm8011_hba0 flash-read 0 0x800000 before.bin
-sudo pm8011-vfio drv /dev/pm8011_hba0 flash-switch-bank 1              # switch back to valid stock bank
+sudo pm8011-vfio drv /dev/pm8011_hba0 flash-switch-bank 1              # switch back to valid stock bank (add --allow-embedded on P410i)
 # or write a new image to the inactive bank and switch to it:
-sudo pm8011-vfio drv /dev/pm8011_hba0 flash-update-inactive bank1.bin
+sudo pm8011-vfio drv /dev/pm8011_hba0 flash-update-inactive bank1.bin  # add --allow-embedded on P410i
 ```
 
 Then power-cycle the host.

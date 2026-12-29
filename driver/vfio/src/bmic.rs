@@ -14,13 +14,14 @@ pub(crate) mod mock;
 mod tests;
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pm8011_image::{BOOTBLOCK_SIZE, FLASH_DUMP_SIZE, FirmwareImage, IMAGE_SIZE, sha256, verify_checksums};
+use pm8011_image::{BOOTBLOCK_SIZE, BoardModel, FLASH_DUMP_SIZE, FirmwareImage, IMAGE_SIZE, sha256, verify_checksums};
+use pm8011_proto::board::{PCI_DEVICE, PCI_VENDOR};
 
 use crate::sys::{self, SgDirection};
 
@@ -190,6 +191,12 @@ pub(crate) enum BmicError {
     NotResumed { cause: Option<Box<BmicError>>, failure: Box<BmicError> },
     /// The target `/dev/sg*` does not identify itself as an HPE Smart Array controller.
     NotSmartArray { vendor: String, product: String },
+    /// Standard SCSI INQUIRY failed when verifying the controller before writing.
+    Inquiry(CommandFailure),
+    /// The PCI parent of `/dev/sg*` could not be verified as a PM8011 controller.
+    PciLookup(io::Error),
+    /// The PCI parent of `/dev/sg*` is not a PM8011 (`103c:323a`) controller.
+    WrongPciDevice { vendor: u16, device: u16 },
     /// Refused to flash an embedded controller (such as P410i) without `--allow-embedded`.
     EmbeddedController { product: String },
 }
@@ -222,6 +229,16 @@ impl fmt::Display for BmicError {
             Self::NotSmartArray { vendor, product } => {
                 write!(f, "device ({vendor} {product}) is not an HPE Smart Array controller; write aborted")
             }
+            Self::Inquiry(failure) => {
+                write!(f, "failed to verify controller with SCSI INQUIRY: {failure}; write aborted")
+            }
+            Self::PciLookup(error) => {
+                write!(f, "failed to verify sg device PCI IDs in sysfs: {error}; write aborted")
+            }
+            Self::WrongPciDevice { vendor, device } => write!(
+                f,
+                "PCI device {vendor:04x}:{device:04x} is not a PM8011 controller ({PCI_VENDOR:04x}:{PCI_DEVICE:04x}); write aborted"
+            ),
             Self::EmbeddedController { product } => write!(
                 f,
                 "detected embedded controller {product}: write refused without --allow-embedded (dump flash first)"
@@ -239,6 +256,22 @@ pub(crate) struct ControllerInquiry {
     pub(crate) product: String,
 }
 
+/// PCI vendor/device and subsystem vendor/device IDs of a controller read from sysfs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PciIds {
+    pub(crate) vendor: u16,
+    pub(crate) device: u16,
+    pub(crate) subsys_vendor: u16,
+    pub(crate) subsys_device: u16,
+}
+
+/// Returns whether a board model requires `--allow-embedded` before flashing or switching banks.
+///
+/// Covers motherboard-soldered controllers (`P410i`) and blade mezzanine controllers (`P711m`, `P712m`).
+pub(crate) fn is_guarded_embedded_board(model: BoardModel) -> bool {
+    model.is_embedded() || matches!(model, BoardModel::P711m | BoardModel::P712m)
+}
+
 /// The way of the commands to a controller.
 pub(crate) trait BmicTransport {
     /// Sends a command and waits for its end. Success means that all the data has been transferred.
@@ -248,24 +281,78 @@ pub(crate) trait BmicTransport {
     fn inquiry(&mut self) -> Result<Option<ControllerInquiry>, CommandFailure> {
         Ok(None)
     }
+
+    /// Optionally queries PCI vendor/device and subsystem IDs of the backing controller from sysfs.
+    fn pci_ids(&mut self) -> io::Result<Option<PciIds>> {
+        Ok(None)
+    }
 }
 
 /// A controller behind a file of SCSI generic, `/dev/sg0`.
 #[derive(Debug)]
-pub(crate) struct SgBmicDevice(File);
+pub(crate) struct SgBmicDevice {
+    file: File,
+    path: PathBuf,
+}
 
 impl SgBmicDevice {
     /// Opens the file. No command is sent.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        OpenOptions::new().read(true).write(true).open(path).map(Self)
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        Ok(Self { file, path: path.to_owned() })
     }
+}
+
+/// Resolves the canonical sysfs PCI parent directory of an sg device path (e.g. `/dev/sg0`) and reads its PCI IDs.
+fn read_sg_pci_ids_in(sysfs: &Path, dev_path: &Path) -> io::Result<PciIds> {
+    let canonical_dev = fs::canonicalize(dev_path).unwrap_or_else(|_| dev_path.to_owned());
+    let sg_name = canonical_dev
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("sg") && name.len() > 2 && name[2..].bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| io::Error::other(format!("path {} does not look like a /dev/sgN device", dev_path.display())))?;
+    let scsi_dev = fs::canonicalize(sysfs.join("class/scsi_generic").join(sg_name).join("device"))?;
+    let pci_dir = find_pci_parent(&scsi_dev).ok_or_else(|| {
+        io::Error::other(format!("no parent PCI device directory found in sysfs for {}", scsi_dev.display()))
+    })?;
+    Ok(PciIds {
+        vendor: read_hex_u16(&pci_dir.join("vendor"))?,
+        device: read_hex_u16(&pci_dir.join("device"))?,
+        subsys_vendor: read_hex_u16(&pci_dir.join("subsystem_vendor"))?,
+        subsys_device: read_hex_u16(&pci_dir.join("subsystem_device"))?,
+    })
+}
+
+/// Walks ancestor directories in sysfs until the enclosing PCI device directory (containing `vendor`, `device`,
+/// `subsystem_vendor` and `subsystem_device`) is found.
+fn find_pci_parent(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        if dir.join("vendor").is_file()
+            && dir.join("device").is_file()
+            && dir.join("subsystem_vendor").is_file()
+            && dir.join("subsystem_device").is_file()
+        {
+            return Some(dir.to_owned());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn read_hex_u16(path: &Path) -> io::Result<u16> {
+    let text = fs::read_to_string(path)?;
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
+    u16::from_str_radix(digits, 16)
+        .map_err(|_| io::Error::other(format!("invalid hex u16 {trimmed:?} in {}", path.display())))
 }
 
 impl BmicTransport for SgBmicDevice {
     fn send(&mut self, cdb: &Cdb, data: SgDirection<'_>, timeout: Duration) -> Result<(), CommandFailure> {
         let mut sense = [0; 64];
         let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        let outcome = sys::sg_io(&self.0, cdb, data, &mut sense, timeout_ms).map_err(CommandFailure::Io)?;
+        let outcome = sys::sg_io(&self.file, cdb, data, &mut sense, timeout_ms).map_err(CommandFailure::Io)?;
         if (outcome.status, outcome.host_status, outcome.driver_status) != (0, 0, 0) {
             return Err(CommandFailure::Status {
                 status: outcome.status,
@@ -282,7 +369,7 @@ impl BmicTransport for SgBmicDevice {
         let mut buf = [0_u8; 36];
         let mut sense = [0; 64];
         let timeout_ms = u32::try_from(TIMEOUT.as_millis()).unwrap_or(u32::MAX);
-        let outcome = sys::sg_io(&self.0, &cdb, SgDirection::FromDev(&mut buf), &mut sense, timeout_ms)
+        let outcome = sys::sg_io(&self.file, &cdb, SgDirection::FromDev(&mut buf), &mut sense, timeout_ms)
             .map_err(CommandFailure::Io)?;
         if (outcome.status, outcome.host_status, outcome.driver_status) != (0, 0, 0) {
             return Err(CommandFailure::Status {
@@ -295,15 +382,32 @@ impl BmicTransport for SgBmicDevice {
         let clean = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
         Ok(Some(ControllerInquiry { vendor: clean(&buf[8..16]), product: clean(&buf[16..32]) }))
     }
+
+    fn pci_ids(&mut self) -> io::Result<Option<PciIds>> {
+        read_sg_pci_ids_in(Path::new("/sys"), &self.path).map(Some)
+    }
 }
 
-/// Checks via SCSI INQUIRY (when supported by the transport) that the device is an HPE Smart Array controller and
-/// guards embedded controllers (such as P410i) unless `embedded == EmbeddedPolicy::Allow`.
+/// Checks via PCI sysfs IDs and SCSI INQUIRY (when supported by the transport) that the device is an HPE Smart Array
+/// PM8011 controller and guards embedded controllers (such as P410i) unless `embedded == EmbeddedPolicy::Allow`.
 pub(crate) fn verify_controller<T: BmicTransport>(
     transport: &mut T,
     embedded: EmbeddedPolicy,
 ) -> Result<(), BmicError> {
-    let Ok(Some(inq)) = transport.inquiry() else {
+    if let Some(pci) = transport.pci_ids().map_err(BmicError::PciLookup)? {
+        if (pci.vendor, pci.device) != (PCI_VENDOR, PCI_DEVICE) {
+            return Err(BmicError::WrongPciDevice { vendor: pci.vendor, device: pci.device });
+        }
+        let model = BoardModel::from_subsys(pci.subsys_vendor, pci.subsys_device);
+        if embedded == EmbeddedPolicy::Refuse && is_guarded_embedded_board(model) {
+            let name = model.name().unwrap_or("embedded");
+            return Err(BmicError::EmbeddedController {
+                product: format!("{name} ({:04x}:{:04x})", pci.subsys_vendor, pci.subsys_device),
+            });
+        }
+    }
+
+    let Some(inq) = transport.inquiry().map_err(BmicError::Inquiry)? else {
         return Ok(());
     };
     let vendor_upper = inq.vendor.to_ascii_uppercase();
@@ -319,7 +423,9 @@ pub(crate) fn verify_controller<T: BmicTransport>(
     if !is_hp || !is_sa {
         return Err(BmicError::NotSmartArray { vendor: inq.vendor, product: inq.product });
     }
-    if embedded == EmbeddedPolicy::Refuse && product_upper.contains("P410I") {
+    if embedded == EmbeddedPolicy::Refuse
+        && (product_upper.contains("P410I") || product_upper.contains("P711M") || product_upper.contains("P712M"))
+    {
         return Err(BmicError::EmbeddedController { product: inq.product });
     }
     Ok(())

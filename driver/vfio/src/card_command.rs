@@ -15,6 +15,7 @@ use pm8011_proto::flash::{
 };
 use pm8011_proto::sas::WCS_SIZE;
 
+use crate::bmic::EmbeddedPolicy;
 use crate::client::{
     Client, ClientError, FlashBackend, FlashRange, Session, printable, read_flash_range, switch_bank_checked,
 };
@@ -143,9 +144,10 @@ pub(crate) fn read_flash_with<B: FlashBackend>(
 pub(crate) fn update_inactive<T: BarTransport>(
     client: Client<T>,
     image: &Path,
+    embedded: EmbeddedPolicy,
     out: &mut impl Write,
 ) -> Result<(), CardError> {
-    update_inactive_with(|| Ok(start(client)?), image, out)
+    update_inactive_with(|| Ok(start(client)?), image, embedded, out)
 }
 
 /// Writes the image to the bank that does not run and selects it. The plan is printed before the first write.
@@ -154,12 +156,15 @@ pub(crate) fn update_inactive<T: BarTransport>(
 pub(crate) fn update_inactive_with<B: FlashBackend>(
     open: impl FnOnce() -> Result<B, CardError>,
     image: &Path,
+    embedded: EmbeddedPolicy,
     out: &mut impl Write,
 ) -> Result<(), CardError> {
     let bytes = read_file(image)?;
     FirmwareImage::parse(&bytes).and_then(|_| verify_checksums(&bytes)).map_err(CardError::Image)?;
 
     let mut backend = open()?;
+    let board = backend.board_identity()?;
+    board.check_embedded(embedded)?;
     let info = backend.flash_info()?;
     let no_free_bank = CardError::NoFreeBank { booted: info.booted_bank, active: info.active_bank };
     let running = FlashBank::from_raw(info.booted_bank).filter(|_| info.booted_bank == info.active_bank);
@@ -174,7 +179,9 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
     let sector_size = if info.sector_size == 0 { SECTOR_SIZE } else { info.sector_size };
     let bank_size = if info.bank_size == 0 { target.base().max(0x40_0000) } else { info.bank_size };
     let total_size = info.total_size;
-    if sector_size != SECTOR_SIZE || bank_size < end || (total_size > 0 && total_size < bank_size * 2) {
+    let min_total = bank_size.checked_mul(2);
+    let total_fits = total_size == 0 || min_total.is_some_and(|needed| total_size >= needed);
+    if sector_size != SECTOR_SIZE || bank_size < end || min_total.is_none() || !total_fits {
         return Err(CardError::UnsupportedGeometry { total_size, sector_size, bank_size });
     }
     let bank_base = match target {
@@ -185,6 +192,7 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
     let sectors = bytes[first as usize..end as usize].as_chunks::<{ SECTOR_SIZE as usize }>().0;
     let total = sectors.len();
     let plan = [
+        format!("Board:        {}\n", board.describe()),
         format!("Image:        {image:?}, {} B, checksums valid, ILA bootblock matches\n", bytes.len()),
         format!(
             "Writing:      bank {number}, {from:#08x}..{last:#08x} ({total} sectors of {sector_size} B), may take several minutes\n"
@@ -205,7 +213,7 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
             cause: Box::new(cause),
         })?;
     }
-    switch_bank_checked(&mut backend, target)?;
+    switch_bank_checked(&mut backend, target, embedded)?;
     print(out, &format!("Sectors written: {total}. Bank {number} selected for next start\n"))
 }
 
@@ -246,10 +254,12 @@ mod tests {
     use std::{env, fs, process};
 
     use super::{CardError, read_flash, read_flash_with, read_microcode, update_inactive, update_inactive_with};
+    use crate::bmic::EmbeddedPolicy;
     use crate::bmic::mock::image;
-    use crate::client::{Client, ClientError, FlashRange};
+    use crate::client::{Client, ClientError, FlashBackend, FlashBoardIdentity, FlashRange};
     use crate::kernel_flash::KernelFlashDevice;
     use crate::transport::mock::{Fault, MockDevice};
+    use pm8011_proto::flash::{FlashBank, FlashInfoData, SECTOR_SIZE};
 
     /// A file of one test, removed with it.
     struct TestFile(PathBuf);
@@ -274,8 +284,13 @@ mod tests {
     }
 
     fn update(device: &MockDevice, path: &Path) -> Result<String, CardError> {
+        update_with_policy(device, path, EmbeddedPolicy::Refuse)
+    }
+
+    fn update_with_policy(device: &MockDevice, path: &Path, embedded: EmbeddedPolicy) -> Result<String, CardError> {
         let mut out = Vec::new();
-        update_inactive(Client::probe(device.clone()).unwrap(), path, &mut out)?;
+        let client = Client::probe(device.clone()).unwrap().with_pci_bdf("0000:01:00.0");
+        update_inactive(client, path, embedded, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -333,7 +348,7 @@ mod tests {
         let range = FlashRange::new(0, 1).unwrap();
         let read = read_flash_with(open, range, &file.0, &mut Vec::new());
         assert!(matches!(read, Err(CardError::Write { .. })));
-        let updated = update_inactive_with(open, &file.0, &mut Vec::new());
+        let updated = update_inactive_with(open, &file.0, EmbeddedPolicy::Refuse, &mut Vec::new());
         assert!(matches!(updated, Err(CardError::Image(_))));
         assert_eq!(fs::read(&file.0).unwrap(), b"no image");
     }
@@ -346,6 +361,7 @@ mod tests {
             let before = device.card().flash.clone();
             let file = TestFile::with(&format!("update-{running}"), &image());
             let text = update(&device, &file.0).unwrap();
+            assert!(text.contains("Board:        P212 (103c:3241), PCI 0000:01:00.0\n"), "{text}");
             assert!(text.contains(&format!("Bank {target} selected")), "{text}");
 
             let card = device.card();
@@ -409,5 +425,71 @@ mod tests {
         info.sector_size = 65536;
         let text = super::describe_flash(&info);
         assert!(text.contains("CFI NOR (generic driver) (0001:227e)"), "{text}");
+    }
+
+    #[test]
+    fn embedded_controllers_are_refused_without_allow_embedded_before_erasing() {
+        let file = TestFile::with("update-embedded", &image());
+        for (subsys_device, expected_name) in [(0x3245_u16, "P410i"), (0x324a_u16, "P712m"), (0x324b_u16, "P711m")] {
+            let device = MockDevice::autonomous(2);
+            device.card_mut().table.subsys_device = subsys_device;
+            let error = update_with_policy(&device, &file.0, EmbeddedPolicy::Refuse).unwrap_err();
+            assert!(
+                matches!(&error, CardError::Client(ClientError::EmbeddedController { board }) if board.contains(expected_name)),
+                "{subsys_device:#06x}: {error}"
+            );
+            assert!(flash_writes(&device).is_empty(), "{subsys_device:#06x}");
+
+            let text = update_with_policy(&device, &file.0, EmbeddedPolicy::Allow).unwrap();
+            assert!(text.contains(expected_name), "{text}");
+        }
+    }
+
+    #[test]
+    fn overflowing_bank_size_is_rejected_without_panic() {
+        struct OverflowGeometryBackend {
+            ila: Vec<u8>,
+        }
+
+        impl FlashBackend for OverflowGeometryBackend {
+            fn board_identity(&mut self) -> Result<FlashBoardIdentity, ClientError> {
+                Ok(FlashBoardIdentity { subsys_vendor: 0x103c, subsys_device: 0x3241, pci_bdf: None })
+            }
+
+            fn flash_info(&mut self) -> Result<FlashInfoData, ClientError> {
+                let mut info = FlashInfoData::zeroed();
+                info.total_size = 0x80_0000;
+                info.sector_size = SECTOR_SIZE;
+                info.bank_size = 0x8000_0000; // bank_size * 2 overflows u32
+                info.booted_bank = 2;
+                info.active_bank = 2;
+                info.bank1_valid = 1;
+                info.bank2_valid = 1;
+                Ok(info)
+            }
+
+            fn read_flash_chunk(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ClientError> {
+                out.copy_from_slice(&self.ila[offset as usize..offset as usize + out.len()]);
+                Ok(())
+            }
+
+            fn write_flash_sector(
+                &mut self,
+                _offset: u32,
+                _data: &[u8; SECTOR_SIZE as usize],
+            ) -> Result<(), ClientError> {
+                panic!("must not write on unsupported geometry");
+            }
+
+            fn switch_bank_raw(&mut self, _target: FlashBank) -> Result<(), ClientError> {
+                panic!("must not switch bank on unsupported geometry");
+            }
+        }
+
+        let img = image();
+        let file = TestFile::with("update-overflow", &img);
+        let backend = OverflowGeometryBackend { ila: img[..0x1_0000].to_vec() };
+        let error = update_inactive_with(|| Ok(backend), &file.0, EmbeddedPolicy::Refuse, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, CardError::UnsupportedGeometry { bank_size: 0x8000_0000, .. }), "{error}");
     }
 }

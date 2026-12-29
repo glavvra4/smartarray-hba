@@ -25,7 +25,7 @@ cargo fmt --all --check
 
 ## Linux Kernel Module (`pm8011_hba.ko`)
 
-Supports Linux kernels 6.1–6.15+ (developed and verified on Linux 6.12). Inside `driver/linux/`:
+Supports Linux kernels 6.1–7.0+ (developed and verified on Linux 6.12). Inside `driver/linux/`:
 
 ```sh
 make test               # run userspace ABI and SATL test suites under ASan + UBSan
@@ -70,10 +70,10 @@ Sysfs attributes under `/sys/bus/pci/devices/0000:01:00.0/`:
 | `fw_log`, `fw_log_flags` | Firmware GSM log ring output and flags (`1` = panic, `2` = CPU exception, `4` = wrapped) |
 | `last_error` | Last error code from `CfgTable` |
 | `capabilities` | Advertised firmware capability bitmask |
-| `fw_dma_mask_bits` | Active DMA address width (`64` or `32`) |
+| `fw_dma_mask_bits` | Active DMA address width: `40` (`DMA_BIT_MASK(40)`, `< 1 TiB` to avoid PM8011's internal AXI/MSI windows at `0x100_0000_0000..0x1c0_0001_0000`) or `32` |
 | `missed_irqs` | Count of completions found by timeout polling rather than an interrupt (expected `0`) |
 | `aen_events` | Count of completed `OP_ASYNC_EVENT` PHY notifications (protocol v1.2 `CAP_AEN`) |
-| `controller_reset` | Write `1` to run a controlled `DB_SOFT_RESET` + ring re-initialization (e.g., to resume queues after `emergency-switch-bank`) |
+| `controller_reset` | Write `1` to run a controlled `DB_SOFT_RESET`, re-initialize queues, and automatically re-arm `AEN` (`OP_ASYNC_EVENT`) (e.g., to resume queues after `emergency-switch-bank`) |
 
 If firmware halts, the driver dumps the tail of `fw_log` into `dmesg` prefixed with `fw: `. Per-queue interrupts appear in `/proc/interrupts` as `pm8011_hba<N>-q<queue>`.
 
@@ -81,7 +81,7 @@ On a stock HPE card, the driver logs `stock or non-PM8011-HBA firmware detected,
 
 ### Disk Access (SAS and SATA)
 
-Drives appear when firmware advertises `CAP_SAS_STP` or `CAP_SAS_SSP`. For flash-booted `pm8011-hba`, the driver automatically loads WCS microcode on probe from `/lib/firmware/pm8011/wcs_rev2.bin` (ASIC rev C, e.g., P212) or `wcs_rev1.bin` (ASIC rev B), exact size 2048 bytes, then scans for links coming up over the next 15 seconds. Extract the WCS file from your own card's stock dump ([Flashing & Recovery §3.4](../docs/flashing-and-recovery.md#34-pm8011-hba)). Without the file, the controller still operates without disk support.
+Drives appear when firmware advertises `CAP_SAS_STP` or `CAP_SAS_SSP`. The SCSI host registers with `max_lun = 256` LUNs per target. If the running image includes an autonomous Flash WCS package (`PM8011WC` @ `0x300000` via `--with-wcs`), `pm8011-hba` loads WCS directly from NOR flash before OS boot and the driver skips `LOAD_WCS`. Otherwise, the driver automatically loads WCS microcode on probe from `/lib/firmware/pm8011/wcs_rev2.bin` (ASIC rev C, e.g., P212) or `wcs_rev1.bin` (ASIC rev B), exact size 2048 bytes, then scans for links coming up over the next 15 seconds. Extract the WCS file from your own card's stock dump ([Flashing & Recovery §3.4](../docs/flashing-and-recovery.md#34-pm8011-hba)). Without either Flash WCS or the firmware file, the controller still operates without disk support.
 
 Read-only disk smoke checks:
 
@@ -99,21 +99,22 @@ sudo dd if=/dev/sdX of=/dev/null bs=1M count=1024 iflag=direct
 ```sh
 sudo target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-info
 sudo target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-read 0 0x800000 flash.bin
-sudo target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-update-inactive bank1.bin
-sudo target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-switch-bank 1
+sudo target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-update-inactive bank1.bin [--allow-embedded]
+sudo target/release/pm8011-vfio drv /dev/pm8011_hba0 flash-switch-bank 1 [--allow-embedded]
 ```
 
 All commands listed under [VFIO mode](#binding-to-vfio-pci) are supported via `drv` (without needing `--allow-bus-reset`): `probe`, `read-log`, `identify`, `echo-dma`, `phy-info`, `phy-reset`, `sat-identify`, `scsi-inquiry`, `load-wcs`, `emergency-switch-bank`, and `flash-*`.
 
 - Flash commands require `CAP_FLASH_OPS` and working DMA (verified on live P212 hardware for both banks and bank switching).
+- On embedded controllers (`P410i`, `P711m`, `P712m`), `flash-update-inactive` and `flash-switch-bank` check the controller's PCI subsystem ID via sysfs and refuse to write unless `--allow-embedded` is explicitly passed.
 - Even if full controller init fails, the driver still creates `/dev/pm8011_hba<N>` so `probe`, `read-log`, and `emergency-switch-bank` remain accessible (other commands return `ENODEV`).
 - `load-wcs` and `emergency-switch-bank` are refused while SCSI disks are attached.
 - Only `ioctl`s defined in `pm8011_uapi.h` are accepted; disk I/O pauses while a flash sector erase/write runs.
 
 ### Current Driver Limitations
 
-- With protocol v1.2 (`CAP_AEN`), firmware delivers `OP_ASYNC_EVENT` notifications on PHY changes (triggering rescan automatically); on pre-1.2 firmware (or manually), write `1` to `rescan_phys` after swapping a drive.
-- SAS expanders are not yet supported.
+- With protocol v1.2 (`CAP_AEN`), firmware delivers `OP_ASYNC_EVENT` notifications on PHY changes (triggering rescan automatically, including automatic `AEN` re-arm after `controller_reset` — verified on live P212); on pre-1.2 firmware (or manually), write `1` to `rescan_phys` after swapping a drive.
+- **Direct-attach 8-PHY only (no SAS expanders yet):** Drives behind SAS expanders — including the **P812** onboard expander and ProLiant expander backplanes paired with **P410i** — are not supported yet.
 - SATA drives must support LBA48 and DMA (legacy drives are skipped with a `dmesg` notice).
 - Hung drive commands escalate through SCSI EH (abort → PHY reset → controller reset); if controller reset fails, recover with `sg_reset -H /dev/sdX`, `echo 1 > controller_reset`, or PCI `unbind`/`bind`.
 - System suspend/resume is not supported (rebind the driver after resume).

@@ -33,7 +33,8 @@ jobs:
       - name: Check shell scripts
         run: |
           bash -n packaging/build-dkms.sh tools/scripts/build-release.sh tools/scripts/verify-disk.sh
-          shellcheck packaging/build-dkms.sh tools/scripts/build-release.sh tools/scripts/verify-disk.sh
+          sh -n packaging/initramfs-tools/hooks/pm8011-hba
+          shellcheck packaging/build-dkms.sh tools/scripts/build-release.sh tools/scripts/verify-disk.sh packaging/initramfs-tools/hooks/pm8011-hba
 
   firmware-mips:
     name: Bare-metal MIPS32r2 firmware & ELF check

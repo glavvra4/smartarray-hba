@@ -282,6 +282,13 @@ pub enum Error {
         /// Why the package is invalid.
         reason: String,
     },
+    /// The WCS microcode table does not match any known stock 6.64 SHA-256 digest.
+    UnknownWcs {
+        /// The ASIC revision of the table.
+        revision: AsicRevision,
+        /// The SHA-256 digest of the table.
+        sha256: [u8; 32],
+    },
     /// The input is not a supported EFI PE/COFF image.
     BadEfiImage {
         /// Why the image is refused.
@@ -369,6 +376,14 @@ impl fmt::Display for Error {
             Self::ErasedBank => write!(f, "bank is erased"),
             Self::BadFlashWcs { reason } => {
                 write!(f, "corrupted Flash WCS package @ {FLASH_WCS_OFFSET:#08x}: {reason}")
+            }
+            Self::UnknownWcs { revision, sha256 } => {
+                let rev = *revision as u8;
+                write!(f, "WCS rev {rev} has unknown SHA-256 ")?;
+                for byte in sha256 {
+                    write!(f, "{byte:02x}")?;
+                }
+                write!(f, " (not from firmware 6.64); pass --allow-unknown-wcs to embed at your own risk")
             }
             Self::BadEfiImage { reason } => write!(f, "invalid EFI PE image: {reason}"),
             Self::BadOptionRomInput { reason } => write!(f, "invalid Option ROM input: {reason}"),

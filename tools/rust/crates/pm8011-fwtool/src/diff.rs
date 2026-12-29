@@ -1,9 +1,11 @@
 //! The comparison of two images, or of the two banks of a dump, part by part.
 
 use pm8011_image::checksum::{ILA_REGION, crc32_bzip2};
-use pm8011_image::{BOOTBLOCK_SIZE, CpqLzhContainer, Error, sha256, verify_slot_crc};
+use pm8011_image::{
+    BOOTBLOCK_SIZE, CpqLzhContainer, Error, FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, sha256, verify_slot_crc,
+};
 
-use crate::inspect::hex;
+use crate::inspect::{self, hex};
 use crate::summary::{self, Summary};
 
 /// The lines about the parts.
@@ -57,6 +59,12 @@ pub(crate) fn compare(a: &Summary<'_, '_>, b: &Summary<'_, '_>) -> Result<String
     comparison.add("boot_cfg initstring", configs.map(summary::initstring), cfg_a.initstring == cfg_b.initstring);
     comparison.add("CLD", configs.map(summary::cld), cfg_a.cld == cfg_b.cld);
     comparison.add("Option ROM", sides.map(|side| data(side.option_rom)), a.option_rom == b.option_rom);
+    let wcs_slices = sides.map(|side| &side.bytes[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE]);
+    comparison.add(
+        &format!("Flash WCS ({FLASH_WCS_OFFSET:#08x})"),
+        sides.map(flash_wcs),
+        a.flash_wcs == b.flash_wcs && wcs_slices[0] == wcs_slices[1],
+    );
 
     let slots_a = a.layout.slots();
     let only_b = b.layout.slots().iter().filter(|slot| !slots_a.iter().any(|other| other.name == slot.name));
@@ -108,4 +116,8 @@ fn tail(side: &Summary<'_, '_>) -> String {
 
 fn data(bytes: &[u8]) -> String {
     format!("{} B, CRC-32 {:#010x}", bytes.len(), crc32_bzip2(bytes))
+}
+
+fn flash_wcs(side: &Summary<'_, '_>) -> String {
+    side.flash_wcs.map_or_else(|| "none".to_owned(), inspect::format_flash_wcs)
 }

@@ -61,16 +61,20 @@ iodepth=32
 offset=60%
 size=1G
 
+# At MIN_BYTES = 16 GiB (16384 MiB):
+#   [128k-qd32] 60% = 9830.40 MiB .. +1024 MiB = 10854.40 MiB
+#   [1m-qd1]    70% = 11468.80 MiB .. +1536 MiB = 13004.80 MiB
+#   [1m-qd32]   84% = 13762.56 MiB .. +1536 MiB = 15298.56 MiB (< 16384 MiB)
 [1m-qd1]
 rw=write
 bs=1M
 iodepth=1
-offset=72%
-size=2G
+offset=70%
+size=1536M
 
 [1m-qd32]
 rw=write
 bs=1M
 iodepth=32
 offset=84%
-size=2G
+size=1536M

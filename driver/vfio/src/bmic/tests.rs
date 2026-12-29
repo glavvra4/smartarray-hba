@@ -1,7 +1,13 @@
+use std::path::Path;
+use std::{env, fs, process};
+
 use pm8011_image::Error;
 
 use super::mock::{MockBmicDevice, image};
-use super::{Bank, BmicError, IlaPolicy, Opcode, detect_active_bank, dump_flash_8mib, flash_inactive_bank};
+use super::{
+    Bank, BmicError, ControllerInquiry, EmbeddedPolicy, IlaPolicy, Opcode, PciIds, detect_active_bank, dump_flash_8mib,
+    flash_inactive_bank, read_sg_pci_ids_in, verify_controller,
+};
 
 /// The reads before the first command that writes: one or two headers and the ILA in four parts.
 const READS_FROM_FIRST: usize = 6;
@@ -234,4 +240,70 @@ fn a_second_write_waits_for_the_restart_of_the_controller() {
     let expected = matches!(error, BmicError::RestartPending { running: Bank::First, selected: Bank::Second });
     assert!(expected, "{error}");
     assert!(device.writes().is_empty());
+}
+
+#[test]
+fn inquiry_failure_blocks_flashing_instead_of_silently_bypassing_guards() {
+    let mut device = MockBmicDevice::new(Bank::First);
+    device.inquiry_fails = true;
+    let err = verify_controller(&mut device, EmbeddedPolicy::Refuse).unwrap_err();
+    assert!(matches!(err, BmicError::Inquiry(_)), "{err}");
+    assert!(device.commands.is_empty());
+}
+
+#[test]
+fn pci_ids_block_non_pm8011_and_embedded_subsystems_without_allow_embedded() {
+    // Foreign PCI vendor/device is refused even if --allow-embedded is passed.
+    let mut foreign = MockBmicDevice::new(Bank::First);
+    foreign.pci_ids = Some(PciIds { vendor: 0x1000, device: 0x0072, subsys_vendor: 0x103c, subsys_device: 0x3241 });
+    let err = verify_controller(&mut foreign, EmbeddedPolicy::Allow).unwrap_err();
+    assert!(matches!(err, BmicError::WrongPciDevice { vendor: 0x1000, device: 0x0072 }), "{err}");
+
+    // Sysfs lookup error is never silently skipped.
+    let mut broken_sysfs = MockBmicDevice::new(Bank::First);
+    broken_sysfs.pci_lookup_fails = true;
+    let err = verify_controller(&mut broken_sysfs, EmbeddedPolicy::Refuse).unwrap_err();
+    assert!(matches!(err, BmicError::PciLookup(_)), "{err}");
+
+    // P410i subsystem ID (103c:3245) blocks flashing without --allow-embedded even if INQUIRY claims generic Smart Array.
+    for (subsys, expected_name) in [(0x3245_u16, "P410i"), (0x324a_u16, "P712m"), (0x324b_u16, "P711m")] {
+        let mut embedded = MockBmicDevice::new(Bank::First);
+        embedded.pci_ids =
+            Some(PciIds { vendor: 0x103c, device: 0x323a, subsys_vendor: 0x103c, subsys_device: subsys });
+        embedded.inquiry = Some(ControllerInquiry { vendor: "HP".to_owned(), product: "SMART ARRAY".to_owned() });
+        let err = verify_controller(&mut embedded, EmbeddedPolicy::Refuse).unwrap_err();
+        assert!(
+            matches!(&err, BmicError::EmbeddedController { product } if product.contains(expected_name)),
+            "{subsys:#06x}: {err}"
+        );
+        verify_controller(&mut embedded, EmbeddedPolicy::Allow).unwrap();
+    }
+
+    // Discrete P212 passes without --allow-embedded.
+    let mut p212 = MockBmicDevice::new(Bank::First);
+    p212.pci_ids = Some(PciIds { vendor: 0x103c, device: 0x323a, subsys_vendor: 0x103c, subsys_device: 0x3241 });
+    p212.inquiry = Some(ControllerInquiry { vendor: "HP".to_owned(), product: "P212".to_owned() });
+    verify_controller(&mut p212, EmbeddedPolicy::Refuse).unwrap();
+}
+
+#[test]
+fn sysfs_sg_pci_parent_lookup_reads_vendor_device_and_subsystem_ids() {
+    let root = env::temp_dir().join(format!("pm8011-vfio-sg-sysfs-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let pci_dir = root.join("devices/pci0000:00/0000:02:00.0");
+    let scsi_dir = pci_dir.join("host0/target0:0:0/0:0:0:0");
+    let sg_class = root.join("class/scsi_generic/sg3");
+    fs::create_dir_all(&scsi_dir).unwrap();
+    fs::create_dir_all(&sg_class).unwrap();
+    fs::write(pci_dir.join("vendor"), "0x103c\n").unwrap();
+    fs::write(pci_dir.join("device"), "0x323a\n").unwrap();
+    fs::write(pci_dir.join("subsystem_vendor"), "0x103c\n").unwrap();
+    fs::write(pci_dir.join("subsystem_device"), "0x3245\n").unwrap();
+    std::os::unix::fs::symlink(&scsi_dir, sg_class.join("device")).unwrap();
+
+    let ids = read_sg_pci_ids_in(&root, Path::new("/dev/sg3")).unwrap();
+    assert_eq!(ids, PciIds { vendor: 0x103c, device: 0x323a, subsys_vendor: 0x103c, subsys_device: 0x3245 });
+    assert!(read_sg_pci_ids_in(&root, Path::new("/dev/null")).is_err());
+
+    let _ = fs::remove_dir_all(&root);
 }

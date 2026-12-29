@@ -5,10 +5,11 @@
 
 use crate::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use crate::image::{ERASED, OPTION_ROM};
+use crate::wcs::{verify_known_flash_wcs, verify_known_wcs_set};
 use crate::{
-    BOOTBLOCK_SIZE, ContainerName, CpqLzhContainer, Error, FLASH_WCS_MAGIC, FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE,
-    FirmwareImage, FlashWcsInfo, IMAGE_SIZE, IlaCore, OPTION_ROM_MAX_SIZE, SlotLayout, build_mips_park_elf,
-    encode_flash_wcs, parse_standalone_chain, update_slot_crc, validate_ila_elf, verify_checksums,
+    BOOTBLOCK_SIZE, ContainerName, CpqLzhContainer, Error, FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FirmwareImage,
+    FlashWcsInfo, IMAGE_SIZE, IlaCore, OPTION_ROM_MAX_SIZE, SlotLayout, build_mips_park_elf, encode_flash_wcs,
+    parse_standalone_chain, update_slot_crc, validate_ila_elf, verify_checksums,
 };
 
 /// Where the parked program of AAP2 runs: the start of the DDR2 of the stock AAP2.
@@ -53,8 +54,11 @@ pub struct ReplacedContainer {
 /// Options controlling extra payload injection when building an HBA flash image.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HbaBuildOptions<'a> {
-    /// Extract the card's WCS tables from `base_image`'s `aap2.mem` and embed them at `0x300000`.
+    /// Extract the card's WCS tables from `base_image`'s `aap2.mem` (or reuse an existing valid `PM8011WC` package
+    /// when `base_image` is already an HBA image) and embed them at `0x300000`.
     pub embed_wcs: bool,
+    /// Allow embedding WCS tables whose SHA-256 does not match the known 6.64 digests (`KNOWN_WCS`).
+    pub allow_unknown_wcs: bool,
     /// Optional standalone Option ROM chain to install into `0x340000..0x37ff00`.
     pub option_rom: Option<&'a [u8]>,
 }
@@ -183,15 +187,35 @@ pub fn build_hba_image_with_options(
 
     let wcs_pkg = if options.embed_wcs {
         let base_parsed = FirmwareImage::parse(base_image)?;
-        let region = &base_image[FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE];
+        let region: [u8; FLASH_WCS_PACKAGE_SIZE] = base_image
+            [FLASH_WCS_OFFSET..FLASH_WCS_OFFSET + FLASH_WCS_PACKAGE_SIZE]
+            .try_into()
+            .map_err(|_| Error::ImageSize { actual: base_image.len() })?;
         let is_erased = region.iter().all(|byte| *byte == ERASED);
-        let is_existing_pkg = region.starts_with(&FLASH_WCS_MAGIC);
-        if !is_erased && !is_existing_pkg {
+        let existing_info = base_parsed.flash_wcs;
+        if !is_erased && existing_info.is_none() {
             return Err(Error::BadFlashWcs {
                 reason: "region 0x300000..0x30101f in base image is not erased (not 0xff)".to_owned(),
             });
         }
-        Some(encode_flash_wcs(&base_parsed.extract_wcs()?))
+        let pkg = match base_parsed.extract_wcs() {
+            Ok(wcs) => {
+                if !options.allow_unknown_wcs {
+                    verify_known_wcs_set(&wcs)?;
+                }
+                encode_flash_wcs(&wcs)
+            }
+            Err(extract_err) => {
+                let Some(info) = existing_info else {
+                    return Err(extract_err);
+                };
+                if !options.allow_unknown_wcs {
+                    verify_known_flash_wcs(&region, info)?;
+                }
+                region
+            }
+        };
+        Some(pkg)
     } else {
         None
     };
