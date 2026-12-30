@@ -171,6 +171,8 @@ impl Bdma {
         mips::sync();
         bdma.control.write(0);
         mips::sync();
+        // Bit 0 of `spc.setup_028` has no part in it: AAP1 keeps that one in the memory of its driver (`aap1.mem`
+        // `0x9c615bf4..0x9c615cd0`).
         bdma.control.modify(|control| (control & !BDMA_CONTROL_MODE_MASK) | BDMA_CONTROL_MODE);
         mips::sync();
 

@@ -14,14 +14,23 @@ const FIRST_INDEX: u16 = MAX_PHYS as u16;
 const VALID: u32 = 1 << 31;
 /// The bit of the first word for a SAS device.
 const SAS: u32 = 1 << 30;
+/// Bit 29 of the first word, always set by the stock firmware (`aap2.mem` `0x80342dc4`).
+const ACTIVE: u32 = 1 << 29;
 /// The bit of the word [`ItctEntry::QUEUE_WORD`] that the stock firmware sets while it recovers from an error of NCQ.
 pub const RECOVERY: u32 = 1 << 31;
+/// Bits 15:0 of the second word on a board whose `boot_cfg` does not set them (`aap2.mem` `0x80341840`).
+pub const DEFAULT_WORD1_LO: u16 = 0x000a;
 
 /// The number of an entry in bits 13:0 and its generation in bits 15:14.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItctTag(u16);
 
 impl ItctTag {
+    /// Returns the tag that an event names.
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
     /// Returns the value for a frame.
     pub const fn raw(self) -> u16 {
         self.0
@@ -36,9 +45,9 @@ impl ItctTag {
 /// What an entry describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItctDevice {
-    /// A SATA device.
-    Sata,
-    /// A SAS device with its address.
+    /// A SATA/STP device: 0 for direct-attach SATA, or the 64-bit attached SAS address for STP behind an expander.
+    Sata(u64),
+    /// A SAS device or expander with its 64-bit SAS address.
     Sas(u64),
 }
 
@@ -55,15 +64,15 @@ impl ItctEntry {
     /// The number of the word with the active tags of NCQ. The sequencer owns it while the device has commands.
     pub const QUEUE_WORD: usize = 4;
 
-    /// Returns the entry of a new device.
-    pub const fn new(device: ItctDevice, rate: LinkRate, tag: ItctTag) -> Self {
+    /// Returns the entry of a new device. `word1_lo` is [`super::SasBootConfig::itct_word1_lo`] of the board.
+    pub const fn new(device: ItctDevice, rate: LinkRate, tag: ItctTag, word1_lo: u16) -> Self {
         let (kind, address) = match device {
-            ItctDevice::Sata => (0, 0),
+            ItctDevice::Sata(address) => (0, address),
             ItctDevice::Sas(address) => (SAS, address),
         };
         let mut words = [0; 24];
-        words[0] = VALID | kind | ((rate as u32) << 24) | 0xffff;
-        words[1] = ((tag.0 as u32 >> 14) << 30) | 0xa;
+        words[0] = VALID | kind | ACTIVE | ((rate as u32) << 24) | 0xffff;
+        words[1] = ((tag.0 as u32 >> 14) << 30) | word1_lo as u32;
         words[2] = address as u32;
         words[3] = (address >> 32) as u32;
         Self { words }
@@ -125,11 +134,14 @@ mod tests {
 
     #[test]
     fn an_entry_has_the_kind_the_rate_the_generation_and_the_address() {
-        let sata = ItctEntry::new(ItctDevice::Sata, LinkRate::Gen3, ItctTag(0x0008));
-        assert_eq!(sata.words()[..4], [0x8a00_ffff, 0x0000_000a, 0, 0]);
-        let sas = ItctEntry::new(ItctDevice::Sas(0x5000_c500_1234_5678), LinkRate::Gen1, ItctTag(0xc009));
-        assert_eq!(sas.words()[..4], [0xc800_ffff, 0xc000_000a, 0x1234_5678, 0x5000_c500]);
-        assert_eq!((sata.is_sata(), sas.is_sata()), (true, false));
+        let sata = ItctEntry::new(ItctDevice::Sata(0), LinkRate::Gen3, ItctTag(0x0008), 0x000a);
+        assert_eq!(sata.words()[..4], [0xaa00_ffff, 0x0000_000a, 0, 0]);
+        let stp = ItctEntry::new(ItctDevice::Sata(0x5001_4380_1122_3344), LinkRate::Gen2, ItctTag(0x400a), 0x0014);
+        assert_eq!(stp.words()[..4], [0xa900_ffff, 0x4000_0014, 0x1122_3344, 0x5001_4380]);
+        // All 16 bits of the board are taken, and none of them gets into the generation.
+        let sas = ItctEntry::new(ItctDevice::Sas(0x5000_c500_1234_5678), LinkRate::Gen1, ItctTag(0xc009), 0xffff);
+        assert_eq!(sas.words()[..4], [0xe800_ffff, 0xc000_ffff, 0x1234_5678, 0x5000_c500]);
+        assert_eq!((sata.is_sata(), stp.is_sata(), sas.is_sata()), (true, true, false));
         assert_eq!((&sata.words()[4..], &sas.words()[4..]), (&[0; 20][..], &[0; 20][..]));
     }
 

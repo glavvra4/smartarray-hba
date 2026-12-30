@@ -5,6 +5,8 @@
 
 /// A field with a little-endian representation of a fixed length.
 pub(crate) trait Wire {
+    /// All-zero value of this field.
+    const ZERO: Self;
     /// Writes the field to `out`, which has exactly the size of the field.
     fn put(&self, out: &mut [u8]);
     /// Reads the field from `raw`, which has exactly the size of the field.
@@ -15,10 +17,14 @@ macro_rules! wire_int {
     ($($ty:ty),*) => {
         $(
             impl Wire for $ty {
+                const ZERO: Self = 0;
+
+                #[inline(always)]
                 fn put(&self, out: &mut [u8]) {
                     out.copy_from_slice(&self.to_le_bytes());
                 }
 
+                #[inline(always)]
                 fn get(raw: &[u8]) -> Self {
                     let mut bytes = [0; size_of::<$ty>()];
                     bytes.copy_from_slice(raw);
@@ -32,10 +38,14 @@ macro_rules! wire_int {
 wire_int!(u8, u16, u32, u64);
 
 impl<const N: usize> Wire for [u8; N] {
+    const ZERO: Self = [0; N];
+
+    #[inline(always)]
     fn put(&self, out: &mut [u8]) {
         out.copy_from_slice(self);
     }
 
+    #[inline(always)]
     fn get(raw: &[u8]) -> Self {
         let mut bytes = [0; N];
         bytes.copy_from_slice(raw);
@@ -71,20 +81,20 @@ macro_rules! wire_struct {
             pub const SIZE: usize = $size;
 
             /// Returns the structure with every byte zero.
-            pub fn zeroed() -> Self {
-                Self::from_bytes(&[0; $size])
+            pub const fn zeroed() -> Self {
+                Self { $($field: <$ty as $crate::wire::Wire>::ZERO,)* }
             }
 
             /// Returns the bytes of the structure as they lie in shared memory.
             pub fn to_bytes(&self) -> [u8; $size] {
                 let mut out = [0; $size];
-                $($crate::wire::Wire::put(&self.$field, &mut out[$offset..][..size_of::<$ty>()]);)*
+                $($crate::wire::Wire::put(&self.$field, &mut out[$offset..$offset + size_of::<$ty>()]);)*
                 out
             }
 
             /// Reads the structure from its bytes in shared memory. The values are not checked.
             pub fn from_bytes(raw: &[u8; $size]) -> Self {
-                Self { $($field: $crate::wire::Wire::get(&raw[$offset..][..size_of::<$ty>()]),)* }
+                Self { $($field: $crate::wire::Wire::get(&raw[$offset..$offset + size_of::<$ty>()]),)* }
             }
         }
     };

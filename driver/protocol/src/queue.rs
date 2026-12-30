@@ -30,6 +30,10 @@ pub enum Opcode {
     PhyInfo = 0x0010,
     /// Enables, disables or resets a PHY (stage 3).
     PhyControl = 0x0011,
+    /// Reports all direct and expander-attached targets known to the firmware (protocol 1.3).
+    TargetList = 0x0012,
+    /// Resets one target by ITCT handle without resetting the expander uplink PHY (protocol 1.3).
+    TargetReset = 0x0013,
     /// Sends a Register H2D FIS to a SATA device (stage 3).
     StpExec = 0x0020,
     /// Sends a CDB to a SAS device (stage 3).
@@ -59,6 +63,8 @@ impl Opcode {
             0x0005 => Some(Self::AsyncEvent),
             0x0010 => Some(Self::PhyInfo),
             0x0011 => Some(Self::PhyControl),
+            0x0012 => Some(Self::TargetList),
+            0x0013 => Some(Self::TargetReset),
             0x0020 => Some(Self::StpExec),
             0x0021 => Some(Self::SspExec),
             0x0022 => Some(Self::SspTmf),
@@ -584,8 +590,8 @@ mod tests {
     #[test]
     fn each_code_of_a_command_is_known_and_no_other() {
         let known = (0..=u16::MAX).filter(|raw| Opcode::from_raw(*raw).is_some_and(|opcode| opcode as u16 == *raw));
-        assert!(known.eq([1, 2, 3, 4, 5, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0x33]));
-        assert_eq!((0..=u16::MAX).filter(|raw| Opcode::from_raw(*raw).is_some()).count(), 15);
+        assert!(known.eq([1, 2, 3, 4, 5, 0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x30, 0x31, 0x32, 0x33]));
+        assert_eq!((0..=u16::MAX).filter(|raw| Opcode::from_raw(*raw).is_some()).count(), 17);
     }
 
     #[test]

@@ -106,12 +106,12 @@ impl RingDescriptor {
     }
 }
 
-/// Returns whether words from an offset in the GSM are memory: the SRAM or the table of the IOST.
+/// Returns whether words from an offset in the GSM are in the low SRAM, the only part that is accessed through kseg1.
+///
+/// The table of the IOST is not: it is reached through [`addr::GSM_IOST_CACHED`].
 pub const fn is_memory(offset: u32, words: usize) -> bool {
     let end = offset as u64 + 4 * words as u64;
-    let is_sram = end <= addr::GSM_SIZE as u64;
-    let is_iost = offset >= addr::GSM_IOST && end <= (addr::GSM_IOST + addr::GSM_IOST_SIZE) as u64;
-    offset.is_multiple_of(4) && (is_sram || is_iost)
+    offset.is_multiple_of(4) && offset < addr::GSM_SIZE && end <= addr::GSM_SIZE as u64
 }
 
 #[cfg(test)]
@@ -159,14 +159,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_sram_and_the_iost_are_memory() {
+    fn only_the_low_sram_is_memory() {
         for (offset, words, is_right) in [
             (0, 0x4_0000, true),
             (0xf_fffc, 1, true),
             (0xf_fffc, 2, false),
-            (0x24_0000, 0x4000, true),
-            (0x24_0000, 0x4001, false),
-            (0x23_fffc, 2, false),
+            (0x10_0000, 0, false),
+            (0x24_0000, 1, false),
+            (0x24_0000, 0x4000, false),
             (0x1001, 1, false),
         ] {
             assert_eq!(is_memory(offset, words), is_right, "{offset:#x}, {words:#x}");

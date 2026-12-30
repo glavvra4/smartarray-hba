@@ -66,18 +66,11 @@ impl PlanError {
     /// Appends the text of the error to a line.
     pub fn describe(&self, line: &mut LineBuf) {
         match *self {
-            Self::NoBootCfg => line.put_str("no boot_cfg in the flash"),
-            Self::Depth(queue) => line.put_str("the queue 0x").put_hex_u8(queue).put_str(" has a wrong depth"),
-            Self::Capacity(cells) => {
-                line.put_str("the queues need 0x").put_hex(cells).put_str(" cells, there are 0x");
-                line.put_hex(u32::from(RING_CELLS))
-            }
-            Self::Elements(end) => {
-                line.put_str("the SAS elements end at 0x").put_hex(end).put_str(", above 0x").put_hex(SAS_ELEMENTS_END)
-            }
-            Self::Misaligned(offset) => {
-                line.put_str("the SAS buffers at 0x").put_hex(offset).put_str(" are not aligned")
-            }
+            Self::NoBootCfg => line.put_str("no boot_cfg"),
+            Self::Depth(queue) => line.put_hex_field("bad depth q=0x", u32::from(queue)),
+            Self::Capacity(cells) => line.put_hex_field("cells 0x", cells),
+            Self::Elements(end) => line.put_hex_field("elem end 0x", end),
+            Self::Misaligned(offset) => line.put_hex_field("unaligned 0x", offset),
         };
     }
 }

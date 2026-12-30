@@ -43,6 +43,8 @@ impl Capabilities {
     pub const EMERGENCY_BANK_SWITCH: Self = Self(1 << 10);
     /// The command `ASYNC_EVENT`, which reports what happens at the PHYs.
     pub const AEN: Self = Self(1 << 11);
+    /// Wide ports, built-in SAS expander discovery, `TARGET_LIST`, and `TARGET_RESET`.
+    pub const EXPANDER: Self = Self(1 << 12);
 
     /// Returns the capabilities of the field.
     pub const fn from_raw(raw: u64) -> Self {

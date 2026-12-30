@@ -1,19 +1,21 @@
 //! The table of the commands (IOST): the format of its entries and the commands that are in work.
 //!
 //! Source: `re/registers/pm8011-sas-phy.md`, 7.3. An entry takes 64 bytes, of which the hardware reads the first 32.
-//! The stock firmware keeps its own state in the other half; here it is an [`ActiveCommand`] in the DDR2, because the
-//! table is uncached memory.
+//! The stock firmware keeps its own state in the other half; here it is an [`ActiveCommand`] in the DDR2 and the other
+//! half stays 0. The table itself is in the high GSM and is reached through kseg0: whoever accesses an entry keeps the
+//! data cache in step with the hardware.
 
-use pm8011_pac::sas::PhyId;
+use pm8011_pac::addr::GSM_IOST_COUNT;
+use pm8011_pac::sas::PortId;
 use pm8011_proto::sas::TmfFunction;
 
 use super::itct::ItctTag;
 use crate::transport::CommandId;
 
 /// The number of entries.
-pub const IOST_COUNT: usize = 1024;
-/// The distance between two entries in bytes.
-pub const IOST_STRIDE: u32 = 0x40;
+pub const IOST_COUNT: usize = GSM_IOST_COUNT;
+/// The first entry that is given out: the stock firmware never uses the entry 0 (`aap2.mem` `0x80342530..0x803425b4`).
+const FIRST_INDEX: u16 = 1;
 /// The number of the word where the hardware counts the bytes it has transferred.
 pub const TRANSFERRED_WORD: usize = 3;
 /// The number of the word that names the memory of the data in the bits [`SPACE_MASK`].
@@ -132,7 +134,7 @@ impl IostEntry {
             IostKind::Ssp => 0xc00c_0000 | SSP_ALWAYS,
             IostKind::Stp => 0xc004_0000,
             IostKind::StpWithFis => 0xc004_0000 | RETURN_FIS,
-            IostKind::Management => 0xc010_0000,
+            IostKind::Management => 0xc000_0000,
         };
         let (flags, length, place) = match data {
             Data::None => (NO_DATA, 0, Place::Ddr(0)),
@@ -195,7 +197,17 @@ pub enum CommandKind {
         managed: Option<IostTag>,
     },
     /// `SMP_EXEC`.
-    Smp,
+    Smp {
+        /// Whether the request body was transferred via DDR (indirect SMP).
+        is_indirect: bool,
+    },
+    /// Internal SMP request issued by the built-in expander discovery state machine.
+    DiscoverySmp,
+    /// `SMP PHY CONTROL` issued for `TARGET_RESET` on an expander-attached target.
+    ResetSmp {
+        /// The target being reset.
+        target: ItctTag,
+    },
     /// The firmware reads the log of the errors of NCQ.
     ReadLog,
 }
@@ -205,8 +217,10 @@ pub enum CommandKind {
 pub struct ActiveCommand {
     /// The command of the host, `None` for one of the firmware itself.
     pub id: Option<CommandId>,
-    /// The PHY of the device.
-    pub phy: PhyId,
+    /// The hardware port (`0..7`) the frame was sent on.
+    pub port_id: PortId,
+    /// The ITCT tag of the target this command addresses.
+    pub itct: ItctTag,
     /// What it is.
     pub kind: CommandKind,
     /// The length of the data.
@@ -217,19 +231,55 @@ pub struct ActiveCommand {
     pub list: Option<u16>,
     /// When the time of the command is over, `None` without a limit.
     pub deadline_ms: Option<u64>,
+    /// The first word of the last event that did not end the command (`EventKind::Ignored`), 0 if none.
+    pub last_ignored_head: u32,
+    /// The status of that event, 0 if none.
+    pub last_ignored_status: u32,
+    /// The length of the frame of that event, 0 if none.
+    pub last_ignored_frame_len: u16,
+    /// How many such events there were; the count stops at its maximum.
+    pub ignored_count: u16,
 }
 
 impl ActiveCommand {
+    /// Returns a command of the firmware itself without data, without an answer and without a limit of time.
+    pub const fn new(port_id: PortId, itct: ItctTag, kind: CommandKind) -> Self {
+        Self {
+            id: None,
+            port_id,
+            itct,
+            kind,
+            data_len: 0,
+            answer: AnswerBuffer { address: 0, length: 0 },
+            list: None,
+            deadline_ms: None,
+            last_ignored_head: 0,
+            last_ignored_status: 0,
+            last_ignored_frame_len: 0,
+            ignored_count: 0,
+        }
+    }
+
     /// Returns whether the time of the command is over.
     pub fn is_expired(&self, now_ms: u64) -> bool {
         self.deadline_ms.is_some_and(|deadline| deadline <= now_ms)
+    }
+
+    /// Returns whether this command expects an SMP response frame.
+    pub const fn is_smp(&self) -> bool {
+        matches!(self.kind, CommandKind::Smp { .. } | CommandKind::DiscoverySmp | CommandKind::ResetSmp { .. })
     }
 
     /// Returns the tag of a queued command.
     pub const fn ncq_tag(&self) -> Option<u8> {
         match self.kind {
             CommandKind::Stp { ncq_tag, .. } => ncq_tag,
-            CommandKind::Ssp { .. } | CommandKind::Tmf { .. } | CommandKind::Smp | CommandKind::ReadLog => None,
+            CommandKind::Ssp { .. }
+            | CommandKind::Tmf { .. }
+            | CommandKind::Smp { .. }
+            | CommandKind::DiscoverySmp
+            | CommandKind::ResetSmp { .. }
+            | CommandKind::ReadLog => None,
         }
     }
 
@@ -259,6 +309,13 @@ impl CommandSlot {
         }
     }
 
+    const fn as_mut(&mut self) -> Option<&mut ActiveCommand> {
+        match self {
+            Self::Empty => None,
+            Self::Active(command) => Some(command),
+        }
+    }
+
     fn take(&mut self) -> Option<ActiveCommand> {
         match core::mem::replace(self, Self::Empty) {
             Self::Empty => None,
@@ -271,6 +328,7 @@ impl CommandSlot {
 pub struct IostPool {
     commands: [CommandSlot; IOST_COUNT],
     generations: [u8; IOST_COUNT],
+    /// Where the search for a free entry starts; 0 stands for [`FIRST_INDEX`], so that an empty pool is all zeros.
     next: u16,
 }
 
@@ -283,11 +341,12 @@ impl IostPool {
     /// Takes a free entry for a command, `None` when there is none. The hardware may still have the old contents of the
     /// entry: its copy has to be flushed first.
     pub fn allocate(&mut self, command: ActiveCommand) -> Option<IostTag> {
-        let last = IOST_COUNT as u16;
+        let end = IOST_COUNT as u16;
+        let start = self.next.max(FIRST_INDEX);
         let index =
-            (self.next..last).chain(0..self.next).find(|index| self.commands[usize::from(*index)].is_empty())?;
+            (start..end).chain(FIRST_INDEX..start).find(|index| self.commands[usize::from(*index)].is_empty())?;
         self.commands[usize::from(index)] = CommandSlot::Active(command);
-        self.next = (index + 1) % last;
+        self.next = (index + 1) % end;
         Some(self.tag(index))
     }
 
@@ -295,6 +354,15 @@ impl IostPool {
     pub fn get(&self, tag: IostTag) -> Option<&ActiveCommand> {
         let command = self.commands.get(usize::from(tag.index()))?.as_ref()?;
         (self.tag(tag.index()) == tag).then_some(command)
+    }
+
+    /// Returns a mutable reference to the command of a tag, `None` for one that is over.
+    pub fn get_mut(&mut self, tag: IostTag) -> Option<&mut ActiveCommand> {
+        let expected = self.tag(tag.index());
+        if expected != tag {
+            return None;
+        }
+        self.commands.get_mut(usize::from(tag.index()))?.as_mut()
     }
 
     /// Returns the command of the entry with a number, if there is one.
@@ -329,23 +397,14 @@ impl Default for IostPool {
 
 #[cfg(test)]
 mod tests {
-    use pm8011_pac::sas::PhyId;
+    use pm8011_pac::sas::PortId;
 
-    use super::{
-        Access, ActiveCommand, AnswerBuffer, CommandKind, Data, IostEntry, IostKind, IostPool, IostTag, Place,
-    };
-    use crate::sas::itct::ItctPool;
+    use super::{Access, ActiveCommand, CommandKind, Data, IostEntry, IostKind, IostPool, IostTag, Place};
+    use crate::sas::itct::{ItctPool, ItctTag};
 
     fn command(data_len: u32) -> ActiveCommand {
-        ActiveCommand {
-            id: None,
-            phy: PhyId::ALL[0],
-            kind: CommandKind::ReadLog,
-            data_len,
-            answer: AnswerBuffer { address: 0, length: 0 },
-            list: None,
-            deadline_ms: Some(10),
-        }
+        let command = ActiveCommand::new(PortId::ALL[0], ItctTag::from_raw(8), CommandKind::ReadLog);
+        ActiveCommand { data_len, deadline_ms: Some(10), ..command }
     }
 
     #[test]
@@ -354,14 +413,16 @@ mod tests {
         let tag = IostTag(0x8003);
         let read = |place| Data::Transfer { access: Access::Read, length: 0x1200, place };
         let write = Data::Transfer { access: Access::Write, length: 512, place: Place::Host(0x1_2345_6789) };
+        let smp_ddr = Data::Transfer { access: Access::Write, length: 120, place: Place::Ddr(0x001a_0000) };
         type Case = (IostKind, Data, [u32; 8]);
-        let cases: [Case; 6] = [
+        let cases: [Case; 7] = [
             (IostKind::Ssp, read(Place::HostList(5)), [0xf00c_0000, 0x0008_0109, 0x1200, 0, 0, 5, 0, 0]),
             (IostKind::Ssp, Data::None, [0xd01c_0000, 0x0008_0008, 0, 0, 0, 0, 0, 0]),
             (IostKind::Stp, write, [0xc004_0000, 0x0008_0009, 512, 0, 0x2345_6789, 1, 0, 0]),
             (IostKind::Stp, read(Place::Ddr(0x18_0000)), [0xe004_0000, 0x0008_0008, 0x1200, 0, 0x18_0000, 0, 0, 0]),
             (IostKind::StpWithFis, Data::None, [0xc034_0000, 0x0008_0008, 0, 0, 0, 0, 0, 0]),
             (IostKind::Management, Data::None, [0xc010_0000, 0x0008_0008, 0, 0, 0, 0, 0, 0]),
+            (IostKind::Management, smp_ddr, [0xc000_0000, 0x0008_0008, 120, 0, 0x001a_0000, 0, 0, 0]),
         ];
         for (kind, data, words) in cases {
             assert_eq!(IostEntry::new(kind, itct, tag, data).words(), &words, "{kind:?}, {data:?}");
@@ -375,21 +436,23 @@ mod tests {
         assert_eq!(pool.free(first), Some(command(1)));
         assert_eq!(pool.get(first), None);
         assert_eq!(pool.free(first), None);
-        for _ in 1..1024 {
+        // The numbers go round past the entry 0, which the hardware must never see.
+        for index in 2..1024 {
             let tag = pool.allocate(command(2)).unwrap();
+            assert_eq!(tag.raw(), index);
             pool.free(tag);
         }
         let second = pool.allocate(command(3)).unwrap();
-        assert_eq!((first.raw(), second.raw()), (0x0000, 0x4000));
+        assert_eq!((first.raw(), second.raw()), (0x0001, 0x4001));
         assert_eq!((pool.get(first), pool.get(second)), (None, Some(&command(3))));
     }
 
     #[test]
     fn a_full_pool_takes_no_command() {
         let mut pool = IostPool::new();
-        assert!((0..1024).all(|index| pool.allocate(command(index)).is_some()));
+        assert!((1..1024).all(|index| pool.allocate(command(index)).is_some()));
         assert_eq!(pool.allocate(command(0)), None);
-        assert_eq!(pool.iter().count(), 1024);
+        assert_eq!((pool.iter().count(), pool.at(0)), (1023, None));
     }
 
     #[test]

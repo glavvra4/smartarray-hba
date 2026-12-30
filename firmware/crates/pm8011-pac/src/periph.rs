@@ -155,6 +155,27 @@ pub fn gsm_range(offset: u32, words: usize) -> Option<&'static [ReadWrite<u32>]>
     gsm::is_memory(offset, words).then(|| unsafe { slice::from_raw_parts(start, words) })
 }
 
+/// Returns the cached address of an entry of the IOST, or `None` for a number above the table.
+pub const fn iost_entry_addr(index: u16) -> Option<u32> {
+    if (index as usize) < addr::GSM_IOST_COUNT {
+        Some(addr::GSM_IOST_CACHED + index as u32 * addr::GSM_IOST_STRIDE)
+    } else {
+        None
+    }
+}
+
+/// Returns the words of an entry of the IOST, or `None` for a number above the table.
+///
+/// The table is in the bank 2 of the high GSM and is accessed through kseg0, unlike every other block here. The caller
+/// keeps the data cache in step with the hardware: it writes the lines back after a write and drops them before a
+/// read. The address of the lines is [`iost_entry_addr`].
+pub fn iost_entry(index: u16) -> Option<&'static [ReadWrite<u32>; (addr::GSM_IOST_STRIDE / 4) as usize]> {
+    let address = iost_entry_addr(index)?;
+    // SAFETY: the address is that of a whole entry in the table. kseg0 needs no translation, the entry is aligned to
+    // 64 bytes and never goes away, and its words are cells, so aliases are allowed.
+    Some(unsafe { &*(address as usize as *const [ReadWrite<u32>; (addr::GSM_IOST_STRIDE / 4) as usize]) })
+}
+
 /// Returns the configuration of the queue controller.
 pub fn gsm_config() -> &'static gsm::ConfigRegisters {
     // SAFETY: the address belongs to the type.
@@ -201,4 +222,18 @@ pub fn serdes(phy: PhyId) -> &'static sas::SerdesRegisters {
 pub fn sas_phy(phy: PhyId) -> &'static sas::PhyRegisters {
     // SAFETY: the address belongs to the type.
     unsafe { block(phy.address()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::iost_entry_addr;
+
+    #[test]
+    fn an_entry_of_the_iost_is_cached_and_in_the_table() {
+        for (index, address) in
+            [(0, Some(0x9c64_0000)), (1, Some(0x9c64_0040)), (1023, Some(0x9c64_ffc0)), (1024, None), (u16::MAX, None)]
+        {
+            assert_eq!(iost_entry_addr(index), address, "{index}");
+        }
+    }
 }

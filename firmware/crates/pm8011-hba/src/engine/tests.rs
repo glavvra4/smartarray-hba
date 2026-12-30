@@ -286,6 +286,11 @@ impl<T: Transport> Rig<T> {
 
     /// Prepares empty rings and commits a valid configuration.
     fn configure(&mut self) {
+        self.configure_with(|_| {});
+    }
+
+    /// Prepares empty rings and commits a valid configuration with a change.
+    fn configure_with(&mut self, change: impl FnOnce(&mut CfgTable)) {
         let depth = QueueDepth::new(DEPTH).unwrap();
         for queue in 0..2 {
             self.bus().bytes(cq_addr(queue), usize::from(DEPTH) * Cqe::SIZE).fill(0);
@@ -293,7 +298,7 @@ impl<T: Transport> Rig<T> {
             self.sq[usize::from(queue)] = RingState::new(depth);
             self.cq[usize::from(queue)] = CqCursor::new(depth);
         }
-        self.commit(|_| {});
+        self.commit(change);
     }
 
     /// Writes a valid descriptor of a queue pair with a change.
@@ -419,7 +424,7 @@ fn the_start_publishes_the_table_and_forgets_what_was_rung_before() {
     #[rustfmt::skip]
     let head = [
         b'P', b'M', b'8', b'0', b'1', b'1', b'H', 0, // signature
-        1, 0, 2, 0, 3, 0, 2, 1, // protocol 1.2, firmware 1.2.3
+        1, 0, 3, 0, 3, 0, 2, 1, // protocol 1.3, firmware 1.2.3
         2, 0, 0, 0, 0, 0, 0, 0, // revision of the chip
         0x86, 2, 0, 0, 0, 0, 0, 0, // MSIX, ECHO_DMA, LOG_RING and FLASH_OPS
         4, 0, 0, 1, 64, 0, 8, 0, // queues, depth, list, PHYs
@@ -459,7 +464,7 @@ fn a_wrong_table_leaves_the_controller_ready_with_the_code_of_the_error() {
     type Case = (fn(&mut CfgTable), u32);
     let cases: [Case; 12] = [
         (|table| table.host_proto_major = 2, 1),
-        (|table| table.host_proto_minor = 3, 1),
+        (|table| table.host_proto_minor = 4, 1),
         (|table| table.host_features = 3, 2),
         (|table| table.host_features = 4, 2),
         (|table| table.num_queues = 0, 3),
@@ -658,7 +663,7 @@ fn identify_writes_the_data_of_the_board() {
 
     #[rustfmt::skip]
     let head = [
-        1, 0, 2, 0, 3, 0, 2, 1, // protocol, firmware
+        1, 0, 3, 0, 3, 0, 2, 1, // protocol, firmware
         2, 0, 0, 0, 0, 1, 0, 0, // revision, 256 MiB
         0x86, 2, 0, 0, 0, 0, 0, 0, // capabilities
         1, 0, 0, 0, 0, 0, 0, 0x50, // SAS address

@@ -36,11 +36,11 @@ impl FlashError {
     /// Appends the text of the error to a line.
     pub fn describe(&self, line: &mut LineBuf) {
         let text = match self {
-            Self::Sector(SectorError::Forbidden) => "the sector is protected",
-            Self::Sector(SectorError::BanksDiffer) => "the bank that runs is not the selected one",
-            Self::NoImage => "the bank has no valid image",
-            Self::UnknownChip => "the flash has no CFI with the commands of AMD or Intel",
-            Self::UnsupportedGeometry => "the flash needs 8 MiB in sectors of at most 64 KiB",
+            Self::Sector(SectorError::Forbidden) => "protected sector",
+            Self::Sector(SectorError::BanksDiffer) => "bank mismatch",
+            Self::NoImage => "no valid image",
+            Self::UnknownChip => "unknown CFI",
+            Self::UnsupportedGeometry => "bad geometry",
             Self::Chip(error) => return error.describe(line),
         };
         line.put_str(text);

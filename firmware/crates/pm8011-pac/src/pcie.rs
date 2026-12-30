@@ -4,7 +4,7 @@
 
 use crate::addr;
 use crate::mmio::{ReadOnly, ReadWrite, gap};
-use crate::sas::PhyId;
+use crate::sas::PortId;
 
 /// The configuration space and the port logic of the PCIe core (DBI) at [`crate::addr::PCIE_DBI`]; 3.1.
 #[repr(C)]
@@ -311,9 +311,9 @@ impl QueueId {
         if number <= 0x7f { Some(Self(number)) } else { None }
     }
 
-    /// Returns the queue of the frames to send through a port, which has the number of its PHY here.
-    pub const fn sas_send(phy: PhyId) -> Self {
-        Self(0x50 + phy.number())
+    /// Returns the queue of the frames to send through a hardware port (`0x50 + port`).
+    pub const fn sas_send(port: PortId) -> Self {
+        Self(0x50 + port.number())
     }
 
     /// Returns the number.

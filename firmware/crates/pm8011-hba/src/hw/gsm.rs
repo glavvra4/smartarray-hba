@@ -71,13 +71,8 @@ pub(super) fn init_queues(plan: &QueuePlan) -> Start {
             continue;
         }
         rings.descriptors[number].word.write(descriptor.raw());
-        for state in &rings.state[number][..USED_OPS] {
-            state.word.write(0);
-        }
-        if start == Start::Open {
-            for pointer in &rings.pointers[number][..USED_OPS] {
-                pointer.word.write(0);
-            }
+        for register in rings.state[number][..USED_OPS].iter().chain(&rings.pointers[number][..USED_OPS]) {
+            register.word.write(0);
         }
     }
     // 5.

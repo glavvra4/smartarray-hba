@@ -144,6 +144,8 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
             Opcode::FlashSwitchBank => self.flash_switch_bank(sqe),
             Opcode::PhyInfo
             | Opcode::PhyControl
+            | Opcode::TargetList
+            | Opcode::TargetReset
             | Opcode::StpExec
             | Opcode::SspExec
             | Opcode::SspTmf

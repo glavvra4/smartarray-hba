@@ -195,7 +195,7 @@ fn cold_start(boot_cfg_offset: u32, booted_bank: Option<FlashBank>) -> Result<()
 /// Writes the records of the `boot_cfg` for the SERDES.
 fn set_serdes_up(boot_cfg_offset: u32) {
     let base = boot_cfg_offset + TABLE_OFFSET;
-    for_each_streamed_register_write(|offset, dst| flash::read(base + offset, dst), KEY_PCIE, &mut |write| {
+    for_each_streamed_register_write(&mut |offset, dst| flash::read(base + offset, dst), KEY_PCIE, &mut |write| {
         let Some(register) = periph::pcie_serdes_parameter(write.address) else { return };
         register.write(write.value);
         let lanes = periph::pcie_serdes_parameter(SERDES_LANES);

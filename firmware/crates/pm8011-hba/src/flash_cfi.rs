@@ -245,11 +245,11 @@ impl ChipError {
     /// Appends the text of the error to a line.
     pub fn describe(&self, line: &mut LineBuf) {
         let what = match self.fault {
-            FlashFault::Timeout => "did not finish in time",
-            FlashFault::Failed => "reported a failure",
-            FlashFault::Verify => "returns other data than was written",
+            FlashFault::Timeout => "timeout",
+            FlashFault::Failed => "fail",
+            FlashFault::Verify => "verify",
         };
-        line.put_str("the flash ").put_str(what).put_str(" at 0x").put_hex_u32(self.offset);
+        line.put_str("flash ").put_str(what).put_hex_field(" @0x", self.offset);
     }
 }
 

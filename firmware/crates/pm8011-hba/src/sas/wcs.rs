@@ -31,12 +31,9 @@ impl WcsError {
     /// Appends the text of the error to a line.
     pub fn describe(&self, line: &mut LineBuf) {
         match self {
-            Self::Revision => line.put_str("there is no microcode for this revision of the chip"),
-            Self::Length(length) => {
-                line.put_str("the microcode has ").put_u32_dec(*length as u32).put_str(" bytes instead of ");
-                line.put_u32_dec(WCS_SIZE as u32)
-            }
-            Self::Empty => line.put_str("no microcode was supplied"),
+            Self::Revision => line.put_str("WCS rev unsupported"),
+            Self::Length(length) => line.put_dec_field("WCS len ", *length as u32),
+            Self::Empty => line.put_str("WCS empty"),
         };
     }
 }

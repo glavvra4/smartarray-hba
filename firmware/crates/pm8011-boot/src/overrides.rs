@@ -68,7 +68,7 @@ pub fn for_each_register_write(table: &[u8], key: u8, apply: &mut dyn FnMut(Regi
 /// `read_at` is always called with 4-byte aligned offsets and lengths. Stops at a missing mark, a zero-length record,
 /// an `0xffff_ffff` end marker, a truncated record, or 255 records.
 pub fn for_each_streamed_register_write(
-    mut read_at: impl FnMut(u32, &mut [u8]),
+    read_at: &mut dyn FnMut(u32, &mut [u8]),
     key: u8,
     apply: &mut dyn FnMut(RegisterWrite),
 ) {
@@ -191,7 +191,7 @@ mod tests {
 
         let mut writes = Vec::new();
         for_each_streamed_register_write(
-            |offset, dst| dst.copy_from_slice(&backing[offset as usize..offset as usize + dst.len()]),
+            &mut |offset, dst| dst.copy_from_slice(&backing[offset as usize..offset as usize + dst.len()]),
             6,
             &mut |write| writes.push(write),
         );

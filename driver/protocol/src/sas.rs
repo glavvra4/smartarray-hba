@@ -8,8 +8,20 @@ use crate::wire::{Wire, wire_enum, wire_struct};
 
 /// The number of PHYs of the chip and of entries in [`PhyInfoTable`].
 pub const MAX_PHYS: usize = 8;
+/// The maximum number of concurrent targets (ITCT handles `8..=255`).
+pub const MAX_TARGETS: usize = 248;
+/// [`PhyInfoEntry::port_id`] when a PHY does not belong to any active port.
+pub const NO_PORT: u8 = 0xff;
 /// [`PhyInfoEntry::itct_handle`] of a PHY without a device.
 pub const NO_HANDLE: u16 = 0xffff;
+/// Minimum SMP request payload length (excluding the 4-byte hardware CRC).
+pub const SMP_MIN_REQUEST_LEN: usize = 4;
+/// Maximum inline SMP request length (excluding the 4-byte hardware CRC).
+pub const SMP_MAX_INLINE_REQUEST: usize = 52;
+/// Maximum SMP request length (excluding the 4-byte hardware CRC).
+pub const SMP_MAX_REQUEST_LEN: usize = 1028;
+/// Maximum SMP response length (excluding the 4-byte hardware CRC).
+pub const SMP_MAX_RESPONSE_LEN: usize = 1028;
 /// The size of a Register FIS in either direction.
 pub const FIS_SIZE: usize = 20;
 /// The first byte of a Register H2D FIS.
@@ -105,8 +117,12 @@ wire_struct! {
         0x1c => phy_reset_failed_count: u32,
         /// The first D2H FIS of a SATA device, zeros for SAS.
         0x20 => sata_sig_fis: [u8; 20],
+        /// Hardware port ID (`0..7`) this PHY belongs to, or [`NO_PORT`] (`0xff`) if not in a port (protocol 1.3; 0 on 1.0–1.2).
+        0x34 => port_id: u8,
+        /// Bitmask of all HBA PHYs sharing `port_id` (wide port; e.g. `0x0f` for 4-lane SFF-8087; 0 on 1.0–1.2).
+        0x35 => port_phy_mask: u8,
         /// Reserved, 0.
-        0x34 => reserved: [u8; 12],
+        0x36 => reserved: [u8; 10],
     }
 }
 
@@ -120,6 +136,8 @@ impl PhyInfoEntry {
 }
 
 impl Wire for [PhyInfoEntry; MAX_PHYS] {
+    const ZERO: Self = [const { PhyInfoEntry::zeroed() }; MAX_PHYS];
+
     fn put(&self, out: &mut [u8]) {
         for (index, entry) in self.iter().enumerate() {
             out[index * PhyInfoEntry::SIZE..][..PhyInfoEntry::SIZE].copy_from_slice(&entry.to_bytes());
@@ -452,12 +470,122 @@ impl SmpExecCmd {
     }
 }
 
+wire_struct! {
+    /// Header of the `TARGET_LIST` response buffer (followed by `count` [`TargetEntry`] records).
+    #[repr(C)]
+    pub struct TargetListHeader [16] {
+        /// Number of [`TargetEntry`] records written into the host buffer.
+        0x00 => count: u16,
+        /// Total number of targets known to the firmware (may exceed `count` if the buffer was smaller).
+        0x02 => total_targets: u16,
+        /// Monotonically increasing topology generation counter.
+        0x04 => generation: u32,
+        /// Status flags ([`TargetListHeader::DISCOVERY_IN_PROGRESS`]).
+        0x08 => flags: u32,
+        /// Reserved, 0.
+        0x0c => reserved: u32,
+    }
+}
+
+impl TargetListHeader {
+    /// Firmware is still running SMP discovery on one or more expanders; host should re-poll.
+    pub const DISCOVERY_IN_PROGRESS: u32 = 1 << 0;
+}
+
+wire_struct! {
+    /// One target descriptor in `TARGET_LIST` (direct-attach or behind a SAS expander).
+    #[repr(C)]
+    pub struct TargetEntry [32] {
+        /// Active ITCT handle (`8..=255`), passed in [`crate::queue::Sqe::target_id`] for I/O and resets.
+        0x00 => itct_handle: u16,
+        /// The value of [`PhyProtocol`] (`Sata`, `SasSsp`, or `SasExpander`).
+        0x02 => protocol: u8,
+        /// The value of [`LinkRate`].
+        0x03 => link_rate: u8,
+        /// Root HBA hardware port ID (`0..7`).
+        0x04 => port_id: u8,
+        /// Bitmask of all HBA PHYs forming the root wide port.
+        0x05 => parent_phy_mask: u8,
+        /// PHY index on the parent expander (`0..254`), or HBA PHY index (`0..7`) for direct-attach.
+        0x06 => expander_phy_id: u8,
+        /// Flags ([`TargetEntry::BEHIND_EXPANDER`], [`TargetEntry::NCQ_CAPABLE`], [`TargetEntry::DIRECT_ATTACH`]).
+        0x07 => flags: u8,
+        /// 64-bit SAS address of the target (non-zero for SAS SSP, SMP, and STP behind an expander; 0 for direct SATA).
+        0x08 => sas_addr: u64,
+        /// 64-bit SAS address of the parent expander (0 for direct-attach).
+        0x10 => parent_sas_addr: u64,
+        /// ITCT handle of the parent expander, or [`NO_HANDLE`] (`0xffff`) for direct-attach.
+        0x18 => parent_handle: u16,
+        /// Reserved, 0.
+        0x1a => reserved: [u8; 6],
+    }
+}
+
+impl TargetEntry {
+    /// Target is attached behind one or more SAS expanders.
+    pub const BEHIND_EXPANDER: u8 = 1 << 0;
+    /// SATA/STP target supports queued (NCQ) commands.
+    pub const NCQ_CAPABLE: u8 = 1 << 1;
+    /// Target is directly attached to an HBA PHY.
+    pub const DIRECT_ATTACH: u8 = 1 << 2;
+}
+
+/// Summary returned in [`crate::queue::Cqe::detail`] of `TARGET_LIST`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetListDetail {
+    /// Number of [`TargetEntry`] records written into the buffer.
+    pub count: u16,
+    /// Total number of targets known to the firmware.
+    pub total_targets: u16,
+}
+
+impl TargetListDetail {
+    /// Packs the summary into [`crate::queue::Cqe::detail`].
+    pub const fn to_raw(self) -> u32 {
+        (self.count as u32) | ((self.total_targets as u32) << 16)
+    }
+
+    /// Unpacks the summary from [`crate::queue::Cqe::detail`].
+    pub const fn from_raw(raw: u32) -> Self {
+        Self { count: (raw & 0xffff) as u16, total_targets: (raw >> 16) as u16 }
+    }
+}
+
+wire_enum! {
+    /// Action of `TARGET_RESET` in [`TargetResetCmd::action`].
+    pub enum TargetResetAction {
+        /// Link reset (PHY Link Reset for direct-attach, SMP PHY CONTROL LINK RESET for expander-attached).
+        LinkReset = 1,
+        /// Hard reset (PHY Hard Reset / COMRESET for direct-attach, SMP PHY CONTROL HARD RESET for expander-attached).
+        HardReset = 2,
+    }
+}
+
+wire_struct! {
+    /// The parameters of `TARGET_RESET` in [`crate::queue::Sqe::cmd`].
+    #[repr(C)]
+    pub struct TargetResetCmd [32] {
+        /// The value of [`TargetResetAction`].
+        0x00 => action: u8,
+        /// Reserved, 0.
+        0x01 => reserved: [u8; 31],
+    }
+}
+
+impl TargetResetCmd {
+    /// Returns whether every field has a value of the protocol.
+    pub fn is_valid(&self) -> bool {
+        TargetResetAction::from_raw(self.action).is_some() && self.reserved == [0; 31]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DataPresent, FIS_REG_H2D, LinkRate, LinkState, PhyAction, PhyControlCmd, PhyInfoEntry, PhyInfoTable,
-        PhyProtocol, SmpExecCmd, SspDetail, SspExecCmd, SspTmfCmd, StpDetail, StpExecCmd, StpProtocol, TaskAttribute,
-        TmfFunction, TmfResponse, WcsRefusal,
+        DataPresent, FIS_REG_H2D, LinkRate, LinkState, NO_HANDLE, PhyAction, PhyControlCmd, PhyInfoEntry, PhyInfoTable,
+        PhyProtocol, SmpExecCmd, SspDetail, SspExecCmd, SspTmfCmd, StpDetail, StpExecCmd, StpProtocol, TargetEntry,
+        TargetListDetail, TargetListHeader, TargetResetAction, TargetResetCmd, TaskAttribute, TmfFunction, TmfResponse,
+        WcsRefusal,
     };
     use crate::wire::image;
 
@@ -516,6 +644,54 @@ mod tests {
         let cmd = PhyControlCmd { action: PhyAction::Enable as u8, rate_mask: 0x05, reserved: [0; 30] };
         let raw = image(&[(0x00, &[0x12, 0x05])]);
         assert_eq!((cmd.to_bytes(), PhyControlCmd::from_bytes(&raw)), (raw, cmd));
+    }
+
+    #[test]
+    fn target_list_and_reset_structures_have_their_images() {
+        let hdr = TargetListHeader {
+            count: 0x000c,
+            total_targets: 0x000f,
+            generation: 0x1122_3344,
+            flags: TargetListHeader::DISCOVERY_IN_PROGRESS,
+            reserved: 0,
+        };
+        let hdr_raw = image(&[(0x00, &[0x0c, 0x00, 0x0f, 0x00, 0x44, 0x33, 0x22, 0x11, 0x01, 0x00, 0x00, 0x00])]);
+        assert_eq!((hdr.to_bytes(), TargetListHeader::from_bytes(&hdr_raw)), (hdr_raw, hdr));
+
+        let entry = TargetEntry {
+            itct_handle: 0x0012,
+            protocol: PhyProtocol::SasSsp as u8,
+            link_rate: LinkRate::Gen2 as u8,
+            port_id: 0,
+            parent_phy_mask: 0x0f,
+            expander_phy_id: 7,
+            flags: TargetEntry::BEHIND_EXPANDER,
+            sas_addr: 0x5000_c500_1234_5678,
+            parent_sas_addr: 0x5001_4380_aaaa_bbbb,
+            parent_handle: 8,
+            reserved: [0; 6],
+        };
+        let entry_raw = image(&[
+            (0x00, &[0x12, 0x00, 0x02, 0x09, 0x00, 0x0f, 0x07, 0x01]),
+            (0x08, &[0x78, 0x56, 0x34, 0x12, 0x00, 0xc5, 0x00, 0x50]),
+            (0x10, &[0xbb, 0xbb, 0xaa, 0xaa, 0x80, 0x43, 0x01, 0x50]),
+            (0x18, &[0x08, 0x00]),
+        ]);
+        assert_eq!((entry.to_bytes(), TargetEntry::from_bytes(&entry_raw)), (entry_raw, entry));
+
+        let detail = TargetListDetail { count: 12, total_targets: 15 };
+        assert_eq!(TargetListDetail::from_raw(detail.to_raw()), detail);
+        assert_eq!(detail.to_raw(), 0x000f_000c);
+
+        let reset = TargetResetCmd { action: TargetResetAction::HardReset as u8, reserved: [0; 31] };
+        let reset_raw = image(&[(0x00, &[0x02])]);
+        assert_eq!((reset.to_bytes(), TargetResetCmd::from_bytes(&reset_raw)), (reset_raw, reset.clone()));
+        assert!(reset.is_valid());
+        assert!(!TargetResetCmd::zeroed().is_valid());
+        let mut bad = reset;
+        bad.reserved[30] = 1;
+        assert!(!bad.is_valid());
+        let _ = NO_HANDLE;
     }
 
     #[test]

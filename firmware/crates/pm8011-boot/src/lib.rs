@@ -51,3 +51,5 @@ pub mod transfer;
 pub mod twi;
 #[cfg(target_arch = "mips")]
 pub mod uart;
+#[cfg(any(target_arch = "mips", test))]
+mod windows;

@@ -6,6 +6,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use pm8011_boot::handoff::SEEPROM_INITSTRING_SIZE;
 use pm8011_proto::cfg::CfgTable;
 use pm8011_proto::log::{DEFAULT_LOG_OFFSET, DEFAULT_LOG_SIZE};
 use pm8011_proto::sas::MAX_PHYS;
@@ -19,6 +20,8 @@ use crate::sas::transport::SasMemory;
 pub(super) const DMA_ALIGN: usize = 64;
 /// The size of the buffer for data that is not aligned.
 pub(super) const BOUNCE_SIZE: usize = 1024;
+/// The size of the DDR buffer for indirect SMP request bodies (`SMP_MAX_REQUEST_LEN - 4`).
+pub(super) const SMP_TX_BODY_SIZE: usize = 1024;
 /// The number of words in the table of references to SG lists in the GSM: 64 entries of 8 bytes. Nothing uses it, but
 /// the engine wants a base for each pool.
 pub(super) const GSM_BST_WORDS: usize = 128;
@@ -42,7 +45,11 @@ const _: () = assert!(GSM_IDENTIFY + 0x100 <= crate::gsm_queues::SAS_ELEMENTS);
 const _: () = assert!(GSM_CFG_TABLE + CfgTable::SIZE as u32 <= DEFAULT_LOG_OFFSET);
 const _: () = assert!(DEFAULT_LOG_OFFSET + DEFAULT_LOG_SIZE <= 0x1_0000);
 
-const _: () = assert!(BOUNCE_SIZE.is_multiple_of(DMA_ALIGN) && STAGING_SIZE.is_multiple_of(DMA_ALIGN));
+const _: () = assert!(
+    BOUNCE_SIZE.is_multiple_of(DMA_ALIGN)
+        && STAGING_SIZE.is_multiple_of(DMA_ALIGN)
+        && SMP_TX_BODY_SIZE.is_multiple_of(DMA_ALIGN)
+);
 
 /// A buffer that shares no cache line with other data.
 #[repr(C, align(64))]
@@ -73,7 +80,11 @@ pub(super) type NcqLogs = Aligned<[[u8; NCQ_LOG_SIZE]; MAX_PHYS]>;
 pub(super) struct SasBuffers {
     pub(super) lists: ListTables,
     pub(super) logs: NcqLogs,
+    pub(super) smp_tx: Aligned<[u8; SMP_TX_BODY_SIZE]>,
 }
+
+/// What the ILA has read from the SEEPROM of the board.
+pub(super) type SeepromCopy = [u8; SEEPROM_INITSTRING_SIZE];
 
 struct Shared<T>(UnsafeCell<T>);
 
@@ -90,6 +101,7 @@ static MEMORY: Shared<DmaMemory> = Shared(UnsafeCell::new(DmaMemory {
             lists: Aligned([[0; LIST_SIZE / 4]; LIST_COUNT]),
         },
         logs: Aligned([[0; NCQ_LOG_SIZE]; MAX_PHYS]),
+        smp_tx: Aligned([0; SMP_TX_BODY_SIZE]),
     },
 }));
 
@@ -97,13 +109,18 @@ static MEMORY: Shared<DmaMemory> = Shared(UnsafeCell::new(DmaMemory {
 /// `.bss` and do not take space in the flash slot.
 static COMMANDS: Shared<SasMemory> = Shared(UnsafeCell::new(SasMemory::new()));
 
-/// Returns the buffers and the tables of the commands to the first caller, `None` to any other.
-pub(super) fn take() -> Option<(&'static mut DmaMemory, &'static mut SasMemory)> {
+/// The copy of the SEEPROM outlives the reset of the GSM here. Only the CPU touches it, so it is apart from the DMA
+/// buffers too.
+static SEEPROM: Shared<SeepromCopy> = Shared(UnsafeCell::new([0; SEEPROM_INITSTRING_SIZE]));
+
+/// Returns the buffers, the tables of the commands and the place for the copy of the SEEPROM to the first caller,
+/// `None` to any other.
+pub(super) fn take() -> Option<(&'static mut DmaMemory, &'static mut SasMemory, &'static mut SeepromCopy)> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
 
     if TAKEN.swap(true, Ordering::Relaxed) {
         return None;
     }
     // SAFETY: the flag lets one call come here, so the references are the only ones.
-    Some(unsafe { (&mut *MEMORY.0.get(), &mut *COMMANDS.0.get()) })
+    Some(unsafe { (&mut *MEMORY.0.get(), &mut *COMMANDS.0.get(), &mut *SEEPROM.0.get()) })
 }

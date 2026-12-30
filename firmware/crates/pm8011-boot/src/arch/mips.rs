@@ -231,6 +231,7 @@ unsafe fn cache<const OPERATION: u32>(address: u32) {
 }
 
 /// Writes the lines of a cached range back to memory and drops them from the data cache.
+#[inline(never)]
 pub fn dcache_writeback_invalidate_range(start: u32, length: u32) {
     if let Some(geometry) = CacheGeometry::data(read_config1()) {
         for address in lines(start, length, geometry.line) {
@@ -246,6 +247,7 @@ pub fn dcache_writeback_invalidate_range(start: u32, length: u32) {
 /// # Safety
 ///
 /// The range starts and ends at a line, or nobody needs what the CPU wrote to its first and last line.
+#[inline(never)]
 pub unsafe fn dcache_invalidate_range(start: u32, length: u32) {
     if let Some(geometry) = CacheGeometry::data(read_config1()) {
         for address in lines(start, length, geometry.line) {

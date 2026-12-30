@@ -40,9 +40,9 @@ impl DmaError {
     /// Appends the text of the error to a line.
     pub fn describe(&self, line: &mut LineBuf) {
         match self {
-            Self::Timeout => line.put_str("the DMA engine did not finish in time"),
-            Self::Engine(code) => line.put_str("the DMA engine reported the error 0x").put_hex_u16(*code),
-            Self::Invalid => line.put_str("the DMA engine has no such transfer"),
+            Self::Timeout => line.put_str("DMA timeout"),
+            Self::Engine(code) => line.put_hex_field("DMA err 0x", u32::from(*code)),
+            Self::Invalid => line.put_str("DMA invalid"),
         };
     }
 }

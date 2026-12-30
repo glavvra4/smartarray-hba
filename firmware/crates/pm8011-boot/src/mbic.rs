@@ -6,22 +6,7 @@ use pm8011_pac::mbic::{CORE_CONTROL_BIT1, DMA_BUSY, DMA_FILL, Irq, WINDOWS_ENABL
 use pm8011_pac::periph;
 
 use crate::time;
-
-/// The limits and bases of [`pm8011_pac::mbic::RegisterBlock::windows`] for core 2, in units of 64 KiB.
-///
-/// The base of the window of the MBIC itself is not in the specification, which gives `0x1ca1` only: `0x1ca0` is the
-/// block the registers are in.
-const WINDOWS: [(u32, u32); 7] = [
-    (0x1f67, 0x1f40),
-    (0x1c67, 0x1c40),
-    (0x1fef, 0x1fe8),
-    (0x1fbf, 0x1f80),
-    (0x1fff, 0x1ff0),
-    (0x1ca1, 0x1ca0),
-    (0x1bff, 0x1800),
-];
-/// The limits and bases of [`pm8011_pac::mbic::RegisterBlock::memory_windows`]: the DDR2 and the boot area.
-const MEMORY_WINDOWS: [(u32, u32); 2] = [(0x17ff, 0), (0x1fdf, 0x1fc0)];
+use crate::windows::{MEMORY_WINDOWS, WINDOWS, encode_window_bound};
 
 /// The longest DMAXOR operation that is aligned to the DDR2; the length has 20 bits.
 const FILL_CHUNK: u32 = 0x8_0000;
@@ -67,8 +52,8 @@ pub fn init() {
 
 fn set_windows(windows: &[Window], values: &[(u32, u32)]) {
     for (window, (limit, base)) in windows.iter().zip(values) {
-        window.limit.write(*limit);
-        window.base.write(*base);
+        window.limit.write(encode_window_bound(*limit));
+        window.base.write(encode_window_bound(*base));
         window.enable.write(1);
     }
 }

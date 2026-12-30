@@ -5,7 +5,8 @@
 //! after its offset (`setup_0a4`).
 //!
 //! A block is a `#[repr(C)]` structure over the primitives of [`mmio`]; [`periph`] places the blocks at the addresses
-//! of [`addr`] and exists only on the device. The layouts are checked on the host.
+//! of [`addr`] and exists only on the device and in the tests of this crate, which check its addresses but reach no
+//! block. The layouts are checked on the host.
 
 #![no_std]
 
@@ -27,7 +28,7 @@ pub mod mailbox;
 pub mod mbic;
 pub mod mmio;
 pub mod pcie;
-#[cfg(target_arch = "mips")]
+#[cfg(any(target_arch = "mips", test))]
 pub mod periph;
 pub mod sas;
 pub mod spc;

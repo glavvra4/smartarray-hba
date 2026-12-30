@@ -7,12 +7,15 @@
 use crate::addr;
 use crate::mmio::{ReadOnly, ReadWrite, gap};
 
-/// An address window: what the core reaches through it. Addresses are physical, in units of 64 KiB.
+/// An address window: what the core reaches through it.
+///
+/// A bound is the number of a unit of 64 KiB of the physical space in bits 31:16, that is `unit << 16`, as the ILA
+/// writes it (`0xbfc069a0..0xbfc06bb8`).
 #[repr(C)]
 pub struct Window {
-    /// The last unit of the window.
+    /// The last unit of the window, in bits 31:16.
     pub limit: ReadWrite<u32>,
-    /// The first unit of the window.
+    /// The first unit of the window, in bits 31:16.
     pub base: ReadWrite<u32>,
     /// The enable word of the window.
     pub enable: ReadWrite<u32>,

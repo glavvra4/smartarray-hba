@@ -24,7 +24,7 @@ mod wire;
 /// The major version of the protocol: sides with different major versions do not work together.
 pub const PROTO_MAJOR: u16 = 1;
 /// The minor version of the protocol: a higher one only adds to a lower one.
-pub const PROTO_MINOR: u16 = 2;
+pub const PROTO_MINOR: u16 = 3;
 
 /// The highest number of queue pairs: one for each of the 16 MSI-X vectors of the chip.
 pub const MAX_QUEUES: u16 = 16;

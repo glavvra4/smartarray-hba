@@ -29,8 +29,14 @@ pub fn udelay(us: u32) {
 /// Polls `done` until it is true or the time is over; returns whether it became true.
 #[must_use]
 pub fn wait_until(timeout_us: u32, mut done: impl FnMut() -> bool) -> bool {
+    wait_until_dyn(timeout_us, &mut done)
+}
+
+#[inline(never)]
+fn wait_until_dyn(timeout_us: u32, done: &mut dyn FnMut() -> bool) -> bool {
     let mut watch = Stopwatch::start(mips::read_count());
-    while watch.advance(mips::read_count()) < ticks(timeout_us) {
+    let limit = ticks(timeout_us);
+    while watch.advance(mips::read_count()) < limit {
         if done() {
             return true;
         }

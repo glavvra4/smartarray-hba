@@ -22,6 +22,17 @@ impl LineBuf {
         Self { bytes: [0; CAPACITY], length: 0 }
     }
 
+    /// Returns a line that starts with a text.
+    ///
+    /// This one and the methods for fields are never inlined: nearly every report uses them, and one copy of each
+    /// keeps the program small.
+    #[inline(never)]
+    pub fn with(text: &str) -> Self {
+        let mut line = Self::new();
+        line.put_str(text);
+        line
+    }
+
     /// Appends a byte. The last place stays free for the line feed.
     pub fn put_byte(&mut self, byte: u8) -> &mut Self {
         if self.length < CAPACITY - 1 {
@@ -75,6 +86,18 @@ impl LineBuf {
     /// Appends a hexadecimal number of sixteen digits.
     pub fn put_hex_u64(&mut self, value: u64) -> &mut Self {
         self.put_hex_u32((value >> 32) as u32).put_hex_u32(value as u32)
+    }
+
+    /// Appends a label and the number of [`LineBuf::put_u32_dec`].
+    #[inline(never)]
+    pub fn put_dec_field(&mut self, label: &str, value: u32) -> &mut Self {
+        self.put_str(label).put_u32_dec(value)
+    }
+
+    /// Appends a label and the number of [`LineBuf::put_hex`].
+    #[inline(never)]
+    pub fn put_hex_field(&mut self, label: &str, value: u32) -> &mut Self {
+        self.put_str(label).put_hex(value)
     }
 
     /// Returns the text.
@@ -131,6 +154,13 @@ mod tests {
         for (value, text) in [(0, "0"), (0xf, "f"), (0x10, "10"), (0x100, "100"), (u32::MAX, "ffffffff")] {
             assert_eq!(LineBuf::new().put_hex(value).as_str(), text);
         }
+    }
+
+    #[test]
+    fn a_field_is_its_label_and_the_number_in_its_base() {
+        let mut line = LineBuf::with("IO");
+        line.put_dec_field(" h=", 26).put_hex_field(" st=0x", 26);
+        assert_eq!(line.as_str(), "IO h=26 st=0x1a");
     }
 
     #[test]

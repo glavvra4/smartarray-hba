@@ -44,8 +44,21 @@ pub const GSM: u32 = 0xbc40_0000;
 pub const GSM_SIZE: u32 = 0x10_0000;
 /// The offset of the table of the IOST in the GSM (`re/registers/pm8011-sas-phy.md`, 7.3).
 pub const GSM_IOST: u32 = 0x24_0000;
-/// The size of the table of the IOST: 1024 entries of 64 bytes.
+/// The size of the table of the IOST.
 pub const GSM_IOST_SIZE: u32 = 0x1_0000;
+/// The distance between two entries of the IOST in bytes.
+pub const GSM_IOST_STRIDE: u32 = 0x40;
+/// The number of entries in the IOST.
+pub const GSM_IOST_COUNT: usize = (GSM_IOST_SIZE / GSM_IOST_STRIDE) as usize;
+/// The cached address of the table of the IOST as core 2 sees it.
+///
+/// The table is in the bank 2 of the high GSM. The stock firmware reaches that bank through kseg0 only, with explicit
+/// operations on the data cache; on a live P212 an entry written through kseg1 did not read back.
+pub const GSM_IOST_CACHED: u32 = GSM - UNCACHED_OFFSET + GSM_IOST;
+
+const _: () = assert!(GSM_IOST_CACHED == 0x9c64_0000);
+const _: () = assert!(matches!(phys(GSM_IOST_CACHED), Some(0x1c64_0000)));
+
 /// What the devices add to an offset in the GSM.
 pub const GSM_DEVICE_OFFSET: u32 = 0x40_0000;
 /// The start-up mailbox in the shared SRAM, as core 2 sees it.

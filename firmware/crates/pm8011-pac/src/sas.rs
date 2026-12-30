@@ -239,7 +239,7 @@ pub struct PhyRegisters {
     _gap305c: [u32; gap(0x305c, 0x3060)],
     /// The address of the IDENTIFY frame in units of 8 bytes.
     pub identify_address: ReadWrite<u32>,
-    /// The ITCT index and the generation of a SATA device.
+    /// The ITCT index and the generation of a SATA or SAS device attached directly, 0 for an expander.
     pub sata_itct: ReadWrite<u32>,
     _gap3068: [u32; gap(0x3068, 0x30b4)],
     /// The setup writes `0x19`; the meaning is not established.
@@ -275,10 +275,14 @@ pub const PHY_RATES_SHIFT: u32 = 12;
 pub const EVENT_HOTPLUG_TIMEOUT: u32 = 1 << 2;
 /// The bit of `event_status` for the loss of the link.
 pub const EVENT_LINK_LOST: u32 = 1 << 3;
+/// The bits of `event_status` cleared when accepting a ready link (`aap2.mem` `0x80346e70..0x803470a4`).
+pub const EVENT_ACCEPT_CLEAR: u32 = EVENT_LINK_LOST | (1 << 31);
 /// The bit of `event_status` for a signal on the line.
 pub const EVENT_SIGNAL: u32 = 1 << 10;
 /// The bits of `event_status` that ask for the adaptation of the receiver (DFE).
 pub const EVENT_DFE: u32 = (1 << 9) | (1 << 30);
+/// The bits of `sspa_status1`/`sspa_mask1` enabled for expander PHYs on Rev C (`aap2.mem` `0x8034709c..0x803470a0`).
+pub const SSPA_EXPANDER_EVENTS: u32 = 0x0c00;
 /// The bit of `sspa_status2` for a received SAS BROADCAST primitive.
 pub const SSPA_BROADCAST: u32 = 1 << 16;
 /// The second bit of `sspa_status2` enabled by the stock firmware (`sspa_mask2 = 0x9_0000`).
@@ -348,6 +352,25 @@ impl PhyId {
     }
 }
 
+/// One of the eight SAS/SATA hardware ports (send queues `0x50..=0x57` and `hsst.phy_port` bits `0..7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortId(u8);
+
+impl PortId {
+    /// All hardware ports by their numbers.
+    pub const ALL: [Self; 8] = [Self(0), Self(1), Self(2), Self(3), Self(4), Self(5), Self(6), Self(7)];
+
+    /// Returns the port with the number, or `None` above 7.
+    pub const fn new(number: u8) -> Option<Self> {
+        if number < 8 { Some(Self(number)) } else { None }
+    }
+
+    /// Returns the number, 0 to 7.
+    pub const fn number(self) -> u8 {
+        self.0
+    }
+}
+
 /// Returns whether the records of the `initstring` for the SAS block may write the register: the SERDES and the link of
 /// a PHY, or one of the two registers of the SPC that belong to them (`re/registers/pm8011-sas-phy.md`, 5.12).
 pub const fn is_analog_parameter(address: u32) -> bool {
@@ -363,7 +386,7 @@ pub const fn is_analog_parameter(address: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ErrorRegisters, GlobalRegisters, HsstRegisters, LinkRate, PhyId, PhyRegisters, SerdesRegisters,
+        ErrorRegisters, GlobalRegisters, HsstRegisters, LinkRate, PhyId, PhyRegisters, PortId, SerdesRegisters,
         is_analog_parameter,
     };
 
@@ -433,6 +456,8 @@ mod tests {
         let last = PhyId::new(7).unwrap();
         assert_eq!((last.address(), last.serdes_address()), (0xbf84_c000, 0xbf82_0800));
         assert_eq!(PhyId::new(8), None);
+        assert_eq!(PortId::new(7).map(PortId::number), Some(7));
+        assert_eq!(PortId::new(8), None);
     }
 
     #[test]
