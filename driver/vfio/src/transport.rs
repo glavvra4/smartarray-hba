@@ -259,10 +259,9 @@ impl BarTransport for VfioDevice {
         let action = format!("DMA buffer of {len} bytes");
         let memory = Mapping::anonymous(len).map_err(failed(action.clone()))?;
         let iova = self.next_iova;
-        let end = iova + memory.len() as u64;
-        if end > IOVA_END {
+        let Some(end) = iova.checked_add(memory.len() as u64).filter(|end| *end <= IOVA_END) else {
             return Err(failed(action)(io::Error::other("out of IOVA addresses below 4 GiB")));
-        }
+        };
         sys::map_dma(&self.container, &memory, iova).map_err(failed(action))?;
         self.next_iova = end;
         self.buffers.push((iova, memory));

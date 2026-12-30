@@ -117,6 +117,12 @@ bool pm8011_ata_ident_parse(struct pm8011_ata_ident *ident, const u8 data[PM8011
 /* Makes the translation send no queued commands: for a controller that cannot */
 void pm8011_ata_ident_disable_ncq(struct pm8011_ata_ident *ident);
 
+/*
+ * Records that the write cache is on or off now, also in ident->raw, which the VPD page ATA Information shows. One caller
+ * at a time; the commands may read @ident meanwhile.
+ */
+void pm8011_ata_ident_set_write_cache(struct pm8011_ata_ident *ident, bool on);
+
 /* Whether the CDB becomes a queued command when the disk has NCQ, so that a tag is to be taken for it */
 bool pm8011_satl_is_queueable(const struct pm8011_ata_ident *ident, u8 opcode);
 

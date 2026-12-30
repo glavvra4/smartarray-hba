@@ -10,6 +10,7 @@
 
 #ifdef __KERNEL__
 #include <linux/build_bug.h>
+#include <linux/kernel.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -18,8 +19,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
+typedef int8_t s8;
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -94,6 +97,7 @@ typedef uint64_t __le64;
 #define PM8011_CAP_EMERGENCY_BANK_SWITCH	(1ULL << 10)
 #define PM8011_CAP_AEN			(1ULL << 11)
 #define PM8011_CAP_EXPANDER		(1ULL << 12)
+#define PM8011_CAP_DFE			(1ULL << 13)
 
 /* pm8011_cfg_table.host_features; neither bit: one vector, MSI or INTx */
 #define PM8011_FEAT_MSIX		(1ULL << 0)
@@ -437,6 +441,21 @@ enum pm8011_phy_protocol {
 #define PM8011_PHY_PRESENT		(1u << 0)
 #define PM8011_PHY_ENABLED		(1u << 1)
 #define PM8011_PHY_NCQ_CAPABLE		(1u << 2)
+#define PM8011_PHY_DFE_ACTIVE		(1u << 3)
+#define PM8011_PHY_DFE_ADAPTED		(1u << 4)
+
+/* pm8011_phy_info_entry.dfe_state, how far the adaptation of the receiver to 6 Gbit/s is */
+enum pm8011_dfe_state {
+	PM8011_DFE_IDLE			= 0,
+	PM8011_DFE_ARMED_6G		= 1,
+	PM8011_DFE_CTLE_PHASE		= 2,
+	PM8011_DFE_SAT_RECOVERY		= 3,
+	PM8011_DFE_NORMAL_SETTLE	= 4,
+	PM8011_DFE_DONE			= 5,
+};
+
+/* pm8011_phy_info_entry.dfe_dlev of a PHY whose amplitude is not measured */
+#define PM8011_NO_DLEV			0xffu
 
 #define PM8011_MAX_TARGETS		248
 #define PM8011_NO_PORT			0xffu
@@ -460,7 +479,14 @@ struct pm8011_phy_info_entry {
 	u8 sata_sig_fis[PM8011_FIS_SIZE];
 	u8 port_id;
 	u8 port_phy_mask;
-	u8 reserved[10];
+	/* The fields dfe_* need PM8011_CAP_DFE. */
+	u8 dfe_state;
+	u8 dfe_ctle_gain;
+	s8 dfe_pi_offset;		/* in 1/32 of the unit interval */
+	u8 dfe_dlev;			/* 0 to 31, or PM8011_NO_DLEV */
+	s8 dfe_h1;
+	s8 dfe_h2;
+	u8 reserved[4];
 };
 
 /* The data of PHY_INFO */
@@ -771,7 +797,13 @@ PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, phy_reset_failed_count, 0x1c);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, sata_sig_fis, 0x20);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, port_id, 0x34);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, port_phy_mask, 0x35);
-PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, reserved, 0x36);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, dfe_state, 0x36);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, dfe_ctle_gain, 0x37);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, dfe_pi_offset, 0x38);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, dfe_dlev, 0x39);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, dfe_h1, 0x3a);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, dfe_h2, 0x3b);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, reserved, 0x3c);
 
 PM8011_ASSERT_SIZE(pm8011_phy_info_table, 512);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_table, entries, 0x00);
@@ -856,6 +888,56 @@ static inline const char *pm8011_board_name(u16 board_id)
 	default:
 		return "unknown";
 	}
+}
+
+/* The short name of a value of enum pm8011_dfe_state; pm8011-vfio prints the same ones */
+static inline const char *pm8011_dfe_state_name(u8 state)
+{
+	switch (state) {
+	case PM8011_DFE_IDLE:
+		return "idle";
+	case PM8011_DFE_ARMED_6G:
+		return "armed";
+	case PM8011_DFE_CTLE_PHASE:
+		return "ctle";
+	case PM8011_DFE_SAT_RECOVERY:
+		return "sat";
+	case PM8011_DFE_NORMAL_SETTLE:
+		return "settle";
+	case PM8011_DFE_DONE:
+		return "done";
+	default:
+		return "unknown";
+	}
+}
+
+/* Enough for pm8011_format_dfe() with any values */
+#define PM8011_DFE_TEXT_SIZE		64
+
+/**
+ * pm8011_format_dfe - prints the adaptation of the receiver of a PHY
+ * @text: where the text goes, with its NUL
+ * @entry: the PHY
+ * @has_dfe: whether the firmware has PM8011_CAP_DFE; without it the fields mean nothing, and the text is "-"
+ *
+ * The parameters follow the state when the firmware has any: all of them, as a tap of 0 is a value too.
+ */
+static inline void pm8011_format_dfe(char text[PM8011_DFE_TEXT_SIZE], const struct pm8011_phy_info_entry *entry,
+				     bool has_dfe)
+{
+	const char *state = has_dfe ? pm8011_dfe_state_name(entry->dfe_state) : "-";
+	bool measured = entry->dfe_dlev != PM8011_NO_DLEV;
+	char dlev[4] = "-";
+
+	if (!has_dfe || !(entry->dfe_ctle_gain || entry->dfe_pi_offset || (measured && entry->dfe_dlev) ||
+			  entry->dfe_h1 || entry->dfe_h2)) {
+		snprintf(text, PM8011_DFE_TEXT_SIZE, "%s", state);
+		return;
+	}
+	if (measured)
+		snprintf(dlev, sizeof(dlev), "%u", entry->dfe_dlev);
+	snprintf(text, PM8011_DFE_TEXT_SIZE, "%s ctle=0x%02x pi=%d dlev=%s h1=%d h2=%d", state, entry->dfe_ctle_gain,
+		 entry->dfe_pi_offset, dlev, entry->dfe_h1, entry->dfe_h2);
 }
 
 /**

@@ -41,14 +41,24 @@ fn the_running_bank_is_the_one_whose_selector_is_in_its_place() {
 
 #[test]
 fn a_flash_without_a_selector_is_refused_with_both_headers() {
-    // The value and a byte after it that is not erased.
-    for (selector, next) in [(0, 0xff), (3, 0xff), (0xff, 0xff), (1, 0)] {
+    // The value and a byte after it.
+    for (selector, next) in [(3, 0xff), (1, 0), (0, 0), (0xff, 0)] {
         let mut device = MockBmicDevice::new(Bank::First);
         device.flash[0x40_0000] = selector;
         device.flash[0x40_000f] = next;
         let error = detect_active_bank(&mut device).unwrap_err();
         let BmicError::UnknownBank { at_start, at_second } = error else { panic!("{selector:#x}: {error}") };
         assert_eq!((&at_start[..], at_second[0], at_second[15]), (&device.flash[..16], selector, next));
+    }
+}
+
+#[test]
+fn a_selector_that_was_never_written_means_the_first_bank() {
+    for selector in [0, 0xff] {
+        let mut device = MockBmicDevice::new(Bank::First);
+        device.flash[0x40_0000] = selector;
+        let report = flash(&mut device, &new_image()).unwrap();
+        assert_eq!((report.active_bank_before, report.active_bank_after), (Bank::First, Bank::Second), "{selector:#x}");
     }
 }
 

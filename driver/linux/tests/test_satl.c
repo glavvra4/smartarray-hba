@@ -240,6 +240,49 @@ static void test_ident_variants(void)
 	set_word(data, 83, 0x5d69);
 	CHECK(pm8011_ata_ident_parse(&ident, data) && !ident.ncq);
 	CHECK(!ident.flush_ext && !ident.write_cache_supported && !ident.write_cache);
+
+	/* The largest exponent of the word is more than any physical sector has. */
+	fill_ident(data);
+	set_word(data, 106, 0x600f);
+	set_word(data, 209, 0x4001);
+	CHECK(pm8011_ata_ident_parse(&ident, data));
+	CHECK(ident.phys_sector_shift == 12 && ident.lowest_aligned_lba == 4095);
+}
+
+static u8 sum_of(const u8 *data, size_t len)
+{
+	u8 sum = 0;
+
+	while (len--)
+		sum += *data++;
+	return sum;
+}
+
+/* The page ATA Information shows the cache as it is now, and stays valid for who checks its sum. */
+static void test_write_cache_state(void)
+{
+	static const u8 page_89[] = { 0x12, 1, 0x89, 0x02, 0x3c, 0 };
+	struct pm8011_ata_ident ident = disk();
+	struct pm8011_satl_reply reply;
+	u8 resp[PM8011_SATL_RESP_SIZE];
+	u8 data[PM8011_ATA_IDENT_SIZE];
+
+	pm8011_ata_ident_set_write_cache(&ident, false);
+	CHECK(!ident.write_cache);
+	emulate(&ident, page_89, sizeof(page_89), resp, &reply);
+	/* Word 85 was 0x7469. A disk without the mark of the sum keeps its word 255. */
+	CHECK(resp[60 + 170] == 0x49 && resp[60 + 171] == 0x74 && resp[60 + 510] == 0 && resp[60 + 511] == 0);
+	pm8011_ata_ident_set_write_cache(&ident, true);
+	CHECK(ident.write_cache && ident.raw[170] == 0x69);
+
+	fill_ident(data);
+	data[510] = 0xa5;
+	data[511] = (u8)-sum_of(data, 511);
+	CHECK(pm8011_ata_ident_parse(&ident, data));
+	pm8011_ata_ident_set_write_cache(&ident, false);
+	CHECK(ident.raw[170] == 0x49 && sum_of(ident.raw, sizeof(ident.raw)) == 0);
+	pm8011_ata_ident_set_write_cache(&ident, true);
+	CHECK(memcmp(ident.raw, data, sizeof(data)) == 0);
 }
 
 static void test_ident_refusals(void)
@@ -655,6 +698,10 @@ static void test_commands_without_data(void)
 	static const u8 sync_10_immed[] = { 0x35, 0x02, 0, 0, 0, 0, 0, 0, 0, 0 };
 	static const u8 sync_10_sync_nv[] = { 0x35, 0x04, 0, 0, 0, 0, 0, 0, 0, 0 };
 	static const u8 sync_16_bad_res[] = { 0x91, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	/* The last sector, a sector more, and from the first sector past the end to the end */
+	static const u8 sync_16_last[] = { 0x91, 0, 0, 0, 0, 1, 0xd1, 0xc0, 0xbe, 0xaf, 0, 0, 0, 1, 0, 0 };
+	static const u8 sync_16_past_last[] = { 0x91, 0, 0, 0, 0, 1, 0xd1, 0xc0, 0xbe, 0xaf, 0, 0, 0, 2, 0, 0 };
+	static const u8 sync_16_outside[] = { 0x91, 0, 0, 0, 0, 1, 0xd1, 0xc0, 0xbe, 0xb0, 0, 0, 0, 0, 0, 0 };
 	struct pm8011_ata_ident ident = disk();
 	struct outcome out;
 	size_t i;
@@ -679,6 +726,12 @@ static void test_commands_without_data(void)
 	CHECK(is_refused(&out, 0x24));
 	out = NO_DATA(&ident, sync_16_bad_res);
 	CHECK(is_refused(&out, 0x24));
+	out = NO_DATA(&ident, sync_16_last);
+	CHECK(out.action == PM8011_SATL_SEND && out.task.fis[2] == 0xea);
+	out = NO_DATA(&ident, sync_16_past_last);
+	CHECK(is_refused(&out, 0x21));
+	out = NO_DATA(&ident, sync_16_outside);
+	CHECK(is_refused(&out, 0x21));
 	/* Without FLUSH CACHE EXT (word 83 bit 13), SYNCHRONIZE CACHE falls back to ATA FLUSH CACHE (0xe7). */
 	ident.flush_ext = false;
 	out = NO_DATA(&ident, sync_10);
@@ -875,6 +928,8 @@ static void test_mode_select(void)
 	static const u8 no_list[] = { 0x15, 0x10, 0, 0, 0, 0 };
 	static const u8 save[] = { 0x15, 0x11, 0, 0, 32, 0 };
 	static const u8 other_format[] = { 0x15, 0x00, 0, 0, 32, 0 };
+	static const u8 revert[] = { 0x15, 0x12, 0, 0, 32, 0 };
+	static const u8 reserved_bit[] = { 0x15, 0x30, 0, 0, 32, 0 };
 	/* A byte of param_on that makes the list wrong */
 	static const struct {
 		u8 at;
@@ -884,6 +939,7 @@ static void test_mode_select(void)
 		{ 10, 0x10 },		/* sectors of 4096 bytes */
 		{ 12, 0x02 },		/* a page the disk does not have */
 		{ 12, 0x48 },		/* a subpage */
+		{ 12, 0x88 },		/* PS, which only MODE SENSE has */
 		{ 13, 0x11 },		/* the length of the page */
 		{ 14, 0x05 },		/* RCD, which does not change */
 		{ 31, 0x01 },		/* the last byte of the page */
@@ -910,6 +966,10 @@ static void test_mode_select(void)
 	CHECK(is_good(&out));
 
 	out = translate_param(&ident, save, sizeof(save), param_on, sizeof(param_on), dsm);
+	CHECK(is_refused(&out, 0x39));
+	out = translate_param(&ident, revert, sizeof(revert), param_on, sizeof(param_on), dsm);
+	CHECK(is_refused(&out, 0x24));
+	out = translate_param(&ident, reserved_bit, sizeof(reserved_bit), param_on, sizeof(param_on), dsm);
 	CHECK(is_refused(&out, 0x24));
 	out = translate_param(&ident, other_format, sizeof(other_format), param_on, sizeof(param_on), dsm);
 	CHECK(is_refused(&out, 0x24));
@@ -1008,6 +1068,64 @@ static void test_passthrough(void)
 	out = translate(&ident, not_extended, sizeof(not_extended), 1024, from, PM8011_SATL_NO_TAG);
 	CHECK(out.action == PM8011_SATL_SEND && !out.task.extend && out.task.data_len == 1024);
 	CHECK(memcmp(out.task.fis, not_extended_fis, PM8011_FIS_SIZE) == 0);
+}
+
+/* SET FEATURES of `hdparm -W` changes the cache without MODE SELECT. */
+static void test_passthrough_write_cache(void)
+{
+	static const struct {
+		u8 command;
+		u8 feature;
+		enum pm8011_satl_write_cache expected;
+	} cases[] = {
+		{ 0xef, 0x02, PM8011_SATL_WRITE_CACHE_ON },
+		{ 0xef, 0x82, PM8011_SATL_WRITE_CACHE_OFF },
+		{ 0xef, 0xaa, PM8011_SATL_WRITE_CACHE_KEEP },	/* the read look-ahead */
+		{ 0xb0, 0x02, PM8011_SATL_WRITE_CACHE_KEEP },	/* another command */
+	};
+	struct pm8011_ata_ident ident = disk();
+	struct outcome out;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		const u8 cdb_16[16] = { 0x85, 3 << 1, 0, 0, cases[i].feature, [14] = cases[i].command };
+		const u8 cdb_12[12] = { 0xa1, 3 << 1, 0, cases[i].feature, [9] = cases[i].command };
+
+		out = NO_DATA(&ident, cdb_16);
+		check(out.action == PM8011_SATL_SEND && out.task.update_write_cache == cases[i].expected,
+		      "the cache after the command of 16 bytes", (int)i);
+		out = NO_DATA(&ident, cdb_12);
+		check(out.action == PM8011_SATL_SEND && out.task.update_write_cache == cases[i].expected,
+		      "the cache after the command of 12 bytes", (int)i);
+	}
+}
+
+/* An answer goes only to a buffer that is mapped for it. */
+static void test_emulated_direction(void)
+{
+	static const u8 cdbs[][16] = {
+		{ 0x12, 0, 0, 0, 96 },				/* INQUIRY */
+		{ 0x03, 0, 0, 0, 18 },				/* REQUEST SENSE */
+		{ 0x1a, 0, 0x08, 0, 255 },			/* MODE SENSE(6) */
+		{ 0x5a, 0, 0x08, 0, 0, 0, 0, 0, 255 },		/* MODE SENSE(10) */
+		{ 0x25 },					/* READ CAPACITY(10) */
+		{ 0x9e, 0x10, [13] = 32 },			/* READ CAPACITY(16) */
+		{ 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 16 },		/* REPORT LUNS */
+	};
+	struct pm8011_ata_ident ident = disk();
+	struct outcome out;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(cdbs); i++) {
+		out = translate(&ident, cdbs[i], sizeof(cdbs[i]), 255, PM8011_SATL_DIR_TO_DEVICE, PM8011_SATL_NO_TAG);
+		check(is_refused(&out, 0x24), "a buffer to the device is refused", (int)i);
+		out = translate(&ident, cdbs[i], sizeof(cdbs[i]), 255, PM8011_SATL_DIR_NONE, PM8011_SATL_NO_TAG);
+		check(is_refused(&out, 0x24), "a buffer without a direction is refused", (int)i);
+		out = translate(&ident, cdbs[i], sizeof(cdbs[i]), 255, PM8011_SATL_DIR_FROM_DEVICE, PM8011_SATL_NO_TAG);
+		check(out.action == PM8011_SATL_EMULATE, "a buffer from the device is accepted", (int)i);
+		out = translate(&ident, cdbs[i], sizeof(cdbs[i]), 0, PM8011_SATL_DIR_NONE, PM8011_SATL_NO_TAG);
+		check(out.action == PM8011_SATL_EMULATE, "no buffer is accepted", (int)i);
+	}
 }
 
 static void test_passthrough_lengths(void)
@@ -1193,6 +1311,7 @@ int main(void)
 	test_ident();
 	test_ident_variants();
 	test_ident_refusals();
+	test_write_cache_state();
 	test_standard_inquiry();
 	test_vpd_pages();
 	test_block_vpd_pages();
@@ -1207,6 +1326,8 @@ int main(void)
 	test_mode_select();
 	test_report_luns_and_request_sense();
 	test_passthrough();
+	test_passthrough_write_cache();
+	test_emulated_direction();
 	test_passthrough_lengths();
 	test_passthrough_sense();
 	test_ata_errors();

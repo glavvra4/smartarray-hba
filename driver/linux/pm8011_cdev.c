@@ -471,6 +471,8 @@ static int pm8011_cdev_load_wcs(struct pm8011_hba *hba, const u8 *microcode, str
 	/* If WCS was already loaded on an earlier attempt whose start_disks failed, finish starting disks. */
 	if (pm8011_has_disks(hba) && !hba->shost) {
 		memset(cqe, 0, sizeof(*cqe));
+		/* The answer is that of the attempt which has loaded it. */
+		cqe->residual = cpu_to_le32(hba->wcs_crc32);
 		return pm8011_start_disks(hba);
 	}
 	ret = pm8011_cdev_check(hba, PM8011_CAP_LOAD_WCS);

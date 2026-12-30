@@ -1,7 +1,7 @@
 //! The commands of a card with the firmware PM8011-HBA that need a file, and the text for the human about its flash.
 //!
-//! A file is checked before the first write to the card. The functions `*_with` take the way to the flash as a function
-//! that opens it, so that the file comes first.
+//! A file is checked before the first write to the card. The functions take the way to the flash as a function that
+//! opens it, so that the file comes first.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -108,20 +108,10 @@ fn read_file(path: &Path) -> Result<Vec<u8>, CardError> {
     fs::read(path).map_err(|source| CardError::Read { path: path.to_owned(), source })
 }
 
-/// Reads the bytes of the flash to a new file through a queue, [`read_flash_with`].
-pub(crate) fn read_flash<T: BarTransport>(
-    client: Client<T>,
-    range: FlashRange,
-    output: &Path,
-    out: &mut impl Write,
-) -> Result<(), CardError> {
-    read_flash_with(|| Ok(start(client)?), range, output, out)
-}
-
 /// Reads the bytes of the flash to a new file.
 ///
 /// The file is created before `open` is called. After a failure there is no file.
-pub(crate) fn read_flash_with<B: FlashBackend>(
+pub(crate) fn read_flash<B: FlashBackend>(
     open: impl FnOnce() -> Result<B, CardError>,
     range: FlashRange,
     output: &Path,
@@ -141,20 +131,10 @@ pub(crate) fn read_flash_with<B: FlashBackend>(
     print(out, &format!("Flash from {:#08x}, {len} B: {output:?}\n", range.offset()))
 }
 
-/// Writes the image to the bank that does not run and selects it, through a queue, [`update_inactive_with`].
-pub(crate) fn update_inactive<T: BarTransport>(
-    client: Client<T>,
-    image: &Path,
-    embedded: EmbeddedPolicy,
-    out: &mut impl Write,
-) -> Result<(), CardError> {
-    update_inactive_with(|| Ok(start(client)?), image, embedded, out)
-}
-
 /// Writes the image to the bank that does not run and selects it. The plan is printed before the first write.
 ///
 /// The image is checked before `open` is called.
-pub(crate) fn update_inactive_with<B: FlashBackend>(
+pub(crate) fn update_inactive<B: FlashBackend>(
     open: impl FnOnce() -> Result<B, CardError>,
     image: &Path,
     embedded: EmbeddedPolicy,
@@ -180,9 +160,8 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
     let sector_size = if info.sector_size == 0 { SECTOR_SIZE } else { info.sector_size };
     let bank_size = if info.bank_size == 0 { target.base().max(0x40_0000) } else { info.bank_size };
     let total_size = info.total_size;
-    let min_total = bank_size.checked_mul(2);
-    let total_fits = total_size == 0 || min_total.is_some_and(|needed| total_size >= needed);
-    if sector_size != SECTOR_SIZE || bank_size < end || min_total.is_none() || !total_fits {
+    let has_both_banks = bank_size.checked_mul(2).is_some_and(|needed| total_size >= needed);
+    if sector_size != SECTOR_SIZE || bank_size < end || !has_both_banks {
         return Err(CardError::UnsupportedGeometry { total_size, sector_size, bank_size });
     }
     let bank_base = match target {
@@ -218,6 +197,28 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
     print(out, &format!("Sectors written: {total}. Bank {number} selected for next start\n"))
 }
 
+/// Returns the short name of a value of [`PhyProtocol`].
+pub(crate) fn describe_protocol(raw: u8) -> &'static str {
+    match PhyProtocol::from_raw(raw) {
+        Some(PhyProtocol::None) => "-",
+        Some(PhyProtocol::Sata) => "sata",
+        Some(PhyProtocol::SasSsp) => "sas",
+        Some(PhyProtocol::SasExpander) => "expander",
+        None => "?",
+    }
+}
+
+/// Returns the short name of a value of [`LinkRate`].
+pub(crate) fn describe_rate(raw: u8) -> &'static str {
+    match LinkRate::from_raw(raw) {
+        Some(LinkRate::Unknown) => "-",
+        Some(LinkRate::Gen1) => "1.5G",
+        Some(LinkRate::Gen2) => "3.0G",
+        Some(LinkRate::Gen3) => "6.0G",
+        None => "?",
+    }
+}
+
 /// Formats the response of `TARGET_LIST`: header metadata and a table of all direct-attach and expander targets.
 pub(crate) fn describe_target_list(list: &TargetList) -> String {
     let discovery = if list.header.flags & TargetListHeader::DISCOVERY_IN_PROGRESS != 0 { "yes" } else { "no" };
@@ -227,20 +228,6 @@ pub(crate) fn describe_target_list(list: &TargetList) -> String {
         list.header.generation, list.header.total_targets
     );
     for entry in &list.entries {
-        let proto = match PhyProtocol::from_raw(entry.protocol) {
-            Some(PhyProtocol::None) => "-",
-            Some(PhyProtocol::Sata) => "sata",
-            Some(PhyProtocol::SasSsp) => "sas",
-            Some(PhyProtocol::SasExpander) => "expander",
-            None => "?",
-        };
-        let rate = match LinkRate::from_raw(entry.link_rate) {
-            Some(LinkRate::Unknown) => "-",
-            Some(LinkRate::Gen1) => "1.5G",
-            Some(LinkRate::Gen2) => "3.0G",
-            Some(LinkRate::Gen3) => "6.0G",
-            None => "?",
-        };
         let port = if entry.port_id != NO_PORT && usize::from(entry.port_id) < MAX_PHYS {
             entry.port_id.to_string()
         } else {
@@ -251,8 +238,8 @@ pub(crate) fn describe_target_list(list: &TargetList) -> String {
         text += &format!(
             "{:<6} {:<8} {:<4} {:<4} {:<8} {:<7} {:<12} {:016x} {:016x}\n",
             entry.itct_handle,
-            proto,
-            rate,
+            describe_protocol(entry.protocol),
+            describe_rate(entry.link_rate),
             port,
             phy_mask,
             entry.expander_phy_id,
@@ -314,11 +301,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::{env, fs, process};
 
-    use super::{CardError, read_flash, read_flash_with, read_microcode, update_inactive, update_inactive_with};
+    use super::{CardError, read_flash, read_microcode, start, update_inactive};
     use crate::bmic::EmbeddedPolicy;
     use crate::bmic::mock::image;
-    use crate::client::{Client, ClientError, FlashBackend, FlashBoardIdentity, FlashRange};
-    use crate::kernel_flash::KernelFlashDevice;
+    use crate::client::{Client, ClientError, FlashBackend, FlashBoardIdentity, FlashRange, Session};
+    use crate::kernel_device::KernelDevice;
     use crate::transport::mock::{Fault, MockDevice};
     use pm8011_proto::flash::{FlashBank, FlashInfoData, SECTOR_SIZE};
 
@@ -344,14 +331,17 @@ mod tests {
         }
     }
 
+    fn open(device: &MockDevice) -> Result<Session<MockDevice>, CardError> {
+        Ok(start(Client::probe(device.clone())?.with_pci_bdf("0000:01:00.0"))?)
+    }
+
     fn update(device: &MockDevice, path: &Path) -> Result<String, CardError> {
         update_with_policy(device, path, EmbeddedPolicy::Refuse)
     }
 
     fn update_with_policy(device: &MockDevice, path: &Path, embedded: EmbeddedPolicy) -> Result<String, CardError> {
         let mut out = Vec::new();
-        let client = Client::probe(device.clone()).unwrap().with_pci_bdf("0000:01:00.0");
-        update_inactive(client, path, embedded, &mut out)?;
+        update_inactive(|| open(device), path, embedded, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -375,8 +365,7 @@ mod tests {
         let device = MockDevice::autonomous(2);
         let file = TestFile::absent("flash-read");
         let range = FlashRange::new(0x3f_fff0, 0x1_0020).unwrap();
-        let read =
-            |device: &MockDevice| read_flash(Client::probe(device.clone()).unwrap(), range, &file.0, &mut Vec::new());
+        let read = |device: &MockDevice| read_flash(|| open(device), range, &file.0, &mut Vec::new());
         read(&device).unwrap();
         assert!(fs::read(&file.0).unwrap() == device.card().flash[0x3f_fff0..0x41_0010]);
         let lengths: Vec<u32> =
@@ -393,23 +382,23 @@ mod tests {
     fn a_failed_read_leaves_no_file() {
         let file = TestFile::absent("flash-read-failed");
         // This firmware has no commands of the flash.
-        let client = Client::probe(MockDevice::new()).unwrap();
-        let error = read_flash(client, FlashRange::new(0, 1).unwrap(), &file.0, &mut Vec::new()).unwrap_err();
+        let (device, range) = (MockDevice::new(), FlashRange::new(0, 1).unwrap());
+        let error = read_flash(|| open(&device), range, &file.0, &mut Vec::new()).unwrap_err();
         assert!(matches!(error, CardError::Client(ClientError::Unsupported(_))), "{error}");
         assert!(!file.0.exists());
     }
 
     #[test]
     fn a_device_is_opened_only_after_its_file() {
-        fn open() -> Result<KernelFlashDevice, CardError> {
+        fn open() -> Result<KernelDevice, CardError> {
             panic!("the device is opened")
         }
 
         let file = TestFile::with("open-order", b"no image");
         let range = FlashRange::new(0, 1).unwrap();
-        let read = read_flash_with(open, range, &file.0, &mut Vec::new());
+        let read = read_flash(open, range, &file.0, &mut Vec::new());
         assert!(matches!(read, Err(CardError::Write { .. })));
-        let updated = update_inactive_with(open, &file.0, EmbeddedPolicy::Refuse, &mut Vec::new());
+        let updated = update_inactive(open, &file.0, EmbeddedPolicy::Refuse, &mut Vec::new());
         assert!(matches!(updated, Err(CardError::Image(_))));
         assert_eq!(fs::read(&file.0).unwrap(), b"no image");
     }
@@ -507,21 +496,23 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_bank_size_is_rejected_without_panic() {
-        struct OverflowGeometryBackend {
+    fn a_geometry_without_room_for_both_banks_is_refused() {
+        struct GeometryBackend {
             ila: Vec<u8>,
+            total_size: u32,
+            bank_size: u32,
         }
 
-        impl FlashBackend for OverflowGeometryBackend {
+        impl FlashBackend for GeometryBackend {
             fn board_identity(&mut self) -> Result<FlashBoardIdentity, ClientError> {
                 Ok(FlashBoardIdentity { subsys_vendor: 0x103c, subsys_device: 0x3241, pci_bdf: None })
             }
 
             fn flash_info(&mut self) -> Result<FlashInfoData, ClientError> {
                 let mut info = FlashInfoData::zeroed();
-                info.total_size = 0x80_0000;
+                info.total_size = self.total_size;
                 info.sector_size = SECTOR_SIZE;
-                info.bank_size = 0x8000_0000; // bank_size * 2 overflows u32
+                info.bank_size = self.bank_size;
                 info.booted_bank = 2;
                 info.active_bank = 2;
                 info.bank1_valid = 1;
@@ -548,10 +539,15 @@ mod tests {
         }
 
         let img = image();
-        let file = TestFile::with("update-overflow", &img);
-        let backend = OverflowGeometryBackend { ila: img[..0x1_0000].to_vec() };
-        let error = update_inactive_with(|| Ok(backend), &file.0, EmbeddedPolicy::Refuse, &mut Vec::new()).unwrap_err();
-        assert!(matches!(error, CardError::UnsupportedGeometry { bank_size: 0x8000_0000, .. }), "{error}");
+        let file = TestFile::with("update-geometry", &img);
+        // Two banks of the first case do not fit 32 bits. The size 0 is that of a chip the firmware does not know.
+        for (total_size, bank_size) in [(0x80_0000, 0x8000_0000), (0, 0x40_0000), (0, 0), (0x40_0000, 0x40_0000)] {
+            let backend = GeometryBackend { ila: img[..0x1_0000].to_vec(), total_size, bank_size };
+            let mut out = Vec::new();
+            let error = update_inactive(|| Ok(backend), &file.0, EmbeddedPolicy::Refuse, &mut out).unwrap_err();
+            let is_refused = matches!(error, CardError::UnsupportedGeometry { .. });
+            assert!(is_refused, "{total_size:#x}, {bank_size:#x}: {error}");
+        }
     }
 
     #[test]

@@ -75,10 +75,15 @@
  * This is the limit for a caller that waits for a disk, enough for one that spins up.
  */
 #define PM8011_DISK_CMD_TIMEOUT_MS	30000
-/* SSP Task Management Functions (ABORT TASK) time out quickly so eh_abort escalates cleanly to eh_device_reset */
-#define PM8011_TMF_CMD_TIMEOUT_MS	5000
+/*
+ * The limit of an SSP task management function, after which eh_abort gives way to eh_device_reset. It is above the 15
+ * seconds a command may wait behind a sector of the flash.
+ */
+#define PM8011_TMF_CMD_TIMEOUT_MS	20000
 /* A reset of the PHY has aborted the command already; this is the time for its completion to be handled */
 #define PM8011_ABORTED_CMD_TIMEOUT_MS	1000
+/* How long to wait before ASYNC_EVENT is sent again when the queue or the firmware had no place for it */
+#define PM8011_AEN_RETRY_MS		200
 
 /* How much of the log of a firmware that has stopped goes to the log of the kernel */
 #define PM8011_LOG_TAIL			512
@@ -135,6 +140,8 @@ static void pm8011_map_log(struct pm8011_hba *hba, u32 offset, u32 size)
 	if (size <= sizeof(struct pm8011_log_ring_header) || !IS_ALIGNED(offset, sizeof(u32)) ||
 	    !IS_ALIGNED(size, sizeof(u32)) || (u64)offset + size > pci_resource_len(hba->pdev, PM8011_BAR))
 		return;
+	/* pm8011_read_log() allocates this much. */
+	size = min_t(u32, size, PM8011_FW_LOG_MAX_SIZE + sizeof(struct pm8011_log_ring_header));
 	hba->log = pci_iomap_range(hba->pdev, PM8011_BAR, offset, size);
 	hba->log_size = size;
 }
@@ -278,7 +285,7 @@ static void pm8011_slot_done(struct pm8011_queue *q, struct pm8011_cmd_slot *slo
 	if (slot->scmd)
 		list_add_tail(&slot->done_node, done);
 	else if (slot->is_aen)
-		schedule_work(&q->hba->aen_work);
+		mod_delayed_work(system_wq, &q->hba->aen_work, 0);
 	else
 		complete(&slot->completion);
 }
@@ -310,13 +317,20 @@ static void pm8011_complete(struct pm8011_queue *q, const struct pm8011_cqe *cqe
 	else
 		dev_err_ratelimited(dev, "queue %u: completion with invalid SQ head %u\n", q->id, sq_head);
 
-	if (id >= q->num_slots || q->slots[id].state != PM8011_SLOT_INFLIGHT || q->slots[id].tag != tag) {
-		dev_err_ratelimited(dev, "queue %u: completion with unknown tag %#010x\n", q->id, tag);
-		return;
+	slot = id < q->num_slots ? &q->slots[id] : NULL;
+	if (slot && slot->tag == tag) {
+		if (slot->state == PM8011_SLOT_INFLIGHT) {
+			slot->cqe = *cqe;
+			pm8011_slot_done(q, slot, done);
+			return;
+		}
+		if (slot->state == PM8011_SLOT_ABANDONED) {
+			dev_info(dev, "queue %u: late completion of an abandoned command, tag %#010x\n", q->id, tag);
+			pm8011_slot_put(q, slot);
+			return;
+		}
 	}
-	slot = &q->slots[id];
-	slot->cqe = *cqe;
-	pm8011_slot_done(q, slot, done);
+	dev_err_ratelimited(dev, "queue %u: completion with unknown tag %#010x\n", q->id, tag);
 }
 
 /*
@@ -343,6 +357,30 @@ static bool pm8011_process_cq(struct pm8011_queue *q, struct list_head *done)
 			q->phase ^= 1;
 		handled = true;
 	}
+}
+
+bool pm8011_poll_completion(struct pm8011_queue *q, const struct pm8011_cmd_slot *slot, u32 tag)
+{
+	struct device *dev = &q->hba->pdev->dev;
+	bool completed, found = false;
+	unsigned long flags;
+	LIST_HEAD(done);
+
+	spin_lock_irqsave(&q->lock, flags);
+	/* The interrupt may have come before the lock was taken. */
+	completed = slot->tag != tag || slot->state != PM8011_SLOT_INFLIGHT;
+	if (!completed) {
+		pm8011_process_cq(q, &done);
+		found = slot->state != PM8011_SLOT_INFLIGHT;
+	}
+	spin_unlock_irqrestore(&q->lock, flags);
+	pm8011_complete_scsi(q, &done);
+
+	if (found) {
+		dev_err(dev, "queue %u: the command with the tag %#010x completed without an interrupt\n", q->id, tag);
+		atomic_inc(&q->hba->missed_irqs);
+	}
+	return completed || found;
 }
 
 static irqreturn_t pm8011_irq_msi(int irq, void *data)
@@ -389,6 +427,8 @@ static void pm8011_abort_commands(struct pm8011_queue *q, int error)
 	for (id = 0; id < q->num_slots; id++) {
 		struct pm8011_cmd_slot *slot = &q->slots[id];
 
+		if (slot->state == PM8011_SLOT_ABANDONED)
+			pm8011_slot_put(q, slot);
 		if (slot->state != PM8011_SLOT_INFLIGHT)
 			continue;
 		slot->error = error;
@@ -433,7 +473,8 @@ static void pm8011_end_commands(struct pm8011_hba *hba)
 
 /*
  * Stops the queues and the controller. Afterwards it cannot reach the memory of the host, and no command is in flight.
- * With @reset false the registers are not touched: they cannot be reached, or the reset has failed already.
+ * With @reset false the registers are not touched: they cannot be reached, the reset has failed already, or the firmware
+ * is READY and the interrupts are masked.
  */
 static void pm8011_quiesce(struct pm8011_hba *hba, bool reset)
 {
@@ -470,22 +511,17 @@ static void pm8011_stop(struct pm8011_hba *hba, bool accessible)
 	mutex_unlock(&hba->stop_lock);
 }
 
-int pm8011_slot_issue(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe)
+static int pm8011_slot_issue_locked(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe)
 {
-	unsigned long flags;
-	int ret = 0;
 	u16 next;
 
-	spin_lock_irqsave(&q->lock, flags);
-	if (q->state != PM8011_QUEUE_LIVE) {
-		ret = q->state == PM8011_QUEUE_RESETTING ? -EAGAIN : -ENODEV;
-		goto unlock;
-	}
+	lockdep_assert_held(&q->lock);
+
+	if (q->state != PM8011_QUEUE_LIVE)
+		return q->state == PM8011_QUEUE_RESETTING ? -EAGAIN : -ENODEV;
 	next = pm8011_ring_next(q->sq_tail, q->depth);
-	if (next == q->sq_head) {
-		ret = -EBUSY;
-		goto unlock;
-	}
+	if (next == q->sq_head)
+		return -EBUSY;
 
 	WRITE_ONCE(slot->state, PM8011_SLOT_INFLIGHT);
 	q->sq[q->sq_tail] = *sqe;
@@ -494,9 +530,43 @@ int pm8011_slot_issue(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, cons
 	/* Order the SQE and any SGL/DSM writes in coherent DMA memory before ringing the doorbell. */
 	dma_wmb();
 	writel(pm8011_doorbell_word(q->id, next), q->hba->regs + PM8011_REG_INBOUND_POST_Q);
-unlock:
+	return 0;
+}
+
+int pm8011_slot_issue(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&q->lock, flags);
+	ret = pm8011_slot_issue_locked(q, slot, sqe);
 	spin_unlock_irqrestore(&q->lock, flags);
 	return ret;
+}
+
+int pm8011_slot_issue_target(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe,
+			     const struct pm8011_target_state *target)
+{
+	unsigned long flags;
+	int ret = -ENOLINK;
+
+	spin_lock_irqsave(&q->lock, flags);
+	/* Pairs with pm8011_sync_queues(). */
+	if (READ_ONCE(target->handle) == le16_to_cpu(sqe->target_id) && !atomic_read(&target->resetting))
+		ret = pm8011_slot_issue_locked(q, slot, sqe);
+	spin_unlock_irqrestore(&q->lock, flags);
+	return ret;
+}
+
+void pm8011_sync_queues(struct pm8011_hba *hba)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < hba->num_queues; i++) {
+		spin_lock_irqsave(&hba->queues[i].lock, flags);
+		spin_unlock_irqrestore(&hba->queues[i].lock, flags);
+	}
 }
 
 /*
@@ -586,10 +656,14 @@ static bool pm8011_wait_slot(struct pm8011_cmd_slot *slot, unsigned int timeout_
 
 /*
  * An SSP TMF has no DMA buffers and is issued by SCSI EH's eh_abort_handler. If it times out without a
- * completion, detach the slot under q->lock and return -ETIMEDOUT without silently resetting the PHY or
- * faulting the controller, letting eh_abort return FAILED cleanly to eh_device_reset.
+ * completion, return -ETIMEDOUT without silently resetting the PHY or faulting the controller, letting
+ * eh_abort return FAILED cleanly to eh_device_reset.
+ *
+ * The firmware still has the command, and its completion will take a place in the CQ. So the slot is abandoned and not
+ * freed: a new command in it would put more than depth - 1 commands in flight, and the CQ would overflow. A reset of the
+ * target leaves it alone as well; only the late completion or a reset of the controller frees it.
  */
-static int pm8011_handle_tmf_timeout(struct pm8011_queue *q, struct pm8011_cmd_slot *slot)
+static int pm8011_handle_tmf_timeout(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, bool *abandoned)
 {
 	struct device *dev = &q->hba->pdev->dev;
 	unsigned long flags;
@@ -601,8 +675,10 @@ static int pm8011_handle_tmf_timeout(struct pm8011_queue *q, struct pm8011_cmd_s
 	if (!in_time) {
 		pm8011_process_cq(q, &done);
 		found = slot->state == PM8011_SLOT_DONE;
-		if (!found)
-			WRITE_ONCE(slot->state, PM8011_SLOT_IDLE);
+		if (!found) {
+			WRITE_ONCE(slot->state, PM8011_SLOT_ABANDONED);
+			*abandoned = true;
+		}
 	}
 	spin_unlock_irqrestore(&q->lock, flags);
 	pm8011_complete_scsi(q, &done);
@@ -618,20 +694,10 @@ static int pm8011_handle_tmf_timeout(struct pm8011_queue *q, struct pm8011_cmd_s
 	return -ETIMEDOUT;
 }
 
-/* Resolves an ITCT handle (>= PM8011_MIN_HANDLE) to its SCSI target index, or -1 if not tracked. */
-static int pm8011_find_target_by_handle(const struct pm8011_hba *hba, u16 handle)
-{
-	unsigned int id;
-
-	if (handle < PM8011_MIN_HANDLE || handle > PM8011_MAX_HANDLE)
-		return -1;
-	for (id = 0; id < PM8011_MAX_TARGETS; id++)
-		if (READ_ONCE(hba->targets[id].handle) == handle)
-			return id;
-	return -1;
-}
-
-/* Resolves a legacy direct-attach target_id (PHY number or ITCT handle) back to its HBA PHY number. */
+/*
+ * Resolves a legacy direct-attach target_id (PHY number or ITCT handle) back to its HBA PHY number. The handle may be of
+ * a disk that is not a target yet, or not again: only IDENTIFY DEVICE goes to it then.
+ */
 static int pm8011_target_phy(const struct pm8011_hba *hba, u16 target_id)
 {
 	unsigned int id;
@@ -639,17 +705,18 @@ static int pm8011_target_phy(const struct pm8011_hba *hba, u16 target_id)
 	if (target_id < PM8011_MAX_PHYS)
 		return target_id;
 	for (id = 0; id < PM8011_MAX_PHYS; id++)
-		if (READ_ONCE(hba->targets[id].handle) == target_id)
+		if (READ_ONCE(hba->targets[id].handle) == target_id ||
+		    READ_ONCE(hba->targets[id].probing_handle) == target_id)
 			return id;
 	return -1;
 }
 
 /*
  * Waits for a command, @disk_timeout_ms for one to a disk, and deals with a hung one. After the return the command does
- * no DMA.
+ * no DMA. When it sets @abandoned, the slot belongs to the caller no more.
  */
 static int pm8011_wait_command(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe,
-			       unsigned int disk_timeout_ms)
+			       unsigned int disk_timeout_ms, bool *abandoned)
 {
 	u16 opcode = le16_to_cpu(sqe->opcode);
 	u16 target_id = le16_to_cpu(sqe->target_id);
@@ -658,7 +725,7 @@ static int pm8011_wait_command(struct pm8011_queue *q, struct pm8011_cmd_slot *s
 	if (opcode == PM8011_OP_SSP_TMF) {
 		if (pm8011_wait_slot(slot, PM8011_TMF_CMD_TIMEOUT_MS))
 			return 0;
-		return pm8011_handle_tmf_timeout(q, slot);
+		return pm8011_handle_tmf_timeout(q, slot, abandoned);
 	}
 
 	if (!pm8011_is_disk_opcode(opcode)) {
@@ -712,6 +779,7 @@ int pm8011_exec_disk_cqe(struct pm8011_queue *q, const struct pm8011_sqe *sqe, u
 			 struct pm8011_cqe *cqe)
 {
 	struct pm8011_cmd_slot *slot;
+	bool abandoned = false;
 	int ret;
 
 	memset(cqe, 0, sizeof(*cqe));
@@ -720,7 +788,9 @@ int pm8011_exec_disk_cqe(struct pm8011_queue *q, const struct pm8011_sqe *sqe, u
 		return -EBUSY;
 	ret = pm8011_slot_issue(q, slot, sqe);
 	if (!ret)
-		ret = pm8011_wait_command(q, slot, sqe, timeout_ms);
+		ret = pm8011_wait_command(q, slot, sqe, timeout_ms, &abandoned);
+	if (abandoned)
+		return ret;
 	if (!ret)
 		ret = slot->error;
 	/* Otherwise the slot still has the completion of its previous command. */
@@ -815,7 +885,10 @@ int pm8011_cmd_target_list(struct pm8011_hba *hba, void *buf, size_t len, struct
 			ret = -EIO;
 			goto unlock;
 		}
+		/* The header counts the entries that follow it, not those the buffer had no place for. */
+		hdr.count = cpu_to_le16(count);
 		memcpy(buf, hba->target_list_buf, bytes);
+		memcpy(buf, &hdr, sizeof(hdr));
 		if (written)
 			*written = (u32)bytes;
 	}
@@ -990,6 +1063,12 @@ static int pm8011_self_test(struct pm8011_hba *hba)
 	return 0;
 }
 
+static void pm8011_aen_retry_later(struct pm8011_hba *hba)
+{
+	mod_delayed_work(system_wq, &hba->aen_work, msecs_to_jiffies(PM8011_AEN_RETRY_MS));
+}
+
+/* When there is no place for the command now, hba->aen_work tries again later. */
 static void pm8011_aen_arm_locked(struct pm8011_hba *hba)
 {
 	const struct pm8011_sqe sqe = {
@@ -1003,15 +1082,19 @@ static void pm8011_aen_arm_locked(struct pm8011_hba *hba)
 	if (hba->aen_slot || !pm8011_has_cap(hba, PM8011_CAP_AEN) || !pm8011_disks_ready(hba))
 		return;
 	slot = pm8011_slot_get(&hba->queues[0]);
-	if (!slot)
+	if (!slot) {
+		pm8011_aen_retry_later(hba);
 		return;
+	}
 	slot->is_aen = true;
 	hba->aen_slot = slot;
 	ret = pm8011_slot_issue(&hba->queues[0], slot, &sqe);
-	if (ret) {
-		hba->aen_slot = NULL;
-		pm8011_slot_put(&hba->queues[0], slot);
-	}
+	if (!ret)
+		return;
+	hba->aen_slot = NULL;
+	pm8011_slot_put(&hba->queues[0], slot);
+	if (ret == -EBUSY || ret == -EAGAIN)
+		pm8011_aen_retry_later(hba);
 }
 
 void pm8011_aen_arm(struct pm8011_hba *hba)
@@ -1023,9 +1106,11 @@ void pm8011_aen_arm(struct pm8011_hba *hba)
 
 static void pm8011_aen_work(struct work_struct *work)
 {
-	struct pm8011_hba *hba = container_of(work, struct pm8011_hba, aen_work);
+	struct pm8011_hba *hba = container_of(to_delayed_work(work), struct pm8011_hba, aen_work);
+	struct device *dev = &hba->pdev->dev;
 	struct pm8011_cmd_slot *slot;
 	bool should_rescan = false;
+	bool retry_later = false;
 	bool can_rearm = true;
 	u32 detail = 0;
 
@@ -1043,17 +1128,28 @@ static void pm8011_aen_work(struct work_struct *work)
 			should_rescan = true;
 		} else if (!err && (code == PM8011_SC_UNSUPPORTED || code == PM8011_SC_INVALID_OPCODE)) {
 			can_rearm = false;
+		} else if (!err && code == PM8011_SC_INVALID_PARAM) {
+			/* The same command gets the same answer; the disks are still found by a rescan on request. */
+			dev_warn(dev, "the firmware refuses ASYNC_EVENT, no notifications of the PHYs\n");
+			can_rearm = false;
+		} else if (!err && code != PM8011_SC_ABORTED) {
+			/* BUSY and errors come at once, so that a retry without a pause would take the whole CPU. */
+			retry_later = true;
 		}
 	}
 	/* Always re-arm when live, including after -ECANCELED / PM8011_SC_ABORTED from controller reset. */
-	if (can_rearm && !hba->aen_slot && pm8011_disks_ready(hba))
-		pm8011_aen_arm_locked(hba);
+	if (can_rearm && !hba->aen_slot && pm8011_disks_ready(hba)) {
+		if (retry_later)
+			pm8011_aen_retry_later(hba);
+		else
+			pm8011_aen_arm_locked(hba);
+	}
 	mutex_unlock(&hba->aen_lock);
 
 	if (should_rescan && pm8011_disks_ready(hba)) {
 		u8 event_flags = pm8011_aen_event_flags(detail);
 
-		dev_info(&hba->pdev->dev, "AEN: phy_mask=%#06x flags=%#04x%s%s, rescanning targets\n",
+		dev_info(dev, "AEN: phy_mask=%#06x flags=%#04x%s%s, rescanning targets\n",
 			 pm8011_aen_phy_mask(detail), event_flags,
 			 (event_flags & PM8011_AEN_EVENT_PHY_CHANGE) ? " [PHY_CHANGE]" : "",
 			 (event_flags & PM8011_AEN_EVENT_BROADCAST) ? " [BROADCAST]" : "");
@@ -1090,7 +1186,8 @@ int pm8011_cmd_load_wcs(struct pm8011_hba *hba, const u8 *microcode, struct pm80
 	__ioread32_copy(&hba->table.capabilities, hba->cfg + offsetof(struct pm8011_cfg_table, capabilities),
 			sizeof(hba->table.capabilities) / sizeof(u32));
 	atomic64_set(&hba->capabilities, le64_to_cpu(hba->table.capabilities));
-	dev_info(dev, "microcode of the SAS block loaded, CRC-32 %#010x\n", le32_to_cpu(cqe->residual));
+	hba->wcs_crc32 = le32_to_cpu(cqe->residual);
+	dev_info(dev, "microcode of the SAS block loaded, CRC-32 %#010x\n", hba->wcs_crc32);
 
 	/* The limit for the commands was chosen without disks, and only a new configuration changes it. */
 	return pm8011_has_disks(hba) ? pm8011_reset_controller(hba) : 0;
@@ -1438,8 +1535,13 @@ static ssize_t rescan_phys_store(struct device *dev, struct device_attribute *at
 	if (pm8011_disks_ready(hba)) {
 		unsigned int i;
 
-		for (i = 0; i < PM8011_MAX_TARGETS; i++)
+		/* A rescan in progress would write its own counts over the zeros. */
+		mutex_lock(&hba->rescan_lock);
+		for (i = 0; i < PM8011_MAX_TARGETS; i++) {
 			WRITE_ONCE(hba->targets[i].probe_retries, 0);
+			WRITE_ONCE(hba->targets[i].add_failures, 0);
+		}
+		mutex_unlock(&hba->rescan_lock);
 		ret = pm8011_scsi_rescan(hba);
 	} else {
 		ret = -ENODEV;
@@ -1525,6 +1627,13 @@ static const struct attribute_group pm8011_group = {
 };
 __ATTRIBUTE_GROUPS(pm8011);
 
+/* Reads the half of the configuration table that the firmware fills in */
+static void pm8011_read_cfg_table(struct pm8011_hba *hba)
+{
+	__ioread32_copy(&hba->table, hba->cfg, PM8011_CFG_HOST_OFFSET / sizeof(u32));
+	atomic64_set(&hba->capabilities, le64_to_cpu(hba->table.capabilities));
+}
+
 /*
  * Maps the configuration table when the card runs PM8011-HBA. Only reads the card.
  *
@@ -1558,7 +1667,7 @@ static int pm8011_detect_firmware(struct pm8011_hba *hba)
 	hba->cfg = pci_iomap_range(pdev, PM8011_BAR, ctmem, sizeof(hba->table));
 	if (!hba->cfg)
 		return -ENOMEM;
-	__ioread32_copy(&hba->table, hba->cfg, PM8011_CFG_HOST_OFFSET / sizeof(u32));
+	pm8011_read_cfg_table(hba);
 
 	if (memcmp(hba->table.signature, PM8011_SIGNATURE, PM8011_SIGNATURE_LEN)) {
 		dev_info(&pdev->dev, "stock or non-PM8011-HBA firmware detected, refusing probe (signature %*pE)\n",
@@ -1572,7 +1681,6 @@ static int pm8011_detect_firmware(struct pm8011_hba *hba)
 		ret = -ENODEV;
 		goto unmap;
 	}
-	atomic64_set(&hba->capabilities, le64_to_cpu(hba->table.capabilities));
 	return 0;
 
 unmap:
@@ -1591,9 +1699,13 @@ static int pm8011_make_ready(struct pm8011_hba *hba)
 		return 0;
 
 	ret = pm8011_soft_reset(hba);
-	if (ret)
+	if (ret) {
 		dev_err(&hba->pdev->dev, "the firmware does not become ready, state %#010x\n", pm8011_read_state(hba));
-	return ret;
+		return ret;
+	}
+	/* The Option ROM may have changed what the firmware offers since the table was read: it loads the microcode. */
+	pm8011_read_cfg_table(hba);
+	return 0;
 }
 
 /* Chooses the number of queues, of vectors with it, and the depth within the limits of the firmware. */
@@ -1774,7 +1886,10 @@ static int pm8011_request_irqs(struct pm8011_hba *hba)
 	return 0;
 }
 
-/* Hands the configuration over and waits until the queues work. */
+/*
+ * Hands the configuration over and waits until the queues work. Returns -EIO when the firmware has answered and does
+ * not run, -ETIMEDOUT when it has not answered.
+ */
 static int pm8011_start(struct pm8011_hba *hba)
 {
 	struct device *dev = &hba->pdev->dev;
@@ -1804,8 +1919,20 @@ static int pm8011_start(struct pm8011_hba *hba)
 			readl(hba->cfg + offsetof(struct pm8011_cfg_table, last_error)));
 		return ret ? ret : -EIO;
 	}
+	/* No command is out yet, so an interrupt that is still pending is of the previous driver, the Option ROM. */
+	writel(PM8011_OUTDB_PENDING, hba->regs + PM8011_REG_OUTDB_CLEAR);
 	writel(PM8011_INTR_UNMASK, hba->regs + PM8011_REG_OUTBOUND_INTR_MASK);
 	return 0;
+}
+
+/*
+ * Whether the controller needs a soft reset after pm8011_start() has returned @error. A firmware that has refused the
+ * configuration stays READY and does no DMA, and a reset would only wipe the reason in last_error. In any other state,
+ * and without an answer, only a reset stops it.
+ */
+static bool pm8011_needs_reset(struct pm8011_hba *hba, int error)
+{
+	return error != -EIO || pm8011_read_state(hba) != PM8011_FW_STATE_READY;
 }
 
 /* Puts the rings into the state after the allocation. The controller must be stopped. */
@@ -1847,7 +1974,7 @@ static int pm8011_restart_locked(struct pm8011_hba *hba)
 	}
 	ret = pm8011_start(hba);
 	if (ret) {
-		pm8011_fault_locked(hba, true);
+		pm8011_fault_locked(hba, pm8011_needs_reset(hba, ret));
 		return ret;
 	}
 	WRITE_ONCE(hba->state, PM8011_STATE_LIVE);
@@ -1872,9 +1999,10 @@ int pm8011_reset_controller(struct pm8011_hba *hba)
 	 * for the new ones: see pm8011_get_handle(). scsi_block_requests() would not do: it does not stop a command that is
 	 * past its check already, and link_work could not remove a lost disk while the whole host is blocked.
 	 */
+	pm8011_scsi_reset_begin_all(hba);
 	for (i = 0; i < PM8011_MAX_TARGETS; i++) {
-		pm8011_scsi_reset_begin(hba, i);
 		WRITE_ONCE(hba->targets[i].probe_retries, 0);
+		WRITE_ONCE(hba->targets[i].add_failures, 0);
 	}
 	ret = pm8011_restart_locked(hba);
 	for (i = 0; i < PM8011_MAX_TARGETS; i++)
@@ -1882,7 +2010,7 @@ int pm8011_reset_controller(struct pm8011_hba *hba)
 
 	/* Re-arm AEN and refresh target handles/links immediately after a reset. */
 	if (!ret && pm8011_disks_ready(hba)) {
-		schedule_work(&hba->aen_work);
+		mod_delayed_work(system_wq, &hba->aen_work, 0);
 		pm8011_scsi_await_links_now(hba);
 	}
 unlock:
@@ -1921,10 +2049,10 @@ static int pm8011_set_dma_mask(struct pm8011_hba *hba)
 }
 
 /* pm8011_fault_locked() for the probe */
-static void pm8011_fault(struct pm8011_hba *hba)
+static void pm8011_fault(struct pm8011_hba *hba, bool reset)
 {
 	mutex_lock(&hba->stop_lock);
-	pm8011_fault_locked(hba, true);
+	pm8011_fault_locked(hba, reset);
 	mutex_unlock(&hba->stop_lock);
 }
 
@@ -1933,14 +2061,15 @@ static int pm8011_bring_up(struct pm8011_hba *hba)
 {
 	int ret;
 
-	ret = pm8011_set_dma_mask(hba);
-	if (ret)
-		return ret;
 	ret = pm8011_make_ready(hba);
 	if (ret) {
 		pm8011_report_fault(hba);
 		return ret;
 	}
+	/* After the capabilities have been read for the last time */
+	ret = pm8011_set_dma_mask(hba);
+	if (ret)
+		return ret;
 	pci_set_master(hba->pdev);
 	ret = pm8011_setup_vectors(hba);
 	if (ret)
@@ -1954,7 +2083,7 @@ static int pm8011_bring_up(struct pm8011_hba *hba)
 
 	ret = pm8011_start(hba);
 	if (ret) {
-		pm8011_fault(hba);
+		pm8011_fault(hba, pm8011_needs_reset(hba, ret));
 		goto free_irqs;
 	}
 	WRITE_ONCE(hba->state, PM8011_STATE_LIVE);
@@ -1963,7 +2092,7 @@ static int pm8011_bring_up(struct pm8011_hba *hba)
 		if (ret) {
 			/* A command that hangs has stopped the controller itself. */
 			if (pm8011_is_live(hba))
-				pm8011_fault(hba);
+				pm8011_fault(hba, true);
 			goto free_irqs;
 		}
 	}
@@ -2003,7 +2132,7 @@ static int pm8011_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mutex_init(&hba->target_list_lock);
 	mutex_init(&hba->aen_lock);
 	INIT_DELAYED_WORK(&hba->link_work, pm8011_link_work);
-	INIT_WORK(&hba->aen_work, pm8011_aen_work);
+	INIT_DELAYED_WORK(&hba->aen_work, pm8011_aen_work);
 	pci_set_drvdata(pdev, hba);
 
 	/* The number of the device is also in the names of the interrupts. */
@@ -2094,7 +2223,7 @@ static void pm8011_remove(struct pci_dev *pdev)
 	if (hba->shost)
 		pm8011_scsi_remove(hba);
 	pm8011_stop(hba, true);
-	cancel_work_sync(&hba->aen_work);
+	cancel_delayed_work_sync(&hba->aen_work);
 	pm8011_free_irqs(hba, hba->num_queues);
 	pm8011_free_queues(hba);
 	pci_free_irq_vectors(pdev);
@@ -2123,9 +2252,11 @@ static void pm8011_shutdown(struct pci_dev *pdev)
 	pm8011_cdev_remove(hba);
 	pm8011_stop(hba, present);
 	cancel_delayed_work_sync(&hba->link_work);
-	cancel_work_sync(&hba->aen_work);
+	cancel_delayed_work_sync(&hba->aen_work);
 	pm8011_free_irqs(hba, hba->num_queues);
 	pci_free_irq_vectors(pdev);
+	/* The memory of the queues stays, but nobody may look for their vectors any more. */
+	hba->num_queues = 0;
 	pci_disable_device(pdev);
 }
 

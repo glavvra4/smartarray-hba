@@ -51,11 +51,13 @@ enum pm8011_slot_state {
 	PM8011_SLOT_IDLE,		/* free, or taken and not in the ring yet */
 	PM8011_SLOT_INFLIGHT,
 	PM8011_SLOT_DONE,
+	PM8011_SLOT_ABANDONED,		/* in flight, but the caller has stopped waiting: nobody uses the result */
 };
 
 /*
  * A command. The slot belongs to who has taken it with pm8011_slot_get(). While it is in flight, it belongs to the
- * lock of the queue, and then to the waiting caller, to the AEN worker, or to the completion of @scmd.
+ * lock of the queue, and then to the waiting caller, to the AEN worker, or to the completion of @scmd. The slot of an
+ * abandoned command is freed by its late completion or by the end of all commands, never by the caller.
  */
 struct pm8011_cmd_slot {
 	u32 tag;			/* PM8011_TAG_NONE while the slot is free */
@@ -123,8 +125,8 @@ enum pm8011_target_kind {
  * A SCSI target (direct-attach on scsi_id 0..7, or behind a SAS expander on scsi_id 8..247).
  *
  * @kind is read without a lock by queuecommand(), so it is written last with smp_store_release(). Other fields
- * change only while @kind is PM8011_TARGET_NONE, except @handle, @return_deadline, @ident.write_cache, topology metadata
- * and atomics.
+ * change only while @kind is PM8011_TARGET_NONE, except @handle, @probing_handle, @return_deadline, @ident.write_cache,
+ * topology metadata and atomics.
  *
  * A reset takes @handle away, and the disk gets another one when it is found again. Until then its commands have to wait
  * and not to fail: while @resetting is not 0, or before @return_deadline.
@@ -138,8 +140,13 @@ struct pm8011_target_state {
 	u8 link_rate;
 	u8 flags;
 	u8 probe_retries;		/* consecutive SAS probes without an answer (BUSY/TIMEOUT/ABORTED) */
+	/* How often SCSI has refused the disk with @refused_handle in a row; pm8011_remove_target() keeps both. */
+	u8 add_failures;
+	u16 refused_handle;
 	enum pm8011_target_kind kind;
 	u16 handle;			/* ITCT handle (8..255), or 0 when reset/removed */
+	/* The handle IDENTIFY DEVICE goes to now, or 0: @handle may not have it yet, see pm8011_target_phy(). */
+	u16 probing_handle;
 	u16 parent_handle;
 	u64 sas_addr;
 	u64 parent_sas_addr;
@@ -180,6 +187,7 @@ struct pm8011_hba {
 	u32 dma_mask_bits;
 	struct pm8011_cfg_table table;	/* what the firmware offered at probe; LOAD_WCS changes the capabilities */
 	atomic64_t capabilities;	/* host-endian snapshot of table.capabilities, updated atomically on LOAD_WCS */
+	u32 wcs_crc32;			/* what LOAD_WCS has answered; 0 when the driver has loaded no microcode */
 	struct pm8011_queue_desc *queue_descs;
 	dma_addr_t queue_descs_dma;
 	struct dma_pool *slot_pool;
@@ -195,7 +203,7 @@ struct pm8011_hba {
 	/* Asynchronous Event Notification (protocol v1.2+, CAP_AEN) */
 	struct mutex aen_lock;		/* serializes arming and handling @aen_slot */
 	struct pm8011_cmd_slot *aen_slot;
-	struct work_struct aen_work;
+	struct delayed_work aen_work;	/* at once for a completion, later for another try to arm */
 	atomic_t aen_events;		/* completed AEN notifications */
 
 	/* pm8011_scsi.c; NULL and zeros when the firmware has no SAS */
@@ -276,6 +284,26 @@ bool pm8011_slot_holds(const struct pm8011_cmd_slot *slot, u32 tag);
  * error the slot still belongs to the caller.
  */
 int pm8011_slot_issue(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe);
+
+/*
+ * pm8011_slot_issue() for a command of a SCSI target, whose handle is in the target_id of @sqe. Also returns -ENOLINK
+ * when the target has lost this handle or is being reset; the check and the issue are one step for
+ * pm8011_sync_queues(). The caller has counted the command in target->inflight already.
+ */
+int pm8011_slot_issue_target(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, const struct pm8011_sqe *sqe,
+			     const struct pm8011_target_state *target);
+
+/*
+ * After a target has lost its handle: every command with the old one is in the ring and in target->inflight when this
+ * returns, and pm8011_slot_issue_target() refuses the later ones. Any context.
+ */
+void pm8011_sync_queues(struct pm8011_hba *hba);
+
+/*
+ * Reads the ring for a command whose interrupt may be lost. Returns whether the controller has completed the command
+ * with the tag; its completion to SCSI may still be under way on another CPU. Any context, no locks.
+ */
+bool pm8011_poll_completion(struct pm8011_queue *q, const struct pm8011_cmd_slot *slot, u32 tag);
 
 /**
  * pm8011_exec_cqe() - runs a command, waits for it and leaves its status to the caller
@@ -391,6 +419,9 @@ void pm8011_cdev_exit(void);
 
 /* pm8011_scsi.c */
 
+/* The SCSI target with the ITCT handle, or -1. A disk that is still being attached is no target. Any context. */
+int pm8011_find_target_by_handle(const struct pm8011_hba *hba, u16 handle);
+
 /* Finds the disks and registers the SCSI host. May sleep. */
 int pm8011_scsi_init(struct pm8011_hba *hba);
 
@@ -443,6 +474,8 @@ int pm8011_scsi_rescan(struct pm8011_hba *hba);
  * the commands of the target wait for its new handle; the caller then calls pm8011_scsi_await_links(). Any context.
  */
 void pm8011_scsi_reset_begin(struct pm8011_hba *hba, u16 target_id);
+/* The same for every target, before a reset of the controller; pm8011_scsi_reset_end() follows for each of them. */
+void pm8011_scsi_reset_begin_all(struct pm8011_hba *hba);
 void pm8011_scsi_reset_end(struct pm8011_hba *hba, u16 target_id, bool is_returning);
 
 /* Prints the table of the PHYs to a page of sysfs. May sleep. */

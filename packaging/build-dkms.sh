@@ -176,7 +176,7 @@ Architecture: all
 Section: kernel
 Priority: optional
 Depends: dkms (>= 2.1.0.0)
-Recommends: linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers
+Recommends: linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers | linux-headers
 Maintainer: PM8011-HBA Maintainers
 Description: HBA driver for HPE Smart Array cards with PM8011-HBA firmware (DKMS)
  Sources of the pm8011_hba kernel module, built by DKMS for the installed

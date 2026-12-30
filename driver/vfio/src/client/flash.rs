@@ -157,24 +157,44 @@ pub(crate) fn decode_flash_status(opcode: Opcode, raw_status: u16, detail: u32) 
 }
 
 impl<T: BarTransport> Client<T> {
+    /// Returns the board by the table of the firmware.
+    fn board_identity(&self) -> FlashBoardIdentity {
+        FlashBoardIdentity {
+            subsys_vendor: self.table.subsys_vendor,
+            subsys_device: self.table.subsys_device,
+            pci_bdf: self.pci_bdf.clone(),
+        }
+    }
+
     /// Selects the bank of the next start through the registers and the table alone: without a queue, without DMA and in
     /// every state of the firmware, a fault among them. Queues that work are stopped.
     ///
     /// # Errors
     ///
-    /// [`ClientError::NoEmergencySwitch`] before the first write, [`ClientError::DoorbellTimeout`] when the firmware does
-    /// not answer, [`ClientError::EmergencySwitch`] when it has not selected the bank.
-    pub(crate) fn emergency_switch_bank(&mut self, target: FlashBank) -> Result<u32, ClientError> {
+    /// [`ClientError::EmbeddedController`] and [`ClientError::NoEmergencySwitch`] before the first write,
+    /// [`ClientError::DoorbellTimeout`] when the firmware does not answer, [`ClientError::EmergencySwitch`] when it has
+    /// not selected the bank.
+    pub(crate) fn emergency_switch_bank(
+        &mut self,
+        target: FlashBank,
+        embedded: EmbeddedPolicy,
+    ) -> Result<u32, ClientError> {
+        self.board_identity().check_embedded(embedded)?;
         if !Capabilities::from_raw(self.table.capabilities).contains(Capabilities::EMERGENCY_BANK_SWITCH) {
             return Err(ClientError::NoEmergencySwitch);
         }
-        for (field, value) in [
-            (offset_of!(CfgTable, emergency_magic), EMERGENCY_SWITCH_MAGIC),
+        // The magic comes last, so it never stands next to the bank of an older request.
+        self.write_emergency_request([
             (offset_of!(CfgTable, emergency_bank), target as u32),
-        ] {
-            self.transport.write32(self.table_offset + field as u32, value);
-        }
-        self.ring_doorbell(regs::DB_EMERGENCY_SWITCH_BANK, EMERGENCY_SWITCH_LIMIT)?;
+            (offset_of!(CfgTable, emergency_magic), EMERGENCY_SWITCH_MAGIC),
+        ]);
+        let answered = self.ring_doorbell(regs::DB_EMERGENCY_SWITCH_BANK, EMERGENCY_SWITCH_LIMIT);
+        // Without the magic a stray doorbell selects nothing.
+        self.write_emergency_request([
+            (offset_of!(CfgTable, emergency_magic), 0),
+            (offset_of!(CfgTable, emergency_bank), 0),
+        ]);
+        answered?;
         let last_error = self.transport.read32(self.table_offset + offset_of!(CfgTable, last_error) as u32);
         let fw_state = self.transport.read32(regs::SCRATCHPAD);
         match last_error {
@@ -182,15 +202,18 @@ impl<T: BarTransport> Client<T> {
             code => Err(ClientError::EmergencySwitch(code)),
         }
     }
+
+    /// Writes the words of the table at the offsets, in their order.
+    fn write_emergency_request(&mut self, words: [(usize, u32); 2]) {
+        for (field, value) in words {
+            self.transport.write32(self.table_offset + field as u32, value);
+        }
+    }
 }
 
 impl<T: BarTransport> FlashBackend for Session<T> {
     fn board_identity(&mut self) -> Result<FlashBoardIdentity, ClientError> {
-        Ok(FlashBoardIdentity {
-            subsys_vendor: self.client.table.subsys_vendor,
-            subsys_device: self.client.table.subsys_device,
-            pci_bdf: self.client.pci_bdf.clone(),
-        })
+        Ok(self.client.board_identity())
     }
 
     fn flash_info(&mut self) -> Result<FlashInfoData, ClientError> {
@@ -237,11 +260,6 @@ impl<T: BarTransport> FlashBackend for Session<T> {
 }
 
 impl<T: BarTransport> Session<T> {
-    /// Selects the bank of the next start, [`switch_bank_checked`].
-    pub(crate) fn switch_bank(&mut self, target: FlashBank, embedded: EmbeddedPolicy) -> Result<(), ClientError> {
-        switch_bank_checked(self, target, embedded)
-    }
-
     /// Runs a command that changes the flash and names the failure of the chip.
     fn run_flash_write(&mut self, sqe: Sqe, opcode: Opcode) -> Result<(), ClientError> {
         let (cqe, code) = self.execute(sqe, opcode)?;

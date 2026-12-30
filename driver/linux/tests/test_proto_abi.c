@@ -243,7 +243,8 @@ static void test_phy_info_image(void)
 		PART(0x10, "\x24\x23\x22\x21\x28\x27\x26\x25"),
 		PART(0x18, "\x2c\x2b\x2a\x29\x30\x2f\x2e\x2d"),
 		PART(0x20, "\x34"),
-		PART(0x33, "\x5a"),
+		PART(0x33, "\x5a\x02\x0f"),
+		PART(0x36, "\x05\x1d\xff\x1f\xe0\x0f"),
 	};
 	static const struct part table_parts[] = {
 		PART(0x040, "\x01"),
@@ -262,6 +263,14 @@ static void test_phy_info_image(void)
 		.running_disparity_count = htole32(0x25262728),
 		.loss_of_sync_count = htole32(0x292a2b2c),
 		.phy_reset_failed_count = htole32(0x2d2e2f30),
+		.port_id = 2,
+		.port_phy_mask = 0x0f,
+		.dfe_state = PM8011_DFE_DONE,
+		.dfe_ctle_gain = 0x1d,
+		.dfe_pi_offset = -1,
+		.dfe_dlev = 31,
+		.dfe_h1 = -32,
+		.dfe_h2 = 15,
 	};
 	struct pm8011_phy_info_table table;
 
@@ -274,6 +283,44 @@ static void test_phy_info_image(void)
 	table.entries[7].phy_id = 7;
 	table.entries[7].itct_handle = htole16(PM8011_NO_HANDLE);
 	CHECK(has_image(&table, sizeof(table), table_parts, ARRAY_SIZE(table_parts)));
+}
+
+/* The column dfe of phy_info in sysfs */
+static void test_format_dfe(void)
+{
+	static const struct {
+		struct pm8011_phy_info_entry entry;
+		bool has_dfe;
+		const char *text;
+	} cases[] = {
+		{ { .dfe_state = PM8011_DFE_IDLE }, true, "idle" },
+		{ { .dfe_state = PM8011_DFE_ARMED_6G }, true, "armed" },
+		{ { .dfe_state = PM8011_DFE_CTLE_PHASE }, true, "ctle" },
+		{ { .dfe_state = PM8011_DFE_SAT_RECOVERY }, true, "sat" },
+		{ { .dfe_state = PM8011_DFE_NORMAL_SETTLE }, true, "settle" },
+		{ { .dfe_state = PM8011_DFE_DONE }, true, "done" },
+		{ { .dfe_state = 6 }, true, "unknown" },
+		/* An amplitude that is not measured is no parameter. */
+		{ { .dfe_dlev = PM8011_NO_DLEV }, true, "idle" },
+		{ { .dfe_state = PM8011_DFE_DONE, .dfe_ctle_gain = 0x0a, .dfe_dlev = PM8011_NO_DLEV }, true,
+		  "done ctle=0x0a pi=0 dlev=- h1=0 h2=0" },
+		{ { .dfe_dlev = 7 }, true, "idle ctle=0x00 pi=0 dlev=7 h1=0 h2=0" },
+		{ { .dfe_pi_offset = -1 }, true, "idle ctle=0x00 pi=-1 dlev=0 h1=0 h2=0" },
+		{ { .dfe_h1 = -32 }, true, "idle ctle=0x00 pi=0 dlev=0 h1=-32 h2=0" },
+		{ { .dfe_h2 = 15 }, true, "idle ctle=0x00 pi=0 dlev=0 h1=0 h2=15" },
+		/* The longest text */
+		{ { .dfe_state = 0xff, .dfe_ctle_gain = 0xff, .dfe_pi_offset = -128, .dfe_dlev = 254, .dfe_h1 = -128,
+		    .dfe_h2 = -128 }, true, "unknown ctle=0xff pi=-128 dlev=254 h1=-128 h2=-128" },
+		/* Without the capability the bytes mean nothing. */
+		{ { .dfe_state = PM8011_DFE_DONE, .dfe_ctle_gain = 0x1d, .dfe_h1 = 3 }, false, "-" },
+	};
+	char text[PM8011_DFE_TEXT_SIZE];
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		pm8011_format_dfe(text, &cases[i].entry, cases[i].has_dfe);
+		check(strcmp(text, cases[i].text) == 0, cases[i].text, (int)i);
+	}
 }
 
 static void test_phy_control_image(void)
@@ -512,6 +559,7 @@ static void test_codes_of_version_1_2(void)
 	CHECK(PM8011_CAP_LOG_RING == 0x80 && PM8011_CAP_LOAD_WCS == 0x100 && PM8011_CAP_FLASH_OPS == 0x200);
 	CHECK(PM8011_CAP_AEN == 0x800 && PM8011_OP_ASYNC_EVENT == 0x05);
 	CHECK(PM8011_CAP_EXPANDER == 0x1000 && PM8011_OP_TARGET_LIST == 0x12 && PM8011_OP_TARGET_RESET == 0x13);
+	CHECK(PM8011_CAP_DFE == 0x2000);
 	CHECK(PM8011_MAX_TARGETS == 248 && PM8011_NO_PORT == 0xffu);
 	CHECK(PM8011_LOG_FLAG_WRAPPED == 0x04);
 	CHECK(PM8011_AEN_EVENT_PHY_CHANGE == 0x01 && PM8011_AEN_EVENT_BROADCAST == 0x02);
@@ -601,6 +649,10 @@ static void test_sas_codes(void)
 	CHECK(PM8011_RATE_1_5_GBPS == 8 && PM8011_RATE_3_0_GBPS == 9 && PM8011_RATE_6_0_GBPS == 10);
 	CHECK(PM8011_PHY_PROTO_SATA == 1 && PM8011_PHY_PROTO_SAS_SSP == 2 && PM8011_PHY_PROTO_SAS_EXPANDER == 3);
 	CHECK(PM8011_PHY_PRESENT == 1 && PM8011_PHY_ENABLED == 2 && PM8011_PHY_NCQ_CAPABLE == 4);
+	CHECK(PM8011_PHY_DFE_ACTIVE == 8 && PM8011_PHY_DFE_ADAPTED == 0x10);
+	CHECK(PM8011_DFE_IDLE == 0 && PM8011_DFE_ARMED_6G == 1 && PM8011_DFE_CTLE_PHASE == 2);
+	CHECK(PM8011_DFE_SAT_RECOVERY == 3 && PM8011_DFE_NORMAL_SETTLE == 4 && PM8011_DFE_DONE == 5);
+	CHECK(PM8011_NO_DLEV == 0xff);
 	CHECK(PM8011_PHY_LINK_RESET == 1 && PM8011_PHY_HARD_RESET == 2 && PM8011_PHY_DISABLE == 3);
 	CHECK(PM8011_PHY_ENABLE == 0x12 && PM8011_PHY_CLEAR_COUNTERS == 0x20);
 	CHECK(PM8011_STP_SRST_ASSERT == 1 && PM8011_STP_SRST_DEASSERT == 2 && PM8011_STP_NON_DATA == 4);
@@ -741,6 +793,7 @@ int main(void)
 	test_cqe_image();
 	test_sgl_entry_image();
 	test_phy_info_image();
+	test_format_dfe();
 	test_phy_control_image();
 	test_stp_exec_image();
 	test_ssp_exec_image();

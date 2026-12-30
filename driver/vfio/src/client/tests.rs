@@ -6,8 +6,8 @@ use pm8011_proto::regs::FwState;
 use pm8011_proto::sas::{PhyAction, TargetResetAction};
 
 use super::{
-    AtaIdentity, Client, ClientError, EchoReport, PhyId, ScsiIdentity, Session, TargetHandle, TargetId, TargetList,
-    printable,
+    AtaIdentity, CardBackend, Client, ClientError, EchoReport, PhyId, ScsiIdentity, Session, TargetHandle, TargetId,
+    TargetList, printable, switch_bank_checked,
 };
 use crate::bmic::EmbeddedPolicy;
 use crate::transport::mock::{Fault, MockDevice};
@@ -319,6 +319,15 @@ fn target_list_and_target_reset_work_when_expander_capability_is_present() {
     let reset_sqe = card.commands.last().unwrap();
     assert_eq!((reset_sqe.opcode, reset_sqe.target_id, reset_sqe.cmd[0]), (Opcode::TargetReset as u16, 11, 2));
 
+    // A buffer above the limit of the firmware would be refused.
+    let list_len = |device: &MockDevice| {
+        session(device).target_list().unwrap();
+        device.card().commands.last().unwrap().data_len
+    };
+    let limited = MockDevice::with_expander();
+    limited.card_mut().table.max_transfer_bytes = 4096;
+    assert_eq!((list_len(&MockDevice::with_expander()), list_len(&limited)), (7952, 4096));
+
     // Short target list buffer is refused cleanly.
     assert!(matches!(TargetList::parse(&[0; 15]), Err(ClientError::ShortData { missing: 1 })));
     let mut truncated = [0_u8; 20];
@@ -349,41 +358,59 @@ fn card_with_broken_dma() -> MockDevice {
     device
 }
 
+/// Selects the bank 1.
+fn emergency_switch(device: &MockDevice, embedded: EmbeddedPolicy) -> Result<u32, ClientError> {
+    Client::probe(device.clone()).unwrap().emergency_switch_bank(FlashBank::First, embedded)
+}
+
 #[test]
-fn an_emergency_switch_after_a_fault_needs_only_three_writes() {
+fn an_emergency_switch_after_a_fault_writes_its_request_and_takes_it_back() {
     let device = card_with_broken_dma();
-    Client::probe(device.clone()).unwrap().emergency_switch_bank(FlashBank::First).unwrap();
+    emergency_switch(&device, EmbeddedPolicy::Refuse).unwrap();
     let card = device.card();
-    assert_eq!(card.writes, [(0x10f0, 0x504d_5357), (0x10f4, 1), (0x20, 0x08)]);
+    assert_eq!(card.writes, [(0x10f4, 1), (0x10f0, 0x504d_5357), (0x20, 0x08), (0x10f0, 0), (0x10f4, 0)]);
     assert_eq!((card.flash[0x40_0000], card.is_dma_enabled), (1, false));
+}
+
+#[test]
+fn an_emergency_switch_of_an_embedded_controller_needs_the_permission() {
+    for (subsys_device, expected_name) in [(0x3245_u16, "P410i"), (0x324a_u16, "P712m"), (0x324b_u16, "P711m")] {
+        let device = card_with_broken_dma();
+        device.card_mut().table.subsys_device = subsys_device;
+        let error = emergency_switch(&device, EmbeddedPolicy::Refuse).unwrap_err();
+        let is_named = matches!(&error, ClientError::EmbeddedController { board } if board.contains(expected_name));
+        assert!(is_named, "{subsys_device:#06x}: {error}");
+        assert!(device.card().writes.is_empty(), "{subsys_device:#06x}");
+
+        emergency_switch(&device, EmbeddedPolicy::Allow).unwrap();
+        assert_eq!(device.card().flash[0x40_0000], 1, "{subsys_device:#06x}");
+    }
 }
 
 #[test]
 fn an_emergency_switch_without_its_capability_writes_nothing() {
     let device = card_with_broken_dma();
     device.card_mut().table.capabilities &= !(1 << 10);
-    let error = Client::probe(device.clone()).unwrap().emergency_switch_bank(FlashBank::First).unwrap_err();
+    let error = emergency_switch(&device, EmbeddedPolicy::Refuse).unwrap_err();
     assert!(matches!(error, ClientError::NoEmergencySwitch), "{error}");
     assert!(device.card().writes.is_empty());
 }
 
 #[test]
 fn an_emergency_switch_that_fails_is_reported() {
-    let switch = |device: &MockDevice| {
-        Client::probe(device.clone()).unwrap().emergency_switch_bank(FlashBank::First).unwrap_err()
-    };
-
     let device = card_with_broken_dma();
     device.card_mut().flash[0x1_0000] = 0;
-    let error = switch(&device);
+    let error = emergency_switch(&device, EmbeddedPolicy::Refuse).unwrap_err();
     assert!(matches!(error, ClientError::EmergencySwitch(0x22)), "{error}");
     assert_eq!(device.card().flash[0x40_0000], 2);
 
     let device = card_with_broken_dma();
     device.card_mut().fault = Fault::StuckDoorbell;
-    let error = switch(&device);
+    let error = emergency_switch(&device, EmbeddedPolicy::Refuse).unwrap_err();
     assert!(matches!(error, ClientError::DoorbellTimeout(0x08)), "{error}");
     assert_eq!(device.card().paused, Duration::from_secs(15));
+    // The request does not stay for a later doorbell.
+    assert_eq!(device.card().writes[3..], [(0x10f0, 0), (0x10f4, 0)]);
 }
 
 #[test]
@@ -412,7 +439,7 @@ fn switch_bank_guards_embedded_controllers_and_refuses_invalid_target_bank() {
         let device = MockDevice::autonomous(2);
         device.card_mut().table.subsys_device = subsys_device;
         let mut sess = Client::probe(device.clone()).unwrap().with_pci_bdf("0000:02:00.0").init_polled_queue().unwrap();
-        let error = sess.switch_bank(FlashBank::First, EmbeddedPolicy::Refuse).unwrap_err();
+        let error = switch_bank_checked(&mut sess, FlashBank::First, EmbeddedPolicy::Refuse).unwrap_err();
         assert!(
             matches!(&error, ClientError::EmbeddedController { board } if board.contains(expected_name) && board.contains("0000:02:00.0")),
             "{subsys_device:#06x}: {error}"
@@ -421,7 +448,7 @@ fn switch_bank_guards_embedded_controllers_and_refuses_invalid_target_bank() {
 
         // Even with --allow-embedded, an invalid target bank is still refused before FLASH_SWITCH_BANK.
         device.card_mut().flash[0x1_0000] = 0;
-        let error = sess.switch_bank(FlashBank::First, EmbeddedPolicy::Allow).unwrap_err();
+        let error = switch_bank_checked(&mut sess, FlashBank::First, EmbeddedPolicy::Allow).unwrap_err();
         assert!(matches!(error, ClientError::EmptyBank(FlashBank::First)), "{error}");
         assert_eq!(device.card().flash[0x40_0000], 2);
     }

@@ -227,17 +227,17 @@ impl fmt::Display for BmicError {
                 write!(f, "controller background activity remains paused until restart: {failure}")
             }
             Self::NotSmartArray { vendor, product } => {
-                write!(f, "device ({vendor} {product}) is not an HPE Smart Array controller; write aborted")
+                write!(f, "device ({vendor} {product}) is not an HPE Smart Array controller; command aborted")
             }
             Self::Inquiry(failure) => {
-                write!(f, "failed to verify controller with SCSI INQUIRY: {failure}; write aborted")
+                write!(f, "failed to verify controller with SCSI INQUIRY: {failure}; command aborted")
             }
             Self::PciLookup(error) => {
-                write!(f, "failed to verify sg device PCI IDs in sysfs: {error}; write aborted")
+                write!(f, "failed to verify sg device PCI IDs in sysfs: {error}; command aborted")
             }
             Self::WrongPciDevice { vendor, device } => write!(
                 f,
-                "PCI device {vendor:04x}:{device:04x} is not a PM8011 controller ({PCI_VENDOR:04x}:{PCI_DEVICE:04x}); write aborted"
+                "PCI device {vendor:04x}:{device:04x} is not a PM8011 controller ({PCI_VENDOR:04x}:{PCI_DEVICE:04x}); command aborted"
             ),
             Self::EmbeddedController { product } => write!(
                 f,
@@ -390,6 +390,9 @@ impl BmicTransport for SgBmicDevice {
 
 /// Checks via PCI sysfs IDs and SCSI INQUIRY (when supported by the transport) that the device is an HPE Smart Array
 /// PM8011 controller and guards embedded controllers (such as P410i) unless `embedded == EmbeddedPolicy::Allow`.
+///
+/// It changes nothing on the controller. A command that only reads takes [`EmbeddedPolicy::Allow`]: the vendor commands
+/// must not go to a foreign device, but a dump of an embedded controller is welcome.
 pub(crate) fn verify_controller<T: BmicTransport>(
     transport: &mut T,
     embedded: EmbeddedPolicy,
@@ -465,6 +468,9 @@ struct BankState {
 ///
 /// The start is read first: with the second bank running the other place is past the end of the flash, and what such a
 /// read does to the controller is not known.
+///
+/// A selector that has never been written is that of the first bank, as for the ILA. Only the second place can have it:
+/// the firmware does not start from the second bank without its number there.
 fn bank_state<T: BmicTransport>(transport: &mut T) -> Result<BankState, BmicError> {
     // Both parameters are raw here: only with them does the running bank become known.
     let mut at_start = [0; HEADER];
@@ -474,7 +480,7 @@ fn bank_state<T: BmicTransport>(transport: &mut T) -> Result<BankState, BmicErro
     }
     let mut at_second = [0; HEADER];
     read_flash(transport, Bank::First, SECOND_BANK, &mut at_second)?;
-    match selector(&at_second) {
+    match selector(&at_second).or_else(|| is_unset_selector(&at_second).then_some(Bank::First)) {
         Some(selected) => Ok(BankState { running: Bank::First, selected }),
         None => Err(BmicError::UnknownBank { at_start, at_second }),
     }
@@ -487,25 +493,9 @@ fn selector(header: &[u8; HEADER]) -> Option<Bank> {
 }
 
 /// Returns whether the header looks like a factory/unset selector sector (`0x00` or `0xff` followed by `0xff`).
-/// ILA treats any selector other than `0x02` as Bank 1, so `dump_flash_8mib` can safely read from Bank 1.
 fn is_unset_selector(header: &[u8; HEADER]) -> bool {
     let [byte, rest @ ..] = header;
     matches!(*byte, 0x00 | 0xff) && rest.iter().all(|b| *b == 0xff)
-}
-
-/// Finds the running bank for a read-only dump, tolerating a factory/unset selector (`0x00` or `0xff`) at `0x400000`.
-fn detect_dump_bank<T: BmicTransport>(transport: &mut T) -> Result<Bank, BmicError> {
-    let mut at_start = [0; HEADER];
-    read_flash(transport, Bank::First, 0, &mut at_start)?;
-    if selector(&at_start).is_some() {
-        return Ok(Bank::Second);
-    }
-    let mut at_second = [0; HEADER];
-    read_flash(transport, Bank::First, SECOND_BANK, &mut at_second)?;
-    if selector(&at_second).is_some() || is_unset_selector(&at_second) {
-        return Ok(Bank::First);
-    }
-    Err(BmicError::UnknownBank { at_start, at_second })
 }
 
 /// Returns the bank the firmware runs from, when the ILA takes the same one at the next start.
@@ -529,7 +519,7 @@ pub(crate) fn detect_active_bank<T: BmicTransport>(transport: &mut T) -> Result<
 ///
 /// [`BmicError::Command`] and [`BmicError::UnknownBank`], as for [`detect_active_bank`].
 pub(crate) fn dump_flash_8mib<T: BmicTransport>(transport: &mut T) -> Result<(Bank, Vec<u8>), BmicError> {
-    let running = detect_dump_bank(transport)?;
+    let running = bank_state(transport)?.running;
     let mut dump = vec![0; FLASH_DUMP_SIZE];
     read_flash(transport, running, 0, &mut dump)?;
     Ok((running, dump))

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* SCSI to ATA translation. The interface is described in pm8011_satl.h. */
 #ifdef __KERNEL__
+#include <linux/compiler.h>
 #include <linux/string.h>
 #else
 #include <string.h>
+
+/* The test has one thread. */
+#define WRITE_ONCE(var, value)		((var) = (value))
 #endif
 
 #include "pm8011_satl.h"
@@ -95,6 +99,16 @@ enum {
 #define ATA_FEATURE_WRITE_CACHE_ON	0x02
 #define ATA_FEATURE_WRITE_CACHE_OFF	0x82
 #define ATA_DSM_TRIM			0x01
+
+/* The bytes of IDENTIFY DEVICE that change with the cache: the bit of word 85, and word 255 with the sum of all bytes */
+#define ATA_IDENT_ENABLED_BYTE		(85 * 2)
+#define ATA_IDENT_WRITE_CACHE		0x20
+#define ATA_IDENT_SUM_MARK_BYTE		(255 * 2)
+#define ATA_IDENT_SUM_BYTE		(255 * 2 + 1)
+#define ATA_IDENT_SUM_MARK		0xa5
+
+/* A physical sector of 2^12 logical ones is 2 MiB already; no disk has more */
+#define MAX_PHYS_SECTOR_SHIFT		12
 
 /* An entry of DATA SET MANAGEMENT: the LBA in 48 bits, the number of sectors in the 16 above them */
 #define ATA_DSM_ENTRY_SIZE		8
@@ -278,7 +292,7 @@ static bool ident_sector_size(struct pm8011_ata_ident *ident, const u8 *data)
 	if (layout & (1u << 13)) {
 		u16 per_physical, offset;
 
-		ident->phys_sector_shift = layout & 0xf;
+		ident->phys_sector_shift = (u8)min_len(layout & 0xf, MAX_PHYS_SECTOR_SHIFT);
 		per_physical = (u16)(1u << ident->phys_sector_shift);
 		offset = (alignment & 0x3fff) % per_physical;
 		ident->lowest_aligned_lba = (u16)((per_physical - offset) % per_physical);
@@ -348,6 +362,18 @@ void pm8011_ata_ident_disable_ncq(struct pm8011_ata_ident *ident)
 {
 	ident->ncq = false;
 	ident->queue_depth = 1;
+}
+
+void pm8011_ata_ident_set_write_cache(struct pm8011_ata_ident *ident, bool on)
+{
+	u8 old = ident->raw[ATA_IDENT_ENABLED_BYTE];
+	u8 enabled = on ? old | ATA_IDENT_WRITE_CACHE : old & (u8)~ATA_IDENT_WRITE_CACHE;
+
+	WRITE_ONCE(ident->write_cache, on);
+	WRITE_ONCE(ident->raw[ATA_IDENT_ENABLED_BYTE], enabled);
+	/* The sum of all 512 bytes is 0 for a disk that has the mark. */
+	if (ident->raw[ATA_IDENT_SUM_MARK_BYTE] == ATA_IDENT_SUM_MARK)
+		WRITE_ONCE(ident->raw[ATA_IDENT_SUM_BYTE], (u8)(ident->raw[ATA_IDENT_SUM_BYTE] + old - enabled));
 }
 
 static void set_good(struct pm8011_satl_reply *reply)
@@ -686,8 +712,8 @@ static u32 check_mode_page(const struct pm8011_ata_ident *ident, const u8 *page,
 		return 0;
 	code = page[0] & 0x3f;
 	len = put_mode_page(ident, code, false, current_page);
-	/* Bit 6 is of a subpage. */
-	if (!len || len > left || (page[0] & 0x40) || page[1] != current_page[1])
+	/* Bit 6 is of a subpage. Bit 7, PS, is reserved here: only MODE SENSE has it. */
+	if (!len || len > left || (page[0] & 0xc0) || page[1] != current_page[1])
 		return 0;
 	for (i = 2; i < len; i++) {
 		u8 difference = page[i] ^ current_page[i];
@@ -714,9 +740,12 @@ static enum pm8011_satl_action translate_mode_select(const struct pm8011_ata_ide
 	u32 header_len = is_long ? 8 : 4;
 	u32 block_desc_len, offset, page_len;
 
-	/* The pages have the format of the standard, bit 4, and are not saved, bit 0. */
-	if ((cdb[1] & 0x11) != 0x10)
+	/* The pages have the format of the standard, bit 4. Bit 1 reverts to the defaults, the others are reserved. */
+	if ((cdb[1] & 0xee) || !(cdb[1] & 0x10))
 		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
+	/* Bit 0 saves the pages. */
+	if (cdb[1] & 0x01)
+		return refuse(reply, ASC_SAVING_NOT_SUPPORTED);
 	if (!list_len)
 		return finish_good(reply);
 	if (list_len < header_len || list_len > req->param_len)
@@ -767,9 +796,14 @@ static enum pm8011_satl_action translate_start_stop(const u8 *cdb, struct pm8011
 static enum pm8011_satl_action translate_sync_cache(const struct pm8011_ata_ident *ident, const u8 *cdb,
 						    struct pm8011_satl_task *task, struct pm8011_satl_reply *reply)
 {
+	struct sector_range range = get_sector_range(cdb);
+
 	/* Bit 1 is IMMED; bits 7:2 and bit 0 are reserved or obsolete (SYNC_NV). */
 	if (cdb[1] & 0xfd)
 		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
+	/* A count of 0 goes to the last sector. */
+	if ((range.lba || range.count) && !is_inside(ident, range.lba, range.count))
+		return refuse(reply, ASC_LBA_OUT_OF_RANGE);
 	/* ATA flushes the whole cache, whatever the range. */
 	start_task(task, ident->flush_ext ? ATA_FLUSH_CACHE_EXT : ATA_FLUSH_CACHE, PM8011_STP_NON_DATA);
 	return PM8011_SATL_SEND;
@@ -803,6 +837,21 @@ static void set_passthrough_fis(const u8 *cdb, struct pm8011_satl_task *task)
 		}
 	}
 	fis[FIS_DEVICE] &= (u8)~FIS_DEVICE_DEV1;
+}
+
+/* What the registers of ATA PASS-THROUGH do to the cache: hdparm and smartctl switch it past MODE SELECT */
+static enum pm8011_satl_write_cache passthrough_write_cache(const u8 *fis)
+{
+	if (fis[FIS_COMMAND] != ATA_SET_FEATURES)
+		return PM8011_SATL_WRITE_CACHE_KEEP;
+	switch (fis[FIS_FEATURES]) {
+	case ATA_FEATURE_WRITE_CACHE_ON:
+		return PM8011_SATL_WRITE_CACHE_ON;
+	case ATA_FEATURE_WRITE_CACHE_OFF:
+		return PM8011_SATL_WRITE_CACHE_OFF;
+	default:
+		return PM8011_SATL_WRITE_CACHE_KEEP;
+	}
 }
 
 /* The length of the data of ATA PASS-THROUGH by its byte 2; 0 when the CDB names none */
@@ -881,6 +930,7 @@ static enum pm8011_satl_action translate_passthrough(const struct pm8011_ata_ide
 	task->extend = is_long && (cdb[1] & 0x01);
 	task->ck_cond = cdb[2] & 0x20;
 	set_passthrough_fis(cdb, task);
+	task->update_write_cache = passthrough_write_cache(task->fis);
 	if (protocol == PM8011_STP_NON_DATA)
 		return PM8011_SATL_SEND;
 
@@ -953,6 +1003,9 @@ enum pm8011_satl_action pm8011_satl_translate_cdb(const struct pm8011_ata_ident 
 	/* The disk must not move more than the buffer holds, nor the other way than it is mapped. */
 	if (action == PM8011_SATL_SEND && task->data_len && !task->use_dsm_buf &&
 	    (task->data_len > req->buf_len || task->dir != req->dir))
+		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
+	/* Every emulated command answers with data, which must not go to a buffer that the host has filled. */
+	if (action == PM8011_SATL_EMULATE && req->buf_len && req->dir != PM8011_SATL_DIR_FROM_DEVICE)
 		return refuse(reply, ASC_INVALID_FIELD_IN_CDB);
 	return action;
 }

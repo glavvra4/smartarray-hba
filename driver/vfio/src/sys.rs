@@ -43,6 +43,9 @@ const VFIO_REGION_INFO_FLAG_MMAP: u32 = 1 << 2;
 const VFIO_DMA_MAP_FLAG_READ: u32 = 1 << 0;
 const VFIO_DMA_MAP_FLAG_WRITE: u32 = 1 << 1;
 
+/// The error of the module for an echo that has come back changed.
+const EIO: i32 = 5;
+
 const SG_IO: c_ulong = 0x2285;
 /// `interface_id` of the third version of the interface, the only one `SG_IO` takes with [`SgIoHdr`].
 const SG_INTERFACE_ID: c_int = b'S' as c_int;
@@ -652,12 +655,28 @@ pub(crate) fn identify_ioctl(file: &File) -> io::Result<((u32, u32), [u8; 256])>
     Ok(((answer.fw_status, answer.fw_detail), answer.data))
 }
 
-/// Runs `ECHO_DMA` with the seed 0. The module compares the data. The last part of the result is the CRC-32.
-pub(crate) fn echo_dma_ioctl(file: &File, len: u32) -> io::Result<((u32, u32), u32)> {
+/// The answer to `ECHO_DMA`: the status and the detail of the firmware, the CRC-32 it has counted, and whether the
+/// module has found a difference in the CRC-32 or in the data.
+pub(crate) type EchoAnswer = ((u32, u32), u32, bool);
+
+/// Runs `ECHO_DMA` with the seed 0. The module compares the data.
+pub(crate) fn echo_dma_ioctl(file: &File, len: u32) -> io::Result<EchoAnswer> {
     let mut request = IocEcho { len, ..IocEcho::default() };
     // SAFETY: the request takes the structure, whose size is in its number, and does not write past it.
-    unsafe { ioctl_pointer(file, PM8011_IOC_ECHO_DMA, &mut request) }?;
-    Ok(((request.fw_status, request.fw_detail), request.crc32))
+    let result = unsafe { ioctl_pointer(file, PM8011_IOC_ECHO_DMA, &mut request) };
+    echo_answer(result, &request)
+}
+
+/// Returns the answer in the structure. The module fills it before `EIO` as well, when the data differs; zeros mean
+/// that the controller has not completed the command.
+fn echo_answer(result: io::Result<c_int>, request: &IocEcho) -> io::Result<EchoAnswer> {
+    let is_filled = (request.fw_status, request.fw_detail, request.crc32) != (0, 0, 0);
+    let is_damaged = match result {
+        Ok(_) => false,
+        Err(error) if error.raw_os_error() == Some(EIO) && is_filled => true,
+        Err(error) => return Err(error),
+    };
+    Ok(((request.fw_status, request.fw_detail), request.crc32, is_damaged))
 }
 
 /// Runs `PHY_INFO`; the last part of the result is the table.
@@ -822,15 +841,26 @@ impl Drop for Mapping {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
     use std::fs::File;
+    use std::{env, io};
 
     use super::{
-        Mapping, SgDirection, flash_info_ioctl, flash_read_ioctl, flash_switch_bank_ioctl, flash_write_sector_ioctl,
-        sg_io, target_list_ioctl, target_reset_ioctl,
+        IocEcho, Mapping, SgDirection, echo_answer, flash_info_ioctl, flash_read_ioctl, flash_switch_bank_ioctl,
+        flash_write_sector_ioctl, sg_io, target_list_ioctl, target_reset_ioctl,
     };
 
     const ENOTTY: i32 = 25;
+
+    #[test]
+    fn a_damaged_echo_keeps_the_answer_of_the_firmware() {
+        let error = |errno| Err(io::Error::from_raw_os_error(errno));
+        let request = IocEcho { fw_detail: 7, crc32: 0x1234_5678, ..IocEcho::default() };
+        assert_eq!(echo_answer(Ok(0), &request).unwrap(), ((0, 7), 0x1234_5678, false));
+        assert_eq!(echo_answer(error(5), &request).unwrap(), ((0, 7), 0x1234_5678, true));
+        // Another error comes before the structure is filled, and so does EIO of a command without a completion.
+        assert_eq!(echo_answer(error(19), &request).unwrap_err().raw_os_error(), Some(19));
+        assert_eq!(echo_answer(error(5), &IocEcho::default()).unwrap_err().raw_os_error(), Some(5));
+    }
 
     #[test]
     fn a_file_that_is_no_device_of_the_module_takes_no_command_of_the_flash() {

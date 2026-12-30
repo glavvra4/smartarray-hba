@@ -55,7 +55,8 @@ pub(crate) fn open(path: &Path) -> Result<SgBmicDevice, FlashCommandError> {
 
 /// Writes the whole flash to a new file and describes it.
 ///
-/// The file is created before the flash is read, so an existing one costs no time. After a failure there is no file.
+/// The file is created before the flash is read, so an existing one costs no time. After a failure there is no file. A
+/// device that is no PM8011 gets no vendor command.
 pub(crate) fn dump<T: BmicTransport>(
     transport: &mut T,
     output: &Path,
@@ -63,7 +64,9 @@ pub(crate) fn dump<T: BmicTransport>(
 ) -> Result<(), FlashCommandError> {
     let failed = |source| FlashCommandError::Write { path: output.to_owned(), source };
     let mut file = File::options().write(true).create_new(true).open(output).map_err(failed)?;
-    let dumped = bmic::dump_flash_8mib(transport).map_err(FlashCommandError::from).and_then(|(running, bytes)| {
+    let read =
+        bmic::verify_controller(transport, EmbeddedPolicy::Allow).and_then(|()| bmic::dump_flash_8mib(transport));
+    let dumped = read.map_err(FlashCommandError::from).and_then(|(running, bytes)| {
         file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(failed)?;
         Ok((running, bytes))
     });
@@ -200,7 +203,7 @@ mod tests {
 
     use super::{FlashCommandError, dump, flash};
     use crate::bmic::mock::{MockBmicDevice, image};
-    use crate::bmic::{Bank, BmicError, ControllerInquiry, EmbeddedPolicy, IlaPolicy};
+    use crate::bmic::{Bank, BmicError, ControllerInquiry, EmbeddedPolicy, IlaPolicy, PciIds};
 
     /// A directory of one test, removed with it.
     struct Workdir(PathBuf);
@@ -267,6 +270,24 @@ mod tests {
         let error = dump(&mut device, &path, &mut Vec::new()).unwrap_err();
         assert!(matches!(error, FlashCommandError::Bmic(BmicError::Command { .. })), "{error}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_dump_takes_an_embedded_controller_but_no_foreign_device() {
+        let dir = Workdir::new("dump-check");
+        let path = dir.0.join("dump.bin");
+        let mut foreign = MockBmicDevice::new(Bank::First);
+        foreign.pci_ids = Some(PciIds { vendor: 0x1000, device: 0x0072, subsys_vendor: 0x1000, subsys_device: 0x3020 });
+        let error = dump(&mut foreign, &path, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, FlashCommandError::Bmic(BmicError::WrongPciDevice { .. })), "{error}");
+        assert!(foreign.commands.is_empty() && !path.exists());
+
+        let mut embedded = MockBmicDevice::new(Bank::First);
+        embedded.pci_ids =
+            Some(PciIds { vendor: 0x103c, device: 0x323a, subsys_vendor: 0x103c, subsys_device: 0x3245 });
+        embedded.inquiry = Some(ControllerInquiry { vendor: "HP".to_owned(), product: "P410i".to_owned() });
+        dump(&mut embedded, &path, &mut Vec::new()).unwrap();
+        assert!(fs::read(&path).unwrap() == embedded.flash);
     }
 
     #[test]

@@ -102,6 +102,8 @@ pub(crate) enum ClientError {
     EchoCrc { expected: u32, actual: u32 },
     /// The data has come back changed.
     EchoData { offset: usize, expected: u8, actual: u8 },
+    /// The module has found that the data has come back changed; it does not tell where.
+    EchoReturn,
     /// A SATA disk has returned an error.
     Ata { status: u8, error: u8 },
     /// A SAS disk has returned a status other than GOOD.
@@ -161,6 +163,7 @@ impl fmt::Display for ClientError {
             Self::EchoData { offset, expected, actual } => {
                 write!(f, "card-to-host DMA write: byte {offset} is {actual:#04x}, expected {expected:#04x}")
             }
+            Self::EchoReturn => f.write_str("card-to-host DMA write: returned data does not match what was sent"),
             Self::Ata { status, error } => write!(f, "SATA disk error: status {status:#04x}, error {error:#04x}"),
             Self::Scsi { status, sense } => write!(f, "SAS disk error: status {status:#04x}, sense {sense:02x?}"),
             Self::ShortData { missing } => write!(f, "device returned {missing} fewer bytes than expected"),
@@ -622,6 +625,64 @@ const fn echo_byte(index: usize) -> u8 {
     (index.wrapping_mul(31) + (index >> 8)) as u8
 }
 
+/// Returns the CRC-32 of the pattern of `ECHO_DMA`, which the module `pm8011_hba` sends as well.
+pub(crate) fn echo_crc(len: u32) -> u32 {
+    let pattern: Vec<u8> = (0..len as usize).map(echo_byte).collect();
+    crc32(&pattern)
+}
+
+/// Returns the error of a SATA disk by the detail of the completion.
+pub(crate) fn ata_error(detail: u32) -> ClientError {
+    let detail = StpDetail::from_raw(detail);
+    ClientError::Ata { status: detail.status, error: detail.error }
+}
+
+/// The commands of a card whose queue works; those of its flash are in [`FlashBackend`].
+pub(crate) trait CardBackend: FlashBackend {
+    /// Returns the capabilities of the firmware as they are now: `LOAD_WCS` adds some.
+    fn capabilities(&mut self) -> Result<Capabilities, ClientError>;
+
+    /// Runs `IDENTIFY_CONTROLLER`.
+    fn identify(&mut self) -> Result<IdentifyData, ClientError>;
+
+    /// Runs `PHY_INFO`.
+    fn phy_info(&mut self) -> Result<PhyInfoTable, ClientError>;
+
+    /// Sends `len` bytes to the card and back and compares them.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::EchoCrc`] when the way to the card is bad, [`ClientError::EchoData`] or
+    /// [`ClientError::EchoReturn`] when the way back is.
+    fn echo_dma(&mut self, len: u32) -> Result<EchoReport, ClientError>;
+
+    /// Gives the firmware the microcode of the SAS block. The links of the disks come up later.
+    fn load_wcs(&mut self, microcode: &[u8; WCS_SIZE]) -> Result<WcsReport, ClientError>;
+
+    /// Runs an action of `PHY_CONTROL`; the rate mask 0 keeps the rates. The link comes up later: see `PHY_INFO`.
+    fn phy_control(&mut self, phy: PhyId, action: PhyAction, rate_mask: u8) -> Result<(), ClientError>;
+
+    /// Runs `TARGET_LIST` and returns all direct-attach and expander-attached targets known to the firmware.
+    fn target_list(&mut self) -> Result<TargetList, ClientError>;
+
+    /// Runs `TARGET_RESET` on one target identified by its ITCT handle (`8..=255`).
+    fn target_reset(&mut self, handle: TargetHandle, action: TargetResetAction) -> Result<(), ClientError>;
+
+    /// Runs IDENTIFY DEVICE on the SATA disk at `target` (HBA PHY `0..=7` or ITCT handle `8..=255`).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Ata`] when the disk fails the command.
+    fn sat_identify(&mut self, target: TargetId) -> Result<AtaIdentity, ClientError>;
+
+    /// Runs INQUIRY on unit 0 of the SAS disk at `target` (HBA PHY `0..=7` or ITCT handle `8..=255`).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Scsi`] when the disk fails the command.
+    fn scsi_inquiry(&mut self, target: TargetId) -> Result<ScsiIdentity, ClientError>;
+}
+
 /// A card with a working queue. The commands run one at a time; the drop stops the queue.
 #[derive(Debug)]
 pub(crate) struct Session<T: BarTransport> {
@@ -641,26 +702,25 @@ impl<T: BarTransport> Session<T> {
         self.run(Sqe { flags: SqeFlags::new(Direction::None).raw(), ..Sqe::zeroed() }, Opcode::Nop)?;
         Ok(())
     }
+}
 
-    /// Runs `IDENTIFY_CONTROLLER`.
-    pub(crate) fn identify(&mut self) -> Result<IdentifyData, ClientError> {
+impl<T: BarTransport> CardBackend for Session<T> {
+    fn capabilities(&mut self) -> Result<Capabilities, ClientError> {
+        Ok(Capabilities::from_raw(self.client.table.capabilities))
+    }
+
+    fn identify(&mut self) -> Result<IdentifyData, ClientError> {
         let data = self.read_from_controller(Opcode::IdentifyController)?;
         Ok(IdentifyData::from_bytes(&data))
     }
 
-    /// Runs `PHY_INFO`.
-    pub(crate) fn phy_info(&mut self) -> Result<PhyInfoTable, ClientError> {
+    fn phy_info(&mut self) -> Result<PhyInfoTable, ClientError> {
         self.require_phys(Opcode::PhyInfo)?;
         let data = self.read_from_controller(Opcode::PhyInfo)?;
         Ok(PhyInfoTable::from_bytes(&data))
     }
 
-    /// Sends `len` bytes to the card and back and compares them.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::EchoCrc`] when the way to the card is bad, [`ClientError::EchoData`] when the way back is.
-    pub(crate) fn echo_dma(&mut self, len: u32) -> Result<EchoReport, ClientError> {
+    fn echo_dma(&mut self, len: u32) -> Result<EchoReport, ClientError> {
         self.require(Capabilities::ECHO_DMA, Opcode::EchoDma)?;
         if len == 0 {
             return Err(ClientError::EmptyEcho);
@@ -699,12 +759,8 @@ impl<T: BarTransport> Session<T> {
         }
     }
 
-    /// Gives the firmware the microcode of the SAS block. The links of the disks come up later.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::EchoCrc`] when the firmware has read other bytes than those of the host.
-    pub(crate) fn load_wcs(&mut self, microcode: &[u8; WCS_SIZE]) -> Result<WcsReport, ClientError> {
+    /// Fails with [`ClientError::EchoCrc`] when the firmware has read other bytes than those of the host.
+    fn load_wcs(&mut self, microcode: &[u8; WCS_SIZE]) -> Result<WcsReport, ClientError> {
         self.require(Capabilities::LOAD_WCS, Opcode::LoadWcs)?;
         let buffer = self.client.transport.alloc_dma(WCS_SIZE)?;
         self.client.transport.write_dma(buffer, 0, microcode);
@@ -724,8 +780,7 @@ impl<T: BarTransport> Session<T> {
         Ok(WcsReport { crc: actual, capabilities: self.client.table.capabilities })
     }
 
-    /// Runs an action of `PHY_CONTROL`. The link comes up later, which `PHY_INFO` shows.
-    pub(crate) fn phy_control(&mut self, phy: PhyId, action: PhyAction, rate_mask: u8) -> Result<(), ClientError> {
+    fn phy_control(&mut self, phy: PhyId, action: PhyAction, rate_mask: u8) -> Result<(), ClientError> {
         self.require_phys(Opcode::PhyControl)?;
         let cmd = PhyControlCmd { action: action as u8, rate_mask, ..PhyControlCmd::zeroed() };
         let sqe = Sqe {
@@ -738,25 +793,25 @@ impl<T: BarTransport> Session<T> {
         Ok(())
     }
 
-    /// Runs `TARGET_LIST` and returns all direct-attach and expander-attached targets known to the firmware.
-    pub(crate) fn target_list(&mut self) -> Result<TargetList, ClientError> {
+    fn target_list(&mut self) -> Result<TargetList, ClientError> {
         self.require(Capabilities::EXPANDER, Opcode::TargetList)?;
-        let buffer = self.client.transport.alloc_dma(TARGET_LIST_BUF_SIZE)?;
+        // The firmware returns as many targets as the buffer holds.
+        let len = TARGET_LIST_BUF_SIZE.min(self.client.table.max_transfer_bytes as usize);
+        let buffer = self.client.transport.alloc_dma(len)?;
         let sqe = Sqe {
             flags: SqeFlags::new(Direction::FromDevice).raw(),
-            data_len: TARGET_LIST_BUF_SIZE as u32,
+            data_len: len as u32,
             sgl_addr: buffer.iova(),
             ..Sqe::zeroed()
         };
         let cqe = self.run(sqe, Opcode::TargetList)?;
-        let written = TARGET_LIST_BUF_SIZE.saturating_sub(cqe.residual as usize);
+        let written = len.saturating_sub(cqe.residual as usize);
         let mut raw = vec![0; written];
         self.client.transport.read_dma(buffer, 0, &mut raw);
         TargetList::parse(&raw)
     }
 
-    /// Runs `TARGET_RESET` on one target identified by its ITCT handle (`8..=255`).
-    pub(crate) fn target_reset(&mut self, handle: TargetHandle, action: TargetResetAction) -> Result<(), ClientError> {
+    fn target_reset(&mut self, handle: TargetHandle, action: TargetResetAction) -> Result<(), ClientError> {
         self.require(Capabilities::EXPANDER, Opcode::TargetReset)?;
         let cmd = TargetResetCmd { action: action as u8, ..TargetResetCmd::zeroed() };
         let sqe = Sqe {
@@ -769,23 +824,20 @@ impl<T: BarTransport> Session<T> {
         Ok(())
     }
 
-    /// Runs IDENTIFY DEVICE on the SATA disk at `target` (HBA PHY `0..=7` or ITCT handle `8..=255`).
-    pub(crate) fn sat_identify(&mut self, target: TargetId) -> Result<AtaIdentity, ClientError> {
+    fn sat_identify(&mut self, target: TargetId) -> Result<AtaIdentity, ClientError> {
         self.require(Capabilities::SAS_STP, Opcode::StpExec)?;
         let mut cmd = StpExecCmd { protocol: StpProtocol::Pio as u8, ..StpExecCmd::zeroed() };
         cmd.aux_len = FIS_SIZE as u16;
         cmd.fis[..3].copy_from_slice(&[FIS_REG_H2D, FIS_COMMAND, ATA_CMD_IDENTIFY_DEVICE]);
         let (cqe, code, data, _) = self.read_from_disk(target, Opcode::StpExec, cmd.to_bytes(), FIS_SIZE)?;
         if code == StatusCode::DeviceError {
-            let detail = StpDetail::from_raw(cqe.detail);
-            return Err(ClientError::Ata { status: detail.status, error: detail.error });
+            return Err(ata_error(cqe.detail));
         }
         check_length(&cqe)?;
         AtaIdentity::parse(&data)
     }
 
-    /// Runs INQUIRY on unit 0 of the SAS disk at `target` (HBA PHY `0..=7` or ITCT handle `8..=255`).
-    pub(crate) fn scsi_inquiry(&mut self, target: TargetId) -> Result<ScsiIdentity, ClientError> {
+    fn scsi_inquiry(&mut self, target: TargetId) -> Result<ScsiIdentity, ClientError> {
         self.require(Capabilities::SAS_SSP, Opcode::SspExec)?;
         let mut cmd = SspExecCmd {
             task_attr: TaskAttribute::Simple as u8,
@@ -806,7 +858,9 @@ impl<T: BarTransport> Session<T> {
         check_length(&cqe)?;
         Ok(ScsiIdentity::parse(&data))
     }
+}
 
+impl<T: BarTransport> Session<T> {
     fn require(&self, capability: Capabilities, opcode: Opcode) -> Result<(), ClientError> {
         let capabilities = Capabilities::from_raw(self.client.table.capabilities);
         if capabilities.contains(capability) { Ok(()) } else { Err(ClientError::Unsupported(opcode)) }

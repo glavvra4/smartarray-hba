@@ -1,6 +1,6 @@
 //! The userspace bench of a card: one command to the firmware PM8011-HBA, over VFIO or straight through BAR0 without a
-//! kernel driver, or to its flash through the module `pm8011_hba`; or the read and the write of the flash of a card
-//! with the stock firmware over SCSI generic.
+//! kernel driver, or through the module `pm8011_hba`; or the read and the write of the flash of a card with the stock
+//! firmware over SCSI generic.
 //!
 //! The specification of the protocol is `docs/protocol.md`; how to give a card to VFIO is in `driver/README.md`, and
 //! flashing/recovery guides are in `docs/getting-started.md` and `docs/recovery.md`.
@@ -10,34 +10,30 @@ mod bmic;
 mod card_command;
 mod client;
 mod flash_command;
-mod kernel_card;
-mod kernel_flash;
+mod kernel_device;
 #[allow(unsafe_code)]
 mod sys;
 mod transport;
 
 use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use pm8011_proto::board::BoardId;
 use pm8011_proto::cfg::{Capabilities, CfgTable, FwVersion, IdentifyData};
 use pm8011_proto::flash::FlashBank;
 use pm8011_proto::regs::FwState;
-use pm8011_proto::sas::{LinkRate, LinkState, MAX_PHYS, NO_PORT, PhyAction, PhyInfoTable, PhyProtocol};
+use pm8011_proto::sas::{DfeState, LinkState, MAX_PHYS, NO_DLEV, NO_PORT, PhyAction, PhyInfoEntry, PhyInfoTable};
 
-use crate::args::{
-    Action, Args, Bar0Command, Command, Invocation, KernelCardCommand, KernelFlashCommand, PciAddress, USAGE,
-};
+use crate::args::{Action, Args, Bar0Command, Command, Invocation, PciAddress, USAGE};
+use crate::bmic::EmbeddedPolicy;
 use crate::card_command::{
-    CardError, describe_flash, describe_target_list, print, read_flash, read_flash_with, read_microcode, start,
-    update_inactive, update_inactive_with,
+    CardError, describe_flash, describe_protocol, describe_rate, describe_target_list, print, read_flash,
+    read_microcode, start, update_inactive,
 };
-use crate::client::{
-    Client, ClientError, FirmwareLog, FlashBackend, Session, TargetId, printable, switch_bank_checked,
-};
-use crate::kernel_card::KernelCard;
-use crate::kernel_flash::KernelFlashDevice;
+use crate::client::{CardBackend, Client, ClientError, FirmwareLog, Session, TargetId, printable, switch_bank_checked};
+use crate::kernel_device::KernelDevice;
 use crate::transport::{BarTransport, SysfsBarDevice, VfioDevice};
 
 /// The exit code after a failure of the card, of the access to it, of a file or of the output.
@@ -69,15 +65,12 @@ fn execute(invocation: &Invocation) -> Result<(), String> {
         Invocation::Card(_) if cfg!(not(target_arch = "x86_64")) => {
             Err("vfio-pci commands are only supported on x86_64".to_owned())
         }
-        Invocation::KernelCard { device, command } => {
-            run_on_module(device, command, &mut out).map_err(|error| error.to_string())
-        }
         Invocation::Card(args) => run_on_card(args, &mut out).map_err(|error| error.to_string()),
         Invocation::Bar0 { address, command } => {
             run_on_bar0(address, *command, &mut out).map_err(|error| error.to_string())
         }
         Invocation::Kernel { device, command } => {
-            run_on_flash(|| Ok(KernelFlashDevice::open(device)?), command, &mut out).map_err(|error| error.to_string())
+            run(Module(device), command, &mut out).map_err(|error| error.to_string())
         }
         Invocation::BmicDump { device, output } => flash_command::open(device)
             .and_then(|mut device| flash_command::dump(&mut device, output, &mut out))
@@ -89,157 +82,140 @@ fn execute(invocation: &Invocation) -> Result<(), String> {
 }
 
 fn run_on_card(args: &Args, out: &mut impl Write) -> Result<(), CardError> {
-    run(VfioDevice::open(args.group, &args.address, args.bus_reset)?, Some(args.address.as_str()), &args.command, out)
+    let transport = VfioDevice::open(args.group, &args.address, args.bus_reset)?;
+    run(Direct { transport, pci_bdf: args.address.as_str() }, &args.command, out)
 }
 
 fn run_on_bar0(address: &PciAddress, command: Bar0Command, out: &mut impl Write) -> Result<(), CardError> {
-    run(SysfsBarDevice::open(address, command.needs_write())?, Some(address.as_str()), &Command::from(command), out)
+    let transport = SysfsBarDevice::open(address, command.needs_write())?;
+    run(Direct { transport, pci_bdf: address.as_str() }, &Command::from(command), out)
 }
 
-/// Runs the command on the card of the module and prints its result.
-fn run_on_module(device: &std::path::Path, command: &KernelCardCommand, out: &mut impl Write) -> Result<(), CardError> {
-    let card = KernelCard::open(device)?;
-    let text = match command {
-        KernelCardCommand::Probe => {
-            let info = card.info()?;
-            let state = match info.state {
-                0 => "running",
-                1 => "stopped after fault",
-                2 => "failed to start; only probe, read-log and emergency-switch-bank are available",
-                _ => "disconnected",
-            };
-            let table = CfgTable::from_bytes(&info.cfg_table);
-            let bits = info.dma_mask_bits;
-            format!(
-                "Driver:       {state}, {bits}-bit DMA\n{}",
-                describe_card(&table, FwState::from_raw(info.scratchpad))
-            )
-        }
-        KernelCardCommand::ReadLog => {
-            let (log, is_overwritten) = card.read_log()?;
-            let mark = if is_overwritten {
-                "*** firmware wrote to log while reading; text may be incomplete ***\n"
-            } else {
-                ""
-            };
-            format!("{mark}{}", describe_log(&log))
-        }
-        KernelCardCommand::Identify => describe_controller(&card.identify()?),
-        KernelCardCommand::EchoDma(len) => {
-            let report = card.echo_dma(*len)?;
-            format!("ECHO_DMA: {} bytes, CRC-32 {:#010x}, data matched\n", report.len, report.crc)
-        }
-        KernelCardCommand::PhyInfo => describe_phys(&card.phy_info()?),
-        KernelCardCommand::PhyReset(phy) => {
-            card.phy_control(*phy, PhyAction::HardReset, 0)?;
-            format!("PHY {phy}: HARD_RESET completed; check link state with phy-info\n")
-        }
-        KernelCardCommand::PhyControl { phy, action, rate_mask } => {
-            card.phy_control(*phy, *action, *rate_mask)?;
-            format!("PHY {phy}: {action:?} (rate_mask {rate_mask:#04x}) completed; check link state with phy-info\n")
-        }
-        KernelCardCommand::TargetList => describe_target_list(&card.target_list()?),
-        KernelCardCommand::TargetReset { handle, action } => {
-            card.target_reset(*handle, *action)?;
-            format!("Target {handle}: {action:?} completed\n")
-        }
-        KernelCardCommand::SatIdentify(target) => {
-            let disk = card.sat_identify(*target)?;
-            let (model, serial, firmware, sectors) = (disk.model, disk.serial, disk.firmware, disk.sectors);
-            let label = target_label(*target);
-            format!("{label}: SATA {model}, serial {serial}, firmware {firmware}, {sectors} sectors\n")
-        }
-        KernelCardCommand::ScsiInquiry(target) => {
-            let disk = card.scsi_inquiry(*target)?;
-            let (vendor, product, revision, kind) = (disk.vendor, disk.product, disk.revision, disk.device_type);
-            let label = target_label(*target);
-            format!("{label}: SAS {vendor} {product}, firmware {revision}, device type {kind:#04x}\n")
-        }
-        KernelCardCommand::LoadWcs(path) => {
-            let report = card.load_wcs(&read_microcode(path)?)?;
-            let capabilities = describe_capabilities(report.capabilities);
-            format!("LOAD_WCS: CRC-32 {:#010x}\nCapabilities: {capabilities}\n", report.crc)
-        }
-        KernelCardCommand::EmergencySwitchBank(bank) => {
-            let fw_state = card.emergency_switch_bank(*bank)?;
-            describe_emergency_choice(*bank, fw_state)
-        }
-    };
-    print(out, &text)
+/// A way to a card. Here is what every way does by itself, [`run`] does the rest.
+trait CardAccess {
+    /// The card with a working queue.
+    type Backend: CardBackend;
+
+    /// Returns the text about the card.
+    fn probe(self) -> Result<String, CardError>;
+
+    /// Returns the text of the log.
+    fn read_log(self) -> Result<String, CardError>;
+
+    /// Chooses the bank without a queue: the firmware may have stopped because its DMA does not work. Returns the state
+    /// of the firmware.
+    fn emergency_switch_bank(self, bank: FlashBank, embedded: EmbeddedPolicy) -> Result<u32, CardError>;
+
+    /// Gives the card for the commands of the queue.
+    fn open(self) -> Result<Self::Backend, CardError>;
 }
 
-/// Runs the command on the flash that `open` gives and prints its result.
-fn run_on_flash<B: FlashBackend>(
-    open: impl FnOnce() -> Result<B, CardError>,
-    command: &KernelFlashCommand,
-    out: &mut impl Write,
-) -> Result<(), CardError> {
-    match command {
-        KernelFlashCommand::Info => print(out, &describe_flash(&open()?.flash_info()?)),
-        KernelFlashCommand::Read { range, output } => read_flash_with(open, *range, output, out),
-        KernelFlashCommand::SwitchBank { bank, embedded } => {
-            switch_bank_checked(&mut open()?, *bank, *embedded)?;
-            print(out, &describe_choice(*bank))
-        }
-        KernelFlashCommand::UpdateInactive { image, embedded } => update_inactive_with(open, image, *embedded, out),
+/// The card itself, without a driver of the kernel.
+struct Direct<'a, T> {
+    transport: T,
+    pci_bdf: &'a str,
+}
+
+impl<T: BarTransport> Direct<'_, T> {
+    fn client(self) -> Result<Client<T>, ClientError> {
+        Ok(Client::probe(self.transport)?.with_pci_bdf(self.pci_bdf))
+    }
+}
+
+impl<T: BarTransport> CardAccess for Direct<'_, T> {
+    type Backend = Session<T>;
+
+    fn probe(self) -> Result<String, CardError> {
+        let mut client = self.client()?;
+        let state = client.state();
+        Ok(describe_card(client.table(), state))
+    }
+
+    /// The probe would wait for a firmware that has stopped during the boot.
+    fn read_log(mut self) -> Result<String, CardError> {
+        Ok(describe_log(&FirmwareLog::read(&mut self.transport)?))
+    }
+
+    fn emergency_switch_bank(self, bank: FlashBank, embedded: EmbeddedPolicy) -> Result<u32, CardError> {
+        Ok(self.client()?.emergency_switch_bank(bank, embedded)?)
+    }
+
+    fn open(self) -> Result<Session<T>, CardError> {
+        Ok(start(self.client()?)?)
+    }
+}
+
+/// The card of the module `pm8011_hba`, by its character device.
+struct Module<'a>(&'a Path);
+
+impl CardAccess for Module<'_> {
+    type Backend = KernelDevice;
+
+    fn probe(self) -> Result<String, CardError> {
+        let info = self.open()?.info()?;
+        let state = match info.state {
+            0 => "running",
+            1 => "stopped after fault",
+            2 => "failed to start; only probe, read-log and emergency-switch-bank are available",
+            _ => "disconnected",
+        };
+        let card = describe_card(&CfgTable::from_bytes(&info.cfg_table), FwState::from_raw(info.scratchpad));
+        Ok(format!("Driver:       {state}, {}-bit DMA\n{card}", info.dma_mask_bits))
+    }
+
+    fn read_log(self) -> Result<String, CardError> {
+        let (log, is_overwritten) = self.open()?.read_log()?;
+        let mark =
+            if is_overwritten { "*** firmware wrote to log while reading; text may be incomplete ***\n" } else { "" };
+        Ok(format!("{mark}{}", describe_log(&log)))
+    }
+
+    fn emergency_switch_bank(self, bank: FlashBank, embedded: EmbeddedPolicy) -> Result<u32, CardError> {
+        Ok(self.open()?.emergency_switch_bank(bank, embedded)?)
+    }
+
+    fn open(self) -> Result<KernelDevice, CardError> {
+        Ok(KernelDevice::open(self.0)?)
     }
 }
 
 /// Runs the command on the card and prints its result.
-fn run<T: BarTransport>(
-    mut transport: T,
-    pci_bdf: Option<&str>,
-    command: &Command,
-    out: &mut impl Write,
-) -> Result<(), CardError> {
-    let probe = |transport: T| -> Result<Client<T>, ClientError> {
-        let client = Client::probe(transport)?;
-        Ok(match pci_bdf {
-            Some(bdf) => client.with_pci_bdf(bdf),
-            None => client,
-        })
-    };
+fn run(access: impl CardAccess, command: &Command, out: &mut impl Write) -> Result<(), CardError> {
     match command {
-        Command::Probe => {
-            let mut client = probe(transport)?;
-            let state = client.state();
-            print(out, &describe_card(client.table(), state))
-        }
-        // The probe would wait for a firmware that has stopped during the boot.
-        Command::ReadLog => print(out, &describe_log(&FirmwareLog::read(&mut transport)?)),
-        Command::Run(action) => {
-            let mut session = start(probe(transport)?)?;
-            print(out, &run_action(&mut session, *action)?)
-        }
+        Command::Probe => print(out, &access.probe()?),
+        Command::ReadLog => print(out, &access.read_log()?),
+        Command::Run(action) => print(out, &run_action(&mut access.open()?, *action)?),
         Command::LoadWcs(path) => {
             let microcode = read_microcode(path)?;
-            let report = start(probe(transport)?)?.load_wcs(&microcode)?;
+            let report = access.open()?.load_wcs(&microcode)?;
             let capabilities = describe_capabilities(report.capabilities);
             print(out, &format!("LOAD_WCS: CRC-32 {:#010x}\nCapabilities: {capabilities}\n", report.crc))
         }
-        Command::FlashRead { range, output } => read_flash(probe(transport)?, *range, output, out),
+        Command::FlashRead { range, output } => read_flash(|| access.open(), *range, output, out),
         Command::FlashSwitchBank { bank, embedded } => {
-            start(probe(transport)?)?.switch_bank(*bank, *embedded)?;
+            switch_bank_checked(&mut access.open()?, *bank, *embedded)?;
             print(out, &describe_choice(*bank))
         }
-        Command::FlashUpdateInactive { image, embedded } => update_inactive(probe(transport)?, image, *embedded, out),
-        // No queue is started: the firmware may have stopped because its DMA does not work.
-        Command::EmergencySwitchBank(bank) => {
-            let fw_state = probe(transport)?.emergency_switch_bank(*bank)?;
+        Command::FlashUpdateInactive { image, embedded } => update_inactive(|| access.open(), image, *embedded, out),
+        Command::EmergencySwitchBank { bank, embedded } => {
+            let fw_state = access.emergency_switch_bank(*bank, *embedded)?;
             print(out, &describe_emergency_choice(*bank, fw_state))
         }
     }
 }
 
 /// Runs the command in the queue and returns the text to print.
-fn run_action<T: BarTransport>(session: &mut Session<T>, action: Action) -> Result<String, ClientError> {
+fn run_action(session: &mut impl CardBackend, action: Action) -> Result<String, ClientError> {
     Ok(match action {
         Action::Identify => describe_controller(&session.identify()?),
         Action::EchoDma(len) => {
             let report = session.echo_dma(len)?;
             format!("ECHO_DMA: {} bytes, CRC-32 {:#010x}, data matched\n", report.len, report.crc)
         }
-        Action::PhyInfo => describe_phys(&session.phy_info()?),
+        Action::PhyInfo => {
+            let has_dfe = session.capabilities()?.contains(Capabilities::DFE);
+            describe_phys(&session.phy_info()?, has_dfe)
+        }
         Action::PhyReset(phy) => {
             session.phy_control(phy, PhyAction::HardReset, 0)?;
             format!("PHY {phy}: HARD_RESET completed; check link state with phy-info\n")
@@ -313,6 +289,7 @@ fn describe_capabilities(raw: u64) -> String {
         (Capabilities::EMERGENCY_BANK_SWITCH, "EMERGENCY_BANK_SWITCH"),
         (Capabilities::AEN, "AEN"),
         (Capabilities::EXPANDER, "EXPANDER"),
+        (Capabilities::DFE, "DFE"),
     ]
     .into_iter()
     .filter(|(capability, _)| Capabilities::from_raw(raw).contains(*capability))
@@ -350,9 +327,32 @@ fn describe_controller(data: &IdentifyData) -> String {
     .concat()
 }
 
-fn describe_phys(table: &PhyInfoTable) -> String {
+/// Returns the state of the receiver and its parameters, if it has any: all of them, as a tap of 0 is a value too. The
+/// module prints the same in `phy_info` of sysfs.
+fn describe_dfe(phy: &PhyInfoEntry, has_dfe: bool) -> String {
+    if !has_dfe {
+        return "-".to_owned();
+    }
+    let state = match DfeState::from_raw(phy.dfe_state) {
+        Some(DfeState::Idle) => "idle",
+        Some(DfeState::Armed6g) => "armed",
+        Some(DfeState::CtlePhase) => "ctle",
+        Some(DfeState::SatRecovery) => "sat",
+        Some(DfeState::NormalSettle) => "settle",
+        Some(DfeState::Done) => "done",
+        None => "?",
+    };
+    let (gain, pi, h1, h2) = (phy.dfe_ctle_gain, phy.dfe_pi_offset, phy.dfe_h1, phy.dfe_h2);
+    if (gain, pi, h1, h2) == (0, 0, 0, 0) && matches!(phy.dfe_dlev, 0 | NO_DLEV) {
+        return state.to_owned();
+    }
+    let dlev = if phy.dfe_dlev == NO_DLEV { "-".to_owned() } else { phy.dfe_dlev.to_string() };
+    format!("{state} ctle={gain:#04x} pi={pi} dlev={dlev} h1={h1} h2={h2}")
+}
+
+fn describe_phys(table: &PhyInfoTable, has_dfe: bool) -> String {
     let mut text =
-        "phy link     rate protocol handle port mask sas_address      invalid disparity sync reset\n".to_owned();
+        "phy link     rate protocol handle port mask sas_address      invalid disparity sync reset dfe\n".to_owned();
     for phy in &table.entries {
         let link = match LinkState::from_raw(phy.link_state) {
             Some(LinkState::Disabled) => "disabled",
@@ -360,20 +360,7 @@ fn describe_phys(table: &PhyInfoTable) -> String {
             Some(LinkState::Up) => "up",
             None => "?",
         };
-        let rate = match LinkRate::from_raw(phy.link_rate) {
-            Some(LinkRate::Unknown) => "-",
-            Some(LinkRate::Gen1) => "1.5G",
-            Some(LinkRate::Gen2) => "3.0G",
-            Some(LinkRate::Gen3) => "6.0G",
-            None => "?",
-        };
-        let protocol = match PhyProtocol::from_raw(phy.protocol) {
-            Some(PhyProtocol::None) => "-",
-            Some(PhyProtocol::Sata) => "sata",
-            Some(PhyProtocol::SasSsp) => "sas",
-            Some(PhyProtocol::SasExpander) => "expander",
-            None => "?",
-        };
+        let (rate, protocol) = (describe_rate(phy.link_rate), describe_protocol(phy.protocol));
         let port = if phy.port_id != NO_PORT && usize::from(phy.port_id) < MAX_PHYS && phy.port_phy_mask != 0 {
             phy.port_id.to_string()
         } else {
@@ -384,28 +371,29 @@ fn describe_phys(table: &PhyInfoTable) -> String {
         let device = format!("{link:<8} {rate:<4} {protocol:<8} {handle:04x}   {port:<4} {mask:<4} {address:016x}");
         let (invalid, disparity) = (phy.invalid_dword_count, phy.running_disparity_count);
         let (sync, reset) = (phy.loss_of_sync_count, phy.phy_reset_failed_count);
-        text += &format!("{:<3} {device} {invalid:<7} {disparity:<9} {sync:<4} {reset}\n", phy.phy_id);
+        let dfe = describe_dfe(phy, has_dfe);
+        text += &format!("{:<3} {device} {invalid:<7} {disparity:<9} {sync:<4} {reset:<5} {dfe}\n", phy.phy_id);
     }
     text
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::{env, fs, process};
 
     use pm8011_proto::cfg::Capabilities;
     use pm8011_proto::flash::FlashBank;
-    use pm8011_proto::sas::TargetResetAction;
+    use pm8011_proto::sas::{PhyInfoEntry, TargetResetAction};
 
-    use super::{Action, CardError, Command, KernelFlashCommand, run_on_flash, start};
+    use super::{Action, CardError, Command, Direct, Module, describe_dfe};
     use crate::bmic::EmbeddedPolicy;
-    use crate::client::{Client, PhyId, TargetHandle, TargetId};
+    use crate::client::{PhyId, TargetHandle, TargetId};
     use crate::transport::mock::{Fault, MockDevice};
 
     fn run(device: MockDevice, command: Command) -> Result<String, CardError> {
         let mut out = Vec::new();
-        super::run(device, Some("0000:01:00.0"), &command, &mut out)?;
+        super::run(Direct { transport: device, pci_bdf: "0000:01:00.0" }, &command, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -505,21 +493,14 @@ mod tests {
     }
 
     #[test]
-    fn a_command_of_the_flash_prints_the_same_for_every_way_to_it() {
-        for (kernel, card_cmd, selected) in [
-            (KernelFlashCommand::Info, Command::Run(Action::FlashInfo), 2),
-            (
-                KernelFlashCommand::SwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse },
-                Command::FlashSwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse },
-                1,
-            ),
-        ] {
-            let device = MockDevice::autonomous(2);
-            let mut out = Vec::new();
-            run_on_flash(|| Ok(start(Client::probe(device.clone())?)?), &kernel, &mut out).unwrap();
-            let expected = run(MockDevice::autonomous(2), card_cmd.clone()).unwrap();
-            assert_eq!(String::from_utf8(out).unwrap(), expected);
-            assert_eq!(device.card().flash[0x40_0000], selected, "{card_cmd:?}");
+    fn the_device_of_the_module_is_opened_after_the_file_of_the_command() {
+        let absent = Path::new("/nonexistent/pm8011_hba0");
+        let error = |command| super::run(Module(absent), &command, &mut Vec::new()).unwrap_err();
+        let error_of_file = error(Command::LoadWcs("/nonexistent/wcs.bin".into()));
+        assert!(matches!(error_of_file, CardError::Read { .. }), "{error_of_file}");
+        for command in [Command::Probe, Command::ReadLog, Command::Run(Action::Identify)] {
+            let text = error(command).to_string();
+            assert!(text.contains("opening \"/nonexistent/pm8011_hba0\""), "{text}");
         }
     }
 
@@ -528,7 +509,8 @@ mod tests {
         let device = MockDevice::autonomous(2);
         device.card_mut().table.capabilities |= 1 << 10;
         device.card_mut().scratchpad = 0x504d_e013;
-        let text = run(device.clone(), Command::EmergencySwitchBank(FlashBank::First)).unwrap();
+        let command = Command::EmergencySwitchBank { bank: FlashBank::First, embedded: EmbeddedPolicy::Refuse };
+        let text = run(device.clone(), command).unwrap();
         assert!(text.starts_with("Bank 1 selected for next start (fw_state 0x"), "{text}");
         assert!(!device.card().is_dma_enabled && device.card().commands.is_empty());
     }
@@ -598,15 +580,53 @@ mod tests {
         assert_eq!(lines.len(), 9);
         assert_eq!(
             lines[0],
-            "phy link     rate protocol handle port mask sas_address      invalid disparity sync reset"
+            "phy link     rate protocol handle port mask sas_address      invalid disparity sync reset dfe"
         );
-        assert_eq!(lines[1], "0   up       6.0G sata     0008   0    0x01 0000000000000000 3       0         0    0");
-        assert_eq!(lines[2], "1   up       3.0G sas      0009   1    0x02 5000c50012345678 0       0         0    0");
-        assert_eq!(lines[3], "2   down     -    -        ffff   -    -    0000000000000000 0       0         0    0");
+        assert_eq!(
+            lines[1],
+            "0   up       6.0G sata     0008   0    0x01 0000000000000000 3       0         0    0     -"
+        );
+        assert_eq!(
+            lines[2],
+            "1   up       3.0G sas      0009   1    0x02 5000c50012345678 0       0         0    0     -"
+        );
+        assert_eq!(
+            lines[3],
+            "2   down     -    -        ffff   -    -    0000000000000000 0       0         0    0     -"
+        );
 
         let device = MockDevice::with_expander();
-        device.card_mut().table.capabilities |= Capabilities::EXPANDER.raw();
-        let text = run(device, Command::Run(Action::PhyInfo)).unwrap();
+        device.card_mut().table.capabilities |= Capabilities::DFE.raw();
+        let text = run(device.clone(), Command::Run(Action::PhyInfo)).unwrap();
         assert!(text.contains("0   up       6.0G sata     0008   0    0x01"), "{text}");
+        assert!(text.lines().skip(1).all(|line| line.ends_with(" 0     idle")), "{text}");
+        let text = run(device, Command::Probe).unwrap();
+        assert!(text.contains(" EXPANDER DFE\n"), "{text}");
+    }
+
+    #[test]
+    fn the_receiver_shows_its_state_and_its_parameters() {
+        let idle = PhyInfoEntry::zeroed();
+        let done = PhyInfoEntry {
+            dfe_state: 5,
+            dfe_ctle_gain: 0x1d,
+            dfe_pi_offset: -1,
+            dfe_dlev: 31,
+            dfe_h1: -32,
+            dfe_h2: 15,
+            ..PhyInfoEntry::zeroed()
+        };
+        for (state, text) in [(0, "idle"), (1, "armed"), (2, "ctle"), (3, "sat"), (4, "settle"), (5, "done")] {
+            assert_eq!(describe_dfe(&PhyInfoEntry { dfe_state: state, ..idle.clone() }, true), text);
+        }
+        assert_eq!(describe_dfe(&PhyInfoEntry { dfe_state: 6, ..idle.clone() }, true), "?");
+        assert_eq!(describe_dfe(&done, true), "done ctle=0x1d pi=-1 dlev=31 h1=-32 h2=15");
+        assert_eq!(describe_dfe(&done, false), "-");
+        // An amplitude that is not measured is no parameter.
+        assert_eq!(describe_dfe(&PhyInfoEntry { dfe_dlev: 0xff, ..idle.clone() }, true), "idle");
+        let unmeasured = PhyInfoEntry { dfe_ctle_gain: 0x0a, dfe_dlev: 0xff, ..idle.clone() };
+        assert_eq!(describe_dfe(&unmeasured, true), "idle ctle=0x0a pi=0 dlev=- h1=0 h2=0");
+        let one_tap = PhyInfoEntry { dfe_h2: -1, ..idle };
+        assert_eq!(describe_dfe(&one_tap, true), "idle ctle=0x00 pi=0 dlev=0 h1=0 h2=-1");
     }
 }
