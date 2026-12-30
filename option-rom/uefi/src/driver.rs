@@ -63,8 +63,9 @@ const fn encode_utf16_const<const N: usize>(ascii: &[u8]) -> [Char16; N] {
     out
 }
 
-/// Formats `"PM8011 PHY N: <Model>"` as NUL-terminated UTF-16LE into `out`.
-pub fn format_child_name_utf16(phy_id: u8, model: &str, out: &mut [Char16; 64]) {
+/// Formats `"PM8011 SAS/SATA Disk <id>: <Model>"` (or `"PM8011 SAS/SATA Disk <id>"` if `model` is empty)
+/// as NUL-terminated UTF-16LE into `out`.
+pub fn format_child_name_utf16(target_id: u16, model: &str, out: &mut [Char16; 64]) {
     out.fill(0);
     let mut pos = 0usize;
     let mut push_ascii = |bytes: &[u8]| {
@@ -76,9 +77,22 @@ pub fn format_child_name_utf16(phy_id: u8, model: &str, out: &mut [Char16; 64]) 
             pos += 1;
         }
     };
-    push_ascii(b"PM8011 PHY ");
-    let digit = b'0' + (phy_id % 10);
-    push_ascii(&[digit]);
+    push_ascii(b"PM8011 SAS/SATA Disk ");
+    let mut digits = [0u8; 5];
+    let mut n = target_id;
+    let mut len = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 && len < digits.len() {
+            digits[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        digits[..len].reverse();
+    }
+    push_ascii(&digits[..len]);
     if !model.is_empty() {
         push_ascii(b": ");
         push_ascii(model.as_bytes());
@@ -440,11 +454,11 @@ extern "efiapi" fn driver_binding_start(
     }
 
     let mut reader = UefiMmioReader::new(pci_io, bs);
-    if probe_firmware_readonly(&mut reader, crate::controller::BOOT_WAIT_MS).is_err() {
+    let Ok(probed) = probe_firmware_readonly(&mut reader, crate::controller::BOOT_WAIT_MS) else {
         restore_attrs(original_attrs);
         close_pci();
         return EFI_UNSUPPORTED;
-    }
+    };
     let bar0_size = reader.bar0_size();
 
     // Firmware signature confirmed: enable PCI Bus Master and explicitly disable Dual Address Cycle (DAC) before
@@ -501,53 +515,41 @@ extern "efiapi" fn driver_binding_start(
         )
     };
     if efi_is_error(map_status) || mapped_bytes < DMA_REGION_SIZE {
-        if !dma_mapping.is_null() {
-            let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
-        }
-        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
-        restore_attrs(original_attrs);
+        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
         close_pci();
         return EFI_DEVICE_ERROR;
     }
 
     let bus = UefiPciBus { pci_io, bs, bar0_size, dma_host: dma_host.cast::<u8>(), dma_phys, dma_len: DMA_REGION_SIZE };
 
-    let Ok(mut controller) = Pm8011Controller::init(bus) else {
-        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
-        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
-        restore_attrs(original_attrs);
+    let Ok(mut controller) = Pm8011Controller::init_probed(bus, probed) else {
+        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
         close_pci();
         return EFI_DEVICE_ERROR;
     };
 
     let disks = match remaining {
         RemainingPath::End => disk::DiskList::new(),
-        RemainingPath::All | RemainingPath::Scsi { .. } => match disk::scan_disks(&mut controller) {
-            Ok(list) => list,
-            Err(_) => disk::DiskList::new(),
-        },
+        // On scan failure treat as 0 disks so Start() cleanly resets the controller and returns EFI_NOT_FOUND.
+        RemainingPath::All | RemainingPath::Scsi { .. } => disk::scan_disks(&mut controller).unwrap_or_default(),
     };
 
     // Do not hold the controller open when no matching disks are present (unless caller asked for controller-only End).
     let has_matching_disk = match remaining {
         RemainingPath::End => true,
         RemainingPath::All => !disks.is_empty(),
-        RemainingPath::Scsi { pun } => disks.iter().any(|d| d.phy_id == pun),
+        RemainingPath::Scsi { pun } => usize::from(pun) < disks.len(),
     };
     if !has_matching_disk {
         let _ = controller.soft_reset();
-        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
-        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
-        restore_attrs(original_attrs);
+        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
         close_pci();
         return EFI_NOT_FOUND;
     }
 
     let Some(ctx_ptr) = alloc_pool_typed::<ControllerContext>(bs) else {
         let _ = controller.soft_reset();
-        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
-        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
-        restore_attrs(original_attrs);
+        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
         close_pci();
         return EFI_OUT_OF_RESOURCES;
     };
@@ -572,11 +574,9 @@ extern "efiapi" fn driver_binding_start(
         unsafe {
             let mut ctx = ctx_ptr.read();
             let _ = ctx.controller.soft_reset();
-            let _ = ((*pci_io).unmap)(pci_io, ctx.dma_mapping);
-            let _ = ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, ctx.dma_host);
             let _ = ((*bs).free_pool)(ctx_ptr.cast::<c_void>());
         }
-        restore_attrs(original_attrs);
+        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
         close_pci();
         return evt_status;
     }
@@ -589,11 +589,9 @@ extern "efiapi" fn driver_binding_start(
             let _ = ((*bs).close_event)(event);
             let mut ctx = ctx_ptr.read();
             let _ = ctx.controller.soft_reset();
-            let _ = ((*pci_io).unmap)(pci_io, ctx.dma_mapping);
-            let _ = ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, ctx.dma_host);
             let _ = ((*bs).free_pool)(ctx_ptr.cast::<c_void>());
         }
-        restore_attrs(original_attrs);
+        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
         close_pci();
         return EFI_OUT_OF_RESOURCES;
     }
@@ -605,6 +603,36 @@ extern "efiapi" fn driver_binding_start(
     let parent_dp = open_parent_device_path(bs, binding_handle, controller_handle);
     attach_matching_children(bs, binding_handle, ctx_ptr, parent_dp, &disks, remaining);
     EFI_SUCCESS
+}
+
+/// Turns off bus mastering, so that no DMA of the controller reaches memory that is about to change its owner.
+fn disable_bus_master(pci_io: *mut EfiPciIoProtocol) {
+    // Best effort: when the write to the PCI command register fails, nothing else is left to stop the controller.
+    let _ = unsafe {
+        ((*pci_io).attributes)(
+            pci_io,
+            EfiPciIoProtocolAttributeOperation::Disable,
+            EFI_PCI_IO_ATTRIBUTE_BUS_MASTER,
+            null_mut(),
+        )
+    };
+}
+
+/// Frees the common DMA buffer and restores the PCI attributes, except for bus mastering, which stays off.
+///
+/// The protocol allows the host to free the memory only after a confirmed `DB_SOFT_RESET` or with bus mastering off. A
+/// hung firmware never confirms the reset, and bus mastering turned on again would let it write to the freed pages.
+fn release_dma(pci_io: *mut EfiPciIoProtocol, dma_mapping: *mut c_void, dma_host: *mut c_void, original_attrs: u64) {
+    disable_bus_master(pci_io);
+    // A failure here leaves nothing to undo, and the caller reports the error that has led to the release.
+    if !dma_mapping.is_null() {
+        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
+    }
+    if !dma_host.is_null() {
+        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
+    }
+    let attrs = original_attrs & !EFI_PCI_IO_ATTRIBUTE_BUS_MASTER;
+    let _ = unsafe { ((*pci_io).attributes)(pci_io, EfiPciIoProtocolAttributeOperation::Set, attrs, null_mut()) };
 }
 
 fn register_exit_boot_services_event(
@@ -656,29 +684,24 @@ fn open_parent_device_path(
     if efi_is_error(dp_status) { null_mut() } else { parent_dp_raw.cast::<EfiDevicePathProtocol>() }
 }
 
-fn child_exists_for_phy(ctx_ptr: *mut ControllerContext, phy_id: u8) -> bool {
-    for slot_idx in 0..MAX_DISKS {
-        if let Some(child_ptr) = unsafe { (*ctx_ptr).children[slot_idx] }
-            && unsafe { (*child_ptr).disk.phy_id } == phy_id
-        {
-            return true;
-        }
-    }
-    false
+/// Returns whether `a` and `b` are the same disk at the same place of the topology.
+fn same_disk_identity(a: &DiskInfo, b: &DiskInfo) -> bool {
+    a.port_id == b.port_id
+        && a.phy_id == b.phy_id
+        && a.behind_expander == b.behind_expander
+        && a.itct_handle == b.itct_handle
 }
 
-fn store_child_slot(ctx_ptr: *mut ControllerContext, child_ptr: *mut ChildBlockDevice) -> bool {
-    for slot_idx in 0..MAX_DISKS {
-        if unsafe { (*ctx_ptr).children[slot_idx] }.is_none() {
-            unsafe {
-                (*ctx_ptr).children[slot_idx] = Some(child_ptr);
-            }
-            return true;
-        }
-    }
-    false
+fn has_child_for_disk(ctx_ptr: *mut ControllerContext, disk: &DiskInfo) -> bool {
+    (0..MAX_DISKS)
+        .filter_map(|slot| unsafe { (*ctx_ptr).children[slot] })
+        .any(|child_ptr| same_disk_identity(unsafe { &(*child_ptr).disk }, disk))
 }
 
+/// Creates a child for every disk of `disks` that has none yet and that `remaining` asks for.
+///
+/// The PUN of a child is its slot in [`ControllerContext::children`], not the position of its disk in `disks`: a
+/// repeated `Start()` may see another set of disks, and the device paths of existing children must not change.
 fn attach_matching_children(
     bs: *mut EfiBootServices,
     binding_handle: EfiHandle,
@@ -687,23 +710,31 @@ fn attach_matching_children(
     disks: &disk::DiskList,
     remaining: RemainingPath,
 ) -> usize {
+    let mut taken: [bool; MAX_DISKS] = core::array::from_fn(|slot| unsafe { (*ctx_ptr).children[slot] }.is_some());
     let mut created = 0usize;
     for disk_info in disks.iter() {
-        if let RemainingPath::Scsi { pun } = remaining
-            && disk_info.phy_id != pun
+        if has_child_for_disk(ctx_ptr, disk_info) {
+            continue;
+        }
+        let Some(slot) = taken.iter().position(|&used| !used) else {
+            break;
+        };
+        // A slot counts as taken even when its disk is not attached here, so that a disk gets the same PUN whether
+        // `Start()` asks for all disks or for this one alone.
+        taken[slot] = true;
+        let pun = slot as u16;
+        if let RemainingPath::Scsi { pun: wanted } = remaining
+            && pun != wanted
         {
             continue;
         }
-        if child_exists_for_phy(ctx_ptr, disk_info.phy_id) {
-            continue;
-        }
-        if let Some(child_ptr) = create_child_block_device(bs, binding_handle, ctx_ptr, parent_dp, disk_info.clone()) {
-            if store_child_slot(ctx_ptr, child_ptr) {
-                created += 1;
-            } else {
-                let handle = unsafe { (*child_ptr).handle };
-                let _ = teardown_child_ptr(bs, binding_handle, ctx_ptr, child_ptr, handle);
+        if let Some(child_ptr) =
+            create_child_block_device(bs, binding_handle, ctx_ptr, parent_dp, pun, disk_info.clone())
+        {
+            unsafe {
+                (*ctx_ptr).children[slot] = Some(child_ptr);
             }
+            created += 1;
         }
     }
     created
@@ -718,7 +749,7 @@ fn start_existing_controller(
     match remaining {
         RemainingPath::End => EFI_SUCCESS,
         RemainingPath::Scsi { pun } => {
-            if child_exists_for_phy(ctx_ptr, pun) {
+            if usize::from(pun) < MAX_DISKS && unsafe { (*ctx_ptr).children[usize::from(pun)] }.is_some() {
                 return EFI_SUCCESS;
             }
             let disks = match disk::scan_disks(unsafe { &mut (*ctx_ptr).controller }) {
@@ -748,6 +779,7 @@ fn create_child_block_device(
     binding_handle: EfiHandle,
     ctx_ptr: *mut ControllerContext,
     parent_dp: *const EfiDevicePathProtocol,
+    pun: u16,
     disk_info: DiskInfo,
 ) -> Option<*mut ChildBlockDevice> {
     let parent_prefix_len = unsafe { measure_parent_prefix(parent_dp, MAX_PARENT_DP_BYTES) }.unwrap_or(0);
@@ -759,7 +791,7 @@ fn create_child_block_device(
         &[]
     };
     let out_slice = unsafe { core::slice::from_raw_parts_mut(dp_buf, dp_bytes) };
-    if append_scsi_node(parent_slice, u16::from(disk_info.phy_id), 0, out_slice).is_none() {
+    if append_scsi_node(parent_slice, pun, 0, out_slice).is_none() {
         let _ = unsafe { ((*bs).free_pool)(dp_buf.cast::<c_void>()) };
         return None;
     }
@@ -770,7 +802,7 @@ fn create_child_block_device(
     };
 
     let mut name_utf16 = [0u16; 64];
-    format_child_name_utf16(disk_info.phy_id, disk_info.model_str(), &mut name_utf16);
+    format_child_name_utf16(pun, disk_info.model_str(), &mut name_utf16);
 
     let media = EfiBlockIoMedia {
         media_id: 1,
@@ -928,20 +960,7 @@ extern "efiapi" fn driver_binding_stop(
     if !ctx.exited_boot_services {
         let _ = ctx.controller.soft_reset();
     }
-    if !ctx.dma_mapping.is_null() {
-        let _ = unsafe { ((*ctx.pci_io).unmap)(ctx.pci_io, ctx.dma_mapping) };
-    }
-    if !ctx.dma_host.is_null() {
-        let _ = unsafe { ((*ctx.pci_io).free_buffer)(ctx.pci_io, DMA_REGION_PAGES, ctx.dma_host) };
-    }
-    let _ = unsafe {
-        ((*ctx.pci_io).attributes)(
-            ctx.pci_io,
-            EfiPciIoProtocolAttributeOperation::Set,
-            ctx.original_pci_attributes,
-            null_mut(),
-        )
-    };
+    release_dma(ctx.pci_io, ctx.dma_mapping, ctx.dma_host, ctx.original_pci_attributes);
     let _ = unsafe {
         ((*bs).close_protocol)(controller_handle, &EFI_PCI_IO_PROTOCOL_GUID, binding_handle, controller_handle)
     };
@@ -1024,7 +1043,10 @@ extern "efiapi" fn exit_boot_services_callback(_event: EfiEvent, context: *mut c
     let ctx = unsafe { &mut *context.cast::<ControllerContext>() };
     if !ctx.exited_boot_services {
         // Quiesce controller DMA before handing control to the OS kernel; never call BootServices here.
-        let _ = ctx.controller.soft_reset_nosleep();
+        if ctx.controller.soft_reset_nosleep().is_err() {
+            // The OS takes over the pages of the rings, and the firmware has not confirmed that it leaves them alone.
+            disable_bus_master(ctx.pci_io);
+        }
         ctx.exited_boot_services = true;
     }
 }
@@ -1035,10 +1057,11 @@ extern "efiapi" fn block_io_reset(this: *mut EfiBlockIoProtocol, _extended_verif
     }
     let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
     let ctx = unsafe { &mut *child.controller_ctx };
-    map_reset_result(disk::flush(&mut ctx.controller, &child.disk))
+    map_flush_result(disk::flush(&mut ctx.controller, &child.disk))
 }
 
-fn map_reset_result(res: Result<(), DiskError>) -> EfiStatus {
+/// `SYNCHRONIZE CACHE(10)` is optional: a disk that rejects it as an illegal request has nothing to flush.
+fn map_flush_result(res: Result<(), DiskError>) -> EfiStatus {
     match res {
         Ok(())
         | Err(DiskError::ScsiError {
@@ -1129,10 +1152,7 @@ extern "efiapi" fn block_io_flush_blocks(this: *mut EfiBlockIoProtocol) -> EfiSt
     }
     let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
     let ctx = unsafe { &mut *child.controller_ctx };
-    match disk::flush(&mut ctx.controller, &child.disk) {
-        Ok(()) => EFI_SUCCESS,
-        Err(err) => map_disk_error(err),
-    }
+    map_flush_result(disk::flush(&mut ctx.controller, &child.disk))
 }
 
 extern "efiapi" fn component_name2_get_driver_name(
@@ -1295,45 +1315,31 @@ fn find_controller_by_handle(handle: EfiHandle) -> Option<*mut ControllerContext
 
 #[cfg(test)]
 mod tests {
+    use pm8011_proto::cfg::Capabilities;
+    use pm8011_proto::queue::StatusCode;
+    use pm8011_proto::sas::{DataPresent, SspDetail, SspExecCmd};
+
     use super::*;
+    use crate::controller::test_support::{MOCK_DMA_PHYS, MockBus, MockCommandResult};
 
     #[test]
-    fn child_name_utf16_formats_phy_and_model_with_nul_terminator() {
+    fn child_name_utf16_formats_single_and_multi_digit_target_ids_with_nul_terminator() {
+        fn utf16_eq(buf: &[Char16; 64], expected: &str) {
+            for (idx, b) in expected.bytes().enumerate() {
+                assert_eq!(buf[idx], u16::from(b), "mismatch at {idx} for {expected}");
+            }
+            assert_eq!(buf[expected.len()], 0, "missing NUL for {expected}");
+        }
+
         let mut buf = [0u16; 64];
-        format_child_name_utf16(3, "Samsung SSD 870", &mut buf);
-        let expected: [u16; 29] = [
-            b'P' as u16,
-            b'M' as u16,
-            b'8' as u16,
-            b'0' as u16,
-            b'1' as u16,
-            b'1' as u16,
-            b' ' as u16,
-            b'P' as u16,
-            b'H' as u16,
-            b'Y' as u16,
-            b' ' as u16,
-            b'3' as u16,
-            b':' as u16,
-            b' ' as u16,
-            b'S' as u16,
-            b'a' as u16,
-            b'm' as u16,
-            b's' as u16,
-            b'u' as u16,
-            b'n' as u16,
-            b'g' as u16,
-            b' ' as u16,
-            b'S' as u16,
-            b'S' as u16,
-            b'D' as u16,
-            b' ' as u16,
-            b'8' as u16,
-            b'7' as u16,
-            b'0' as u16,
-        ];
-        assert_eq!(&buf[..expected.len()], &expected);
-        assert_eq!(buf[expected.len()], 0);
+        format_child_name_utf16(0, "Samsung SSD 870", &mut buf);
+        utf16_eq(&buf, "PM8011 SAS/SATA Disk 0: Samsung SSD 870");
+
+        format_child_name_utf16(12, "SEAGATE ST300MM0006", &mut buf);
+        utf16_eq(&buf, "PM8011 SAS/SATA Disk 12: SEAGATE ST300MM0006");
+
+        format_child_name_utf16(123, "", &mut buf);
+        utf16_eq(&buf, "PM8011 SAS/SATA Disk 123");
     }
 
     #[test]
@@ -1371,20 +1377,320 @@ mod tests {
     }
 
     #[test]
-    fn reset_result_ignores_illegal_request_from_optional_synchronize_cache() {
-        assert_eq!(map_reset_result(Ok(())), EFI_SUCCESS);
-        let illegal_req = DiskError::ScsiError {
-            status: SCSI_STATUS_CHECK_CONDITION,
-            sense: Some(ScsiSense { key: SCSI_SENSE_ILLEGAL_REQUEST, asc: 0x20, ascq: 0x00 }),
-        };
-        assert_eq!(map_reset_result(Err(illegal_req)), EFI_SUCCESS);
+    fn reset_and_flush_ignore_only_an_illegal_request_from_optional_synchronize_cache() {
+        // (sense key of the answer to SYNCHRONIZE CACHE(10), expected status of both callbacks)
+        let cases =
+            [(None, EFI_SUCCESS), (Some(SCSI_SENSE_ILLEGAL_REQUEST), EFI_SUCCESS), (Some(0x03), EFI_DEVICE_ERROR)];
+        for (sense_key, expected) in cases {
+            let mut bus = MockBus::new_ready(Capabilities::SAS_SSP).with_handler(move |sqe, _data_out| {
+                assert_eq!(SspExecCmd::from_bytes(&sqe.cmd).cdb[0], 0x35);
+                let Some(key) = sense_key else {
+                    return MockCommandResult::ok();
+                };
+                let mut sense = std::vec![0u8; 18];
+                sense[0] = 0x70;
+                sense[2] = key;
+                let data_present = DataPresent::Sense as u8;
+                MockCommandResult {
+                    status: StatusCode::DeviceError,
+                    detail: SspDetail { status: SCSI_STATUS_CHECK_CONDITION, sense_len: 18, data_present }.to_raw(),
+                    aux_in: sense,
+                    ..MockCommandResult::ok()
+                }
+            });
+            let dma_host = bus.dma.as_mut_ptr();
+            let mut pci_io = pci_io_over_mock_bus(&raw mut bus);
+            let mut bs = dummy_boot_services();
+            let controller = Pm8011Controller::init(UefiPciBus {
+                pci_io: &raw mut pci_io,
+                bs: &raw mut bs,
+                bar0_size: DEFAULT_BAR0_SIZE,
+                dma_host,
+                dma_phys: MOCK_DMA_PHYS,
+                dma_len: DMA_REGION_SIZE,
+            })
+            .unwrap();
+            let mut ctx = ControllerContext {
+                controller_handle: 0x1000usize as EfiHandle,
+                pci_io: &raw mut pci_io,
+                original_pci_attributes: 0,
+                dma_host: null_mut(),
+                dma_mapping: null_mut(),
+                exit_bs_event: null_mut(),
+                exited_boot_services: false,
+                controller,
+                children: [None; MAX_DISKS],
+            };
+            let mut child = make_child(&raw mut ctx, sas_disk(0, 8));
+            let block_io = (&raw mut child).cast::<EfiBlockIoProtocol>();
 
-        let media_err = DiskError::ScsiError {
-            status: SCSI_STATUS_CHECK_CONDITION,
-            sense: Some(ScsiSense { key: 0x03, asc: 0x11, ascq: 0x00 }),
+            assert_eq!(block_io_flush_blocks(block_io), expected, "flush, sense key {sense_key:?}");
+            assert_eq!(block_io_reset(block_io, FALSE), expected, "reset, sense key {sense_key:?}");
+        }
+    }
+
+    #[test]
+    fn flush_result_keeps_errors_that_are_not_scsi_sense() {
+        assert_eq!(map_flush_result(Err(DiskError::LinkDown)), EFI_NO_MEDIA);
+    }
+
+    /// `EFI_PCI_IO_PROTOCOL` whose BAR0 is `bus`; `rom_image` carries the pointer to the accessors.
+    fn pci_io_over_mock_bus(bus: *mut MockBus) -> EfiPciIoProtocol {
+        extern "efiapi" fn mem_read(
+            this: *mut EfiPciIoProtocol,
+            _width: EfiPciIoProtocolWidth,
+            _bar: u8,
+            offset: u64,
+            _count: usize,
+            buf: *mut c_void,
+        ) -> EfiStatus {
+            let bus = unsafe { &mut *(*this).rom_image.cast::<MockBus>() };
+            unsafe { *buf.cast::<u32>() = bus.read_reg32(offset as u32).unwrap() };
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn mem_write(
+            this: *mut EfiPciIoProtocol,
+            _width: EfiPciIoProtocolWidth,
+            _bar: u8,
+            offset: u64,
+            _count: usize,
+            buf: *mut c_void,
+        ) -> EfiStatus {
+            let bus = unsafe { &mut *(*this).rom_image.cast::<MockBus>() };
+            bus.write_reg32(offset as u32, unsafe { *buf.cast::<u32>() }).unwrap();
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn no_config(
+            _: *mut EfiPciIoProtocol,
+            _: EfiPciIoProtocolWidth,
+            _: u32,
+            _: usize,
+            _: *mut c_void,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_map(
+            _: *mut EfiPciIoProtocol,
+            _: EfiPciIoProtocolOperation,
+            _: *mut c_void,
+            _: *mut usize,
+            _: *mut EfiPhysicalAddress,
+            _: *mut *mut c_void,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_unmap(_: *mut EfiPciIoProtocol, _: *mut c_void) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_alloc_buffer(
+            _: *mut EfiPciIoProtocol,
+            _: EfiAllocateType,
+            _: EfiMemoryType,
+            _: usize,
+            _: *mut *mut c_void,
+            _: u64,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_free_buffer(_: *mut EfiPciIoProtocol, _: usize, _: *mut c_void) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_flush(_: *mut EfiPciIoProtocol) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_location(
+            _: *mut EfiPciIoProtocol,
+            _: *mut usize,
+            _: *mut usize,
+            _: *mut usize,
+            _: *mut usize,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_attributes(
+            _: *mut EfiPciIoProtocol,
+            _: EfiPciIoProtocolAttributeOperation,
+            _: u64,
+            _: *mut u64,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+        extern "efiapi" fn no_bar_attributes(
+            _: *mut EfiPciIoProtocol,
+            _: u8,
+            _: *mut u64,
+            _: *mut *mut c_void,
+        ) -> EfiStatus {
+            EFI_UNSUPPORTED
+        }
+
+        EfiPciIoProtocol {
+            poll_mem: core::ptr::null(),
+            poll_io: core::ptr::null(),
+            mem: crate::efi::EfiPciIoProtocolAccess { read: mem_read, write: mem_write },
+            io: crate::efi::EfiPciIoProtocolAccess { read: mem_read, write: mem_write },
+            pci: crate::efi::EfiPciIoProtocolConfigAccess { read: no_config, write: no_config },
+            copy_mem: core::ptr::null(),
+            map: no_map,
+            unmap: no_unmap,
+            allocate_buffer: no_alloc_buffer,
+            free_buffer: no_free_buffer,
+            flush: no_flush,
+            get_location: no_location,
+            attributes: no_attributes,
+            get_bar_attributes: no_bar_attributes,
+            set_bar_attributes: core::ptr::null(),
+            rom_size: 0,
+            rom_image: bus.cast::<c_void>(),
+        }
+    }
+
+    fn sas_disk(phy_id: u8, itct_handle: u16) -> DiskInfo {
+        DiskInfo {
+            phy_id,
+            port_id: 0,
+            behind_expander: true,
+            itct_handle,
+            transport: disk::DiskTransport::Sas,
+            block_size: 512,
+            block_count: 101,
+            model: [0; 40],
+            model_len: 0,
+        }
+    }
+
+    fn make_child(ctx_ptr: *mut ControllerContext, disk: DiskInfo) -> ChildBlockDevice {
+        ChildBlockDevice {
+            block_io: EfiBlockIoProtocol {
+                revision: EFI_BLOCK_IO_PROTOCOL_REVISION,
+                media: null_mut(),
+                reset: block_io_reset,
+                read_blocks: block_io_read_blocks,
+                write_blocks: block_io_write_blocks,
+                flush_blocks: block_io_flush_blocks,
+            },
+            media: EfiBlockIoMedia {
+                media_id: 1,
+                removable_media: FALSE,
+                media_present: TRUE,
+                logical_partition: FALSE,
+                read_only: FALSE,
+                write_caching: TRUE,
+                block_size: 512,
+                io_align: 0,
+                last_block: 100,
+            },
+            handle: 0x2000usize as EfiHandle,
+            device_path: 0x3000usize as *mut EfiDevicePathProtocol,
+            controller_ctx: ctx_ptr,
+            disk,
+            name_utf16: [0; 64],
+        }
+    }
+
+    #[test]
+    fn repeated_start_keeps_the_pun_of_existing_children_when_the_disk_set_changes() {
+        use core::mem::MaybeUninit;
+        use std::boxed::Box;
+        use std::vec::Vec;
+
+        // The blocks stay allocated until the test process ends: the children live in them.
+        extern "efiapi" fn stub_alloc_pool(_: EfiMemoryType, size: usize, out: *mut *mut c_void) -> EfiStatus {
+            let block = Box::leak(std::vec![0u64; size.div_ceil(size_of::<u64>())].into_boxed_slice());
+            unsafe { *out = block.as_mut_ptr().cast::<c_void>() };
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn stub_install(
+            _handle: *mut EfiHandle,
+            _protocol: *const crate::efi::EfiGuid,
+            _iface_type: EfiInterfaceType,
+            _iface: *mut c_void,
+        ) -> EfiStatus {
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn stub_open(
+            _handle: EfiHandle,
+            _protocol: *const crate::efi::EfiGuid,
+            _iface: *mut *mut c_void,
+            _agent: EfiHandle,
+            _ctrl: EfiHandle,
+            _attrs: u32,
+        ) -> EfiStatus {
+            EFI_SUCCESS
+        }
+
+        fn disk_list(handles: &[u16]) -> disk::DiskList {
+            let mut list = disk::DiskList::new();
+            for &handle in handles {
+                assert!(list.push(sas_disk(handle as u8, handle)));
+            }
+            list
+        }
+
+        /// (slot, PUN in the device path, handle of the disk) of every child.
+        fn children(ctx_ptr: *mut ControllerContext) -> Vec<(usize, u16, u16)> {
+            let mut found = Vec::new();
+            for slot in 0..MAX_DISKS {
+                if let Some(child_ptr) = unsafe { (*ctx_ptr).children[slot] } {
+                    let node = unsafe { (*child_ptr).device_path.cast::<[u8; 8]>().read() };
+                    let handle = unsafe { (*child_ptr).disk.itct_handle };
+                    found.push((slot, u16::from_le_bytes([node[4], node[5]]), handle));
+                }
+            }
+            found
+        }
+
+        let mut bs = dummy_boot_services();
+        bs.allocate_pool = stub_alloc_pool;
+        bs.install_protocol_interface = stub_install;
+        bs.open_protocol = stub_open;
+
+        let mut ctx_uninit = MaybeUninit::<ControllerContext>::zeroed();
+        let ctx_ptr = ctx_uninit.as_mut_ptr();
+        unsafe {
+            (&raw mut (*ctx_ptr).children).write([None; MAX_DISKS]);
+        }
+        let mut start = |handles: &[u16], remaining| {
+            let binding_handle = 0x4000usize as EfiHandle;
+            attach_matching_children(
+                &raw mut bs,
+                binding_handle,
+                ctx_ptr,
+                core::ptr::null(),
+                &disk_list(handles),
+                remaining,
+            )
         };
-        assert_eq!(map_reset_result(Err(media_err)), EFI_DEVICE_ERROR);
-        assert_eq!(map_reset_result(Err(DiskError::LinkDown)), EFI_NO_MEDIA);
+
+        // One disk alone gets the PUN that it has among all of them.
+        assert_eq!(start(&[20, 21, 22], RemainingPath::Scsi { pun: 1 }), 1);
+        assert_eq!(children(ctx_ptr), [(1, 1, 21)]);
+        assert_eq!(start(&[20, 21, 22], RemainingPath::All), 2);
+        assert_eq!(children(ctx_ptr), [(0, 0, 20), (1, 1, 21), (2, 2, 22)]);
+
+        // Disk 20 is gone and disk 23 comes first: nothing moves and nothing is attached twice.
+        assert_eq!(start(&[23, 21, 22], RemainingPath::Scsi { pun: 0 }), 0);
+        assert_eq!(start(&[23, 21, 22], RemainingPath::All), 1);
+        assert_eq!(children(ctx_ptr), [(0, 0, 20), (1, 1, 21), (2, 2, 22), (3, 3, 23)]);
+
+        // A stopped child leaves its PUN to the first disk without a child.
+        drop(start);
+        unsafe {
+            (*ctx_ptr).children[1] = None;
+        }
+        let binding_handle = 0x4000usize as EfiHandle;
+        assert_eq!(
+            attach_matching_children(
+                &raw mut bs,
+                binding_handle,
+                ctx_ptr,
+                core::ptr::null(),
+                &disk_list(&[23, 24, 22]),
+                RemainingPath::Scsi { pun: 1 },
+            ),
+            1,
+        );
+        assert_eq!(children(ctx_ptr), [(0, 0, 20), (1, 1, 24), (2, 2, 22), (3, 3, 23)]);
     }
 
     #[test]
@@ -1682,40 +1988,7 @@ mod tests {
 
         let mut ctx_uninit = MaybeUninit::<ControllerContext>::zeroed();
         let ctx_ptr = ctx_uninit.as_mut_ptr();
-        let mut child = ChildBlockDevice {
-            block_io: EfiBlockIoProtocol {
-                revision: EFI_BLOCK_IO_PROTOCOL_REVISION,
-                media: null_mut(),
-                reset: block_io_reset,
-                read_blocks: block_io_read_blocks,
-                write_blocks: block_io_write_blocks,
-                flush_blocks: block_io_flush_blocks,
-            },
-            media: EfiBlockIoMedia {
-                media_id: 1,
-                removable_media: FALSE,
-                media_present: TRUE,
-                logical_partition: FALSE,
-                read_only: FALSE,
-                write_caching: TRUE,
-                block_size: 512,
-                io_align: 0,
-                last_block: 100,
-            },
-            handle: 0x2000usize as EfiHandle,
-            device_path: 0x3000usize as *mut EfiDevicePathProtocol,
-            controller_ctx: ctx_ptr,
-            disk: DiskInfo {
-                phy_id: 0,
-                itct_handle: 8,
-                transport: disk::DiskTransport::Sas,
-                block_size: 512,
-                block_count: 101,
-                model: [0; 40],
-                model_len: 0,
-            },
-            name_utf16: [0; 64],
-        };
+        let mut child = make_child(ctx_ptr, sas_disk(0, 8));
         unsafe {
             (&raw mut (*ctx_ptr).controller_handle).write(0x1000usize as EfiHandle);
             (&raw mut (*ctx_ptr).children).write([None; MAX_DISKS]);
@@ -1741,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn start_disables_dac_before_allocate_buffer_and_releases_controller_on_zero_disks() {
+    fn start_disables_dac_before_allocate_buffer_and_every_release_stops_dma_first() {
         extern crate alloc;
         use alloc::vec;
         use alloc::vec::Vec;
@@ -1758,7 +2031,31 @@ mod tests {
         static DMA_STORAGE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
         static SCRATCHPAD_VAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         static CFG_BYTES: Mutex<[u8; CfgTable::SIZE]> = Mutex::new([0u8; CfgTable::SIZE]);
-        const ORIG_ATTRS: u64 = EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
+        static DOORBELL_VAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        // Doorbell bits that the firmware never clears.
+        static STUCK_BITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        static POOL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        const RESTORED_ATTRS: u64 = EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
+        const ORIG_ATTRS: u64 = RESTORED_ATTRS | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER;
+
+        extern "efiapi" fn stub_alloc_pool(_: EfiMemoryType, size: usize, out: *mut *mut c_void) -> EfiStatus {
+            let mut pool = POOL.lock().unwrap();
+            *pool = vec![0u64; size.div_ceil(size_of::<u64>())];
+            unsafe { *out = pool.as_mut_ptr().cast::<c_void>() };
+            EFI_SUCCESS
+        }
+
+        extern "efiapi" fn stub_create_event_ex(
+            _type: u32,
+            _tpl: crate::efi::EfiTpl,
+            _notify: Option<crate::efi::EfiEventNotify>,
+            _ctx: *const c_void,
+            _group: *const crate::efi::EfiGuid,
+            event: *mut EfiEvent,
+        ) -> EfiStatus {
+            unsafe { *event = 0x2222usize as EfiEvent };
+            EFI_SUCCESS
+        }
 
         extern "efiapi" fn stub_open_proto(
             _handle: EfiHandle,
@@ -1828,7 +2125,7 @@ mod tests {
                 SCRATCHPAD => SCRATCHPAD_VAL.load(Ordering::SeqCst),
                 CTCFG_OFFSET => CTCFG_BAR0,
                 CTMEM_OFFSET => 0x1000,
-                INBOUND_DOORBELL => 0,
+                INBOUND_DOORBELL => DOORBELL_VAL.load(Ordering::SeqCst),
                 o if (0x1000..0x1000 + CfgTable::SIZE as u32).contains(&o) => {
                     let rel = (o - 0x1000) as usize;
                     let cfg = CFG_BYTES.lock().unwrap();
@@ -1852,6 +2149,7 @@ mod tests {
             let val = unsafe { *buf.cast::<u32>() };
             match off {
                 INBOUND_DOORBELL => {
+                    DOORBELL_VAL.store(val & STUCK_BITS.load(Ordering::SeqCst), Ordering::SeqCst);
                     if val & DB_CFG_COMMIT != 0 {
                         SCRATCHPAD_VAL.store(FwState::Running.to_raw(), Ordering::SeqCst);
                     }
@@ -1887,9 +2185,12 @@ mod tests {
                     if attrs & EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE != 0 {
                         TRACE.lock().unwrap().push("disable_dac");
                     }
+                    if attrs & EFI_PCI_IO_ATTRIBUTE_BUS_MASTER != 0 {
+                        TRACE.lock().unwrap().push("disable_bus_master");
+                    }
                 }
                 EfiPciIoProtocolAttributeOperation::Set => {
-                    assert_eq!(attrs, ORIG_ATTRS);
+                    assert_eq!(attrs, RESTORED_ATTRS);
                     TRACE.lock().unwrap().push("restore_attrs");
                 }
                 EfiPciIoProtocolAttributeOperation::Enable => {}
@@ -2003,6 +2304,8 @@ mod tests {
         let mut bs = dummy_boot_services();
         bs.open_protocol = stub_open_proto;
         bs.close_protocol = stub_close_proto;
+        bs.allocate_pool = stub_alloc_pool;
+        bs.create_event_ex = stub_create_event_ex;
         let prev_bs = BOOT_SERVICES.swap(&raw mut bs, Ordering::SeqCst);
 
         let mut binding = EfiDriverBindingProtocol {
@@ -2020,15 +2323,41 @@ mod tests {
         assert_eq!(driver_binding_supported(&raw mut binding, ctrl_handle, &raw mut bad_dp), EFI_UNSUPPORTED);
         assert!(TRACE.lock().unwrap().is_empty());
 
-        // Start() with 0 disks must disable DAC before AllocateBuffer, then soft_reset, free DMA, restore attrs,
-        // close PciIo, and return EFI_NOT_FOUND.
-        let status = driver_binding_start(&raw mut binding, ctrl_handle, null_mut());
-        BOOT_SERVICES.store(prev_bs, Ordering::SeqCst);
+        // Start() with 0 disks must disable DAC before AllocateBuffer, then soft_reset, turn off bus mastering, free
+        // DMA, restore attrs, close PciIo, and return EFI_NOT_FOUND. A commit and a reset that the firmware never
+        // acknowledges must end in the same release.
+        let released_start = [
+            "open_pci",
+            "disable_dac",
+            "alloc_buf",
+            "soft_reset",
+            "disable_bus_master",
+            "unmap",
+            "free_buf",
+            "restore_attrs",
+            "close_pci",
+        ];
+        for (stuck_bits, expected) in [(0, EFI_NOT_FOUND), (DB_CFG_COMMIT | DB_SOFT_RESET, EFI_DEVICE_ERROR)] {
+            TRACE.lock().unwrap().clear();
+            STUCK_BITS.store(stuck_bits, Ordering::SeqCst);
+            assert_eq!(driver_binding_start(&raw mut binding, ctrl_handle, null_mut()), expected);
+            assert_eq!(*TRACE.lock().unwrap(), released_start, "stuck doorbell bits {stuck_bits:#x}");
+        }
 
-        assert_eq!(status, EFI_NOT_FOUND);
-        assert_eq!(
-            *TRACE.lock().unwrap(),
-            ["open_pci", "disable_dac", "alloc_buf", "soft_reset", "unmap", "free_buf", "restore_attrs", "close_pci"]
-        );
+        // ExitBootServices() must turn off bus mastering when the firmware does not acknowledge the reset.
+        STUCK_BITS.store(0, Ordering::SeqCst);
+        let mut end_dp = EfiDevicePathProtocol { node_type: 0x7f, sub_type: 0xff, length: [4, 0] };
+        assert_eq!(driver_binding_start(&raw mut binding, ctrl_handle, &raw mut end_dp), EFI_SUCCESS);
+        let ctx_ptr = find_controller_by_handle(ctrl_handle).expect("a started controller is registered");
+        TRACE.lock().unwrap().clear();
+        STUCK_BITS.store(DB_SOFT_RESET, Ordering::SeqCst);
+        exit_boot_services_callback(null_mut(), ctx_ptr.cast::<c_void>());
+        assert_eq!(*TRACE.lock().unwrap(), ["soft_reset", "disable_bus_master"]);
+
+        // Stop() after that must not free the DMA buffer before bus mastering is off.
+        TRACE.lock().unwrap().clear();
+        assert_eq!(driver_binding_stop(&raw mut binding, ctrl_handle, 0, null_mut()), EFI_SUCCESS);
+        assert_eq!(*TRACE.lock().unwrap(), ["disable_bus_master", "unmap", "free_buf", "restore_attrs", "close_pci"]);
+        BOOT_SERVICES.store(prev_bs, Ordering::SeqCst);
     }
 }

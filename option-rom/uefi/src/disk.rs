@@ -1,7 +1,8 @@
 //! SATA (STP) and SAS (SSP) disk discovery and synchronous block I/O over [`Pm8011Controller`].
 //!
-//! All device commands address targets by `PhyInfoEntry::itct_handle` (never bare PHY numbers), matching both the
-//! PM8011 firmware and the Linux `pm8011_hba` driver so stale handles after a drive swap are rejected cleanly.
+//! All device commands address targets by `itct_handle` (never bare PHY numbers), matching both the PM8011 firmware
+//! and the Linux `pm8011_hba` driver so direct-attach and expander-attached drives work uniformly and stale handles
+//! after a drive swap are rejected cleanly.
 
 use core::fmt;
 
@@ -9,13 +10,14 @@ use pm8011_proto::cfg::Capabilities;
 use pm8011_proto::queue::{Direction, Opcode, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::sas::{
     DataPresent, FIS_REG_H2D, FIS_SIZE, LinkState, MAX_PHYS, MAX_SENSE_SIZE, NO_HANDLE, PhyInfoEntry, PhyInfoTable,
-    PhyProtocol, SspDetail, SspExecCmd, StpDetail, StpExecCmd, StpProtocol, TaskAttribute,
+    PhyProtocol, SspDetail, SspExecCmd, StpDetail, StpExecCmd, StpProtocol, TargetEntry, TargetListHeader,
+    TaskAttribute,
 };
 
 use crate::controller::{BOUNCE_SIZE, ControllerBus, ControllerError, DEFAULT_CMD_TIMEOUT_MS, Pm8011Controller};
 
-/// Maximum number of direct-attached disks supported (one per PHY).
-pub const MAX_DISKS: usize = MAX_PHYS;
+/// Maximum number of direct-attach and expander-attached disks supported per controller.
+pub const MAX_DISKS: usize = 64;
 
 const CMD_TIMEOUT_MS: u32 = 15_000;
 const _: () = assert!(DEFAULT_CMD_TIMEOUT_MS < CMD_TIMEOUT_MS);
@@ -24,6 +26,16 @@ const PHY_SCAN_MAX_WAIT_MS: u32 = 15_000;
 const PHY_SCAN_POLL_MS: u32 = 100;
 const PHY_SCAN_SETTLE_MS: u32 = 2_000;
 const PHY_SCAN_EMPTY_WAIT_MS: u32 = 3_000;
+
+const EXP_SCAN_MAX_WAIT_MS: u32 = 20_000;
+const EXP_SCAN_POLL_MS: u32 = 100;
+const EXP_SCAN_SETTLE_MS: u32 = 3_000;
+const EXP_SCAN_EMPTY_WAIT_MS: u32 = 8_000;
+
+const TARGET_LIST_BUF_SIZE: usize = 8192;
+const TARGET_LIST_MAX_ENTRIES: usize = (TARGET_LIST_BUF_SIZE - TargetListHeader::SIZE) / TargetEntry::SIZE;
+// TARGET_LIST has no paging, so one buffer must hold every target of the firmware.
+const _: () = assert!(TARGET_LIST_MAX_ENTRIES >= pm8011_proto::sas::MAX_TARGETS);
 
 const ATA_CMD_READ_DMA: u8 = 0xc8;
 const ATA_CMD_WRITE_DMA: u8 = 0xca;
@@ -53,21 +65,32 @@ const SCSI_SA_READ_CAPACITY_16: u8 = 0x10;
 /// SAM-4 SCSI `CHECK CONDITION` status byte.
 pub const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
 const SCSI_STATUS_BUSY: u8 = 0x08;
+const SCSI_STATUS_TASK_SET_FULL: u8 = 0x28;
 const SCSI_SENSE_NOT_READY: u8 = 0x02;
 /// SCSI Sense Key `ILLEGAL REQUEST` (`0x05`).
 pub const SCSI_SENSE_ILLEGAL_REQUEST: u8 = 0x05;
 const SCSI_SENSE_UNIT_ATTENTION: u8 = 0x06;
 const SCSI_ASC_LUN_NOT_READY: u8 = 0x04;
+const SCSI_ASCQ_CAUSE_NOT_REPORTABLE: u8 = 0x00;
 const SCSI_ASCQ_BECOMING_READY: u8 = 0x01;
 const SCSI_ASCQ_INIT_CMD_REQUIRED: u8 = 0x02;
+const SCSI_ASCQ_SELF_TEST_IN_PROGRESS: u8 = 0x09;
+const SCSI_ASCQ_STANDBY: u8 = 0x0b;
+const SCSI_ASCQ_NOTIFY_REQUIRED: u8 = 0x0f;
+const SCSI_ASCQ_ENABLE_SPINUP_REQUIRED: u8 = 0x11;
 
 const SCSI_PDT_DIRECT_ACCESS: u8 = 0x00;
 const SCSI_PDT_RBC: u8 = 0x0e;
+const SCSI_INQUIRY_LEN: usize = 36;
+/// Shortest SCSI response that carries its own length (bytes 0 to 4 of standard INQUIRY data).
+const SCSI_MIN_RESPONSE_LEN: u32 = 5;
 
 const TUR_MAX_WAIT_MS: u32 = 20_000;
 const TUR_POLL_INTERVAL_MS: u32 = 500;
-const TUR_UA_BUSY_MAX_RETRIES: usize = 5;
 const UA_IO_RETRIES: usize = 3;
+
+/// Every timeout costs [`DEFAULT_CMD_TIMEOUT_MS`], so a dead transport must not cost one per target.
+const PROBE_MAX_CONSECUTIVE_TIMEOUTS: usize = 3;
 
 /// Decoded SCSI Sense Key, Additional Sense Code (ASC), and Additional Sense Code Qualifier (ASCQ).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +172,8 @@ pub enum DiskTransport {
     Sata {
         /// Whether the disk supports 48-bit LBA extended commands.
         lba48: bool,
+        /// Whether the disk supports `FLUSH CACHE EXT`.
+        flush_ext: bool,
     },
     /// SAS disk addressed over SSP (`SSP_EXEC`).
     Sas,
@@ -157,8 +182,12 @@ pub enum DiskTransport {
 /// Geometry and identification metadata of a discovered SATA or SAS disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskInfo {
-    /// Controller PHY index (`0..8`).
+    /// Controller PHY index (`0..8`) for direct-attach, or parent expander PHY index (`0..254`) behind an expander.
     pub phy_id: u8,
+    /// Root HBA hardware port ID (`0..7`), or `0` on protocol 1.0–1.2.
+    pub port_id: u8,
+    /// Whether the target is attached behind one or more SAS expanders.
+    pub behind_expander: bool,
     /// Controller ITCT handle (`>= 8`), passed in `Sqe::target_id`.
     pub itct_handle: u16,
     /// Disk transport protocol.
@@ -186,10 +215,16 @@ impl DiskInfo {
 }
 
 /// Fixed-capacity collection of discovered disks (no heap allocation required).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DiskList {
     entries: [Option<DiskInfo>; MAX_DISKS],
     len: usize,
+}
+
+impl Default for DiskList {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DiskList {
@@ -229,25 +264,33 @@ impl DiskList {
     }
 }
 
-/// Discovers all SATA and SAS direct-access disks attached to the controller.
+/// Discovers all SATA and SAS direct-access disks attached directly or behind SAS expanders.
 ///
-/// If the controller advertises `SAS_STP` or `SAS_SSP`, polls `PHY_INFO` up to 15 s so slow-spinning HDDs and links
-/// restarted by a soft reset can come up: waits while any PHY is transitional (`Up` with `NO_HANDLE`), allows a 2 s
-/// settle window after the last newly discovered PHY, and exits after 3 s if no PHY shows any link activity.
+/// When [`Capabilities::EXPANDER`] is advertised (protocol 1.3+), polls `PHY_INFO` (to track transitional PHYs) and
+/// `TARGET_LIST` while `DISCOVERY_IN_PROGRESS` is set plus a 3 s settle window after topology `generation` or target
+/// count changes (up to 20 s max; fast exit at 8 s when empty with no expanders or transitional PHYs). On protocol
+/// 1.0–1.2 firmware, falls back to polling `PHY_INFO` up to 15 s. `INQUIRY` then drops enclosures and other non-disk SAS
+/// targets, and the remaining SAS drives are spun up in parallel using non-blocking `START STOP UNIT` (`IMMED=1`) and a
+/// shared 20 s readiness budget. Three targets in a row that time out stop the current probing phase; targets that it
+/// has already accepted are still tried, up to the first timeout.
 ///
 /// # Errors
 ///
-/// Returns [`DiskError`] only if `PHY_INFO` itself fails at the controller level. Individual unresponsive or
-/// non-block devices are skipped so remaining healthy disks remain bootable.
+/// Returns [`DiskError`] only if `TARGET_LIST` or `PHY_INFO` itself fails at the controller level. Individual
+/// unresponsive or non-block devices are skipped so remaining healthy disks remain bootable.
 pub fn scan_disks<B: ControllerBus>(ctrl: &mut Pm8011Controller<B>) -> Result<DiskList, DiskError> {
-    scan_disks_with_poll(ctrl, PHY_SCAN_MAX_WAIT_MS, PHY_SCAN_POLL_MS, PHY_SCAN_SETTLE_MS, PHY_SCAN_EMPTY_WAIT_MS)
+    if ctrl.capabilities().contains(Capabilities::EXPANDER) {
+        scan_disks_with_poll(ctrl, EXP_SCAN_MAX_WAIT_MS, EXP_SCAN_POLL_MS, EXP_SCAN_SETTLE_MS, EXP_SCAN_EMPTY_WAIT_MS)
+    } else {
+        scan_disks_with_poll(ctrl, PHY_SCAN_MAX_WAIT_MS, PHY_SCAN_POLL_MS, PHY_SCAN_SETTLE_MS, PHY_SCAN_EMPTY_WAIT_MS)
+    }
 }
 
 /// Variant of [`scan_disks`] with configurable polling parameters (in milliseconds) for deterministic testing.
 ///
 /// # Errors
 ///
-/// Returns [`DiskError`] if `PHY_INFO` fails.
+/// Returns [`DiskError`] if `TARGET_LIST` or `PHY_INFO` fails.
 pub fn scan_disks_with_poll<B: ControllerBus>(
     ctrl: &mut Pm8011Controller<B>,
     max_wait_ms: u32,
@@ -262,19 +305,32 @@ pub fn scan_disks_with_poll<B: ControllerBus>(
         return Ok(DiskList::new());
     }
 
-    let table = poll_phy_table(ctrl, max_wait_ms, poll_interval_ms, settle_ms, empty_wait_ms)?;
+    let targets = if caps.contains(Capabilities::EXPANDER) {
+        poll_target_list(ctrl, max_wait_ms, poll_interval_ms, settle_ms, empty_wait_ms)?
+    } else {
+        let table = poll_phy_table(ctrl, max_wait_ms, poll_interval_ms, settle_ms, empty_wait_ms)?;
+        candidates_from_phy_table(&table)
+    };
+
+    let mut guard = ProbeTimeoutGuard::new();
+    let candidates = select_disk_candidates(ctrl, &targets, has_stp, has_ssp, &mut guard);
+    guard.rearm();
+    let sas_ready = spin_up_sas_targets_parallel(ctrl, &candidates, &mut guard);
+    guard.rearm();
     let mut disks = DiskList::new();
 
-    for entry in &table.entries {
-        if !phy_entry_is_ready(entry) {
-            continue;
+    for (idx, candidate) in candidates.slice().iter().enumerate() {
+        if ctrl.is_faulted() || guard.tripped() {
+            break;
         }
-        let disk = match PhyProtocol::from_raw(entry.protocol) {
-            Some(PhyProtocol::Sata) if has_stp => probe_sata_disk(ctrl, entry).ok().flatten(),
-            Some(PhyProtocol::SasSsp) if has_ssp => probe_sas_disk(ctrl, entry).ok().flatten(),
-            _ => None,
+        let probed = match candidate.protocol {
+            PhyProtocol::Sata => probe_sata_disk(ctrl, candidate),
+            PhyProtocol::SasSsp if sas_ready[idx] => probe_sas_disk(ctrl, candidate),
+            PhyProtocol::None | PhyProtocol::SasSsp | PhyProtocol::SasExpander => continue,
         };
-        if let Some(disk) = disk {
+        guard.record_result(&probed);
+        // A target that fails is skipped so that the others stay bootable.
+        if let Ok(Some(disk)) = probed {
             disks.push(disk);
         }
     }
@@ -312,7 +368,7 @@ pub fn read_blocks<B: ControllerBus>(
         let chunk = &mut buf[offset..offset + chunk_bytes];
 
         match disk.transport {
-            DiskTransport::Sata { lba48 } => {
+            DiskTransport::Sata { lba48, .. } => {
                 sata_rw_chunk(ctrl, disk, lba48, cur_lba, chunk_blocks, None, Some(chunk))?
             }
             DiskTransport::Sas => sas_rw_chunk(ctrl, disk, cur_lba, chunk_blocks, None, Some(chunk))?,
@@ -353,7 +409,7 @@ pub fn write_blocks<B: ControllerBus>(
         let chunk = &buf[offset..offset + chunk_bytes];
 
         match disk.transport {
-            DiskTransport::Sata { lba48 } => {
+            DiskTransport::Sata { lba48, .. } => {
                 sata_rw_chunk(ctrl, disk, lba48, cur_lba, chunk_blocks, Some(chunk), None)?
             }
             DiskTransport::Sas => sas_rw_chunk(ctrl, disk, cur_lba, chunk_blocks, Some(chunk), None)?,
@@ -373,11 +429,11 @@ pub fn write_blocks<B: ControllerBus>(
 /// Returns [`DiskError`] if the flush command fails.
 pub fn flush<B: ControllerBus>(ctrl: &mut Pm8011Controller<B>, disk: &DiskInfo) -> Result<(), DiskError> {
     match disk.transport {
-        DiskTransport::Sata { lba48 } => {
+        DiskTransport::Sata { flush_ext, .. } => {
             let mut fis = [0u8; FIS_SIZE];
             fis[0] = FIS_REG_H2D;
             fis[1] = ATA_FIS_FLAG_COMMAND;
-            fis[2] = if lba48 { ATA_CMD_FLUSH_CACHE_EXT } else { ATA_CMD_FLUSH_CACHE };
+            fis[2] = if flush_ext { ATA_CMD_FLUSH_CACHE_EXT } else { ATA_CMD_FLUSH_CACHE };
             fis[7] = ATA_DEVICE_LBA;
             exec_stp(ctrl, disk.itct_handle, fis, StpProtocol::NonData, Direction::None, None, None)
         }
@@ -394,6 +450,8 @@ pub fn flush<B: ControllerBus>(ctrl: &mut Pm8011Controller<B>, disk: &DiskInfo) 
 pub struct AtaIdentity {
     /// Whether 48-bit LBA commands are supported.
     pub lba48: bool,
+    /// Whether `FLUSH CACHE EXT` is supported (word 83 bit 13).
+    pub flush_ext: bool,
     /// Logical sector size in bytes.
     pub block_size: u32,
     /// Total logical sectors on the drive.
@@ -420,6 +478,7 @@ pub fn parse_ata_identify(data: &[u8; 512]) -> Option<AtaIdentity> {
     }
 
     let lba48 = (feature_word(83) & (1 << 10)) != 0;
+    let flush_ext = (feature_word(83) & (1 << 13)) != 0;
     let block_count = if lba48 {
         let count = u64::from(word(100))
             | (u64::from(word(101)) << 16)
@@ -455,7 +514,7 @@ pub fn parse_ata_identify(data: &[u8; 512]) -> Option<AtaIdentity> {
     }
     let (model, model_len) = trim_ascii_40(&raw_model);
 
-    Some(AtaIdentity { lba48, block_size, block_count, model, model_len })
+    Some(AtaIdentity { lba48, flush_ext, block_size, block_count, model, model_len })
 }
 
 fn trim_ascii_40(src: &[u8]) -> ([u8; 40], usize) {
@@ -589,9 +648,185 @@ fn query_phy_info<B: ControllerBus>(ctrl: &mut Pm8011Controller<B>) -> Result<Ph
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TargetCandidate {
+    itct_handle: u16,
+    protocol: PhyProtocol,
+    port_id: u8,
+    phy_id: u8,
+    behind_expander: bool,
+}
+
+impl TargetCandidate {
+    const EMPTY: Self =
+        Self { itct_handle: NO_HANDLE, protocol: PhyProtocol::None, port_id: 0, phy_id: 0, behind_expander: false };
+}
+
+struct TargetCandidateList {
+    entries: [TargetCandidate; TARGET_LIST_MAX_ENTRIES],
+    len: usize,
+    expander_count: usize,
+    generation: u32,
+    discovery_in_progress: bool,
+}
+
+impl TargetCandidateList {
+    const fn new() -> Self {
+        Self {
+            entries: [TargetCandidate::EMPTY; TARGET_LIST_MAX_ENTRIES],
+            len: 0,
+            expander_count: 0,
+            generation: 0,
+            discovery_in_progress: false,
+        }
+    }
+
+    fn push(&mut self, item: TargetCandidate) {
+        if self.len < TARGET_LIST_MAX_ENTRIES {
+            self.entries[self.len] = item;
+            self.len += 1;
+        }
+    }
+
+    fn slice(&self) -> &[TargetCandidate] {
+        &self.entries[..self.len]
+    }
+}
+
+fn candidates_from_phy_table(table: &PhyInfoTable) -> TargetCandidateList {
+    let mut out = TargetCandidateList::new();
+    for entry in &table.entries {
+        if !phy_entry_is_ready(entry) {
+            continue;
+        }
+        match PhyProtocol::from_raw(entry.protocol) {
+            Some(proto @ (PhyProtocol::Sata | PhyProtocol::SasSsp)) => out.push(TargetCandidate {
+                itct_handle: entry.itct_handle,
+                protocol: proto,
+                port_id: 0,
+                phy_id: entry.phy_id,
+                behind_expander: false,
+            }),
+            Some(PhyProtocol::None | PhyProtocol::SasExpander) | None => {}
+        }
+    }
+    out
+}
+
+fn query_target_list<B: ControllerBus>(ctrl: &mut Pm8011Controller<B>) -> Result<TargetCandidateList, DiskError> {
+    let mut buf = [0u8; TARGET_LIST_BUF_SIZE];
+    // The protocol lets firmware limit one transfer to less than the whole buffer.
+    let buf_len = TARGET_LIST_BUF_SIZE.min(ctrl.max_transfer_bytes());
+    let raw = &mut buf[..buf_len];
+    let sqe =
+        Sqe { opcode: Opcode::TargetList as u16, flags: SqeFlags::new(Direction::FromDevice).raw(), ..Sqe::zeroed() };
+    let cqe = ctrl.exec(sqe, None, Some(&mut *raw), None, CMD_TIMEOUT_MS)?;
+    match cqe.code() {
+        Some(StatusCode::Ok) => {
+            let residual = cqe.residual as usize;
+            if residual > buf_len {
+                return Err(DiskError::ShortTransfer { residual: cqe.residual });
+            }
+            let transferred = buf_len - residual;
+            if transferred < TargetListHeader::SIZE {
+                return Err(DiskError::ShortTransfer { residual: cqe.residual });
+            }
+            let mut hdr_bytes = [0u8; TargetListHeader::SIZE];
+            hdr_bytes.copy_from_slice(&raw[..TargetListHeader::SIZE]);
+            let hdr = TargetListHeader::from_bytes(&hdr_bytes);
+            let count = usize::from(hdr.count);
+            if count > TARGET_LIST_MAX_ENTRIES {
+                return Err(DiskError::ShortTransfer { residual: cqe.residual });
+            }
+            let needed = TargetListHeader::SIZE + count * TargetEntry::SIZE;
+            if transferred < needed {
+                return Err(DiskError::ShortTransfer { residual: cqe.residual });
+            }
+
+            let mut out = TargetCandidateList::new();
+            out.generation = hdr.generation;
+            out.discovery_in_progress = (hdr.flags & TargetListHeader::DISCOVERY_IN_PROGRESS) != 0;
+
+            for i in 0..count {
+                let off = TargetListHeader::SIZE + i * TargetEntry::SIZE;
+                let mut ent_bytes = [0u8; TargetEntry::SIZE];
+                ent_bytes.copy_from_slice(&raw[off..off + TargetEntry::SIZE]);
+                let entry = TargetEntry::from_bytes(&ent_bytes);
+
+                match PhyProtocol::from_raw(entry.protocol) {
+                    Some(PhyProtocol::SasExpander) => {
+                        out.expander_count += 1;
+                    }
+                    Some(proto @ (PhyProtocol::Sata | PhyProtocol::SasSsp))
+                        if entry.itct_handle != NO_HANDLE && usize::from(entry.itct_handle) >= MAX_PHYS =>
+                    {
+                        out.push(TargetCandidate {
+                            itct_handle: entry.itct_handle,
+                            protocol: proto,
+                            port_id: entry.port_id,
+                            phy_id: entry.expander_phy_id,
+                            behind_expander: (entry.flags & TargetEntry::BEHIND_EXPANDER) != 0,
+                        });
+                    }
+                    Some(PhyProtocol::None | PhyProtocol::Sata | PhyProtocol::SasSsp) | None => {}
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Err(DiskError::FirmwareStatus(other)),
+        None => Err(DiskError::Controller(ControllerError::ProtocolViolation)),
+    }
+}
+
+fn poll_target_list<B: ControllerBus>(
+    ctrl: &mut Pm8011Controller<B>,
+    max_wait_ms: u32,
+    poll_interval_ms: u32,
+    settle_ms: u32,
+    empty_wait_ms: u32,
+) -> Result<TargetCandidateList, DiskError> {
+    let step_ms = poll_interval_ms.max(1);
+    let mut elapsed_ms = 0u32;
+    let mut prev_state: Option<(u32, usize, usize)> = None;
+    let mut last_change_ms = 0u32;
+
+    loop {
+        let transitional_phys = match query_phy_info(ctrl) {
+            Ok(table) => table.entries.iter().filter(|e| phy_entry_is_transitional(e)).count(),
+            Err(err) if ctrl.is_faulted() => return Err(err),
+            Err(_) => 0,
+        };
+
+        let snap = query_target_list(ctrl)?;
+        let cur_state = (snap.generation, snap.len, snap.expander_count);
+        if prev_state != Some(cur_state) {
+            prev_state = Some(cur_state);
+            last_change_ms = elapsed_ms;
+        }
+
+        if !snap.discovery_in_progress && transitional_phys == 0 {
+            if snap.len > 0 {
+                if elapsed_ms.saturating_sub(last_change_ms) >= settle_ms {
+                    return Ok(snap);
+                }
+            } else if snap.expander_count == 0 && elapsed_ms >= empty_wait_ms {
+                // Empty HBA with no expanders, transitional PHYs, or discovery activity: exit promptly.
+                return Ok(snap);
+            }
+        }
+
+        if elapsed_ms >= max_wait_ms {
+            return Ok(snap);
+        }
+        let sleep_ms = step_ms.min(max_wait_ms - elapsed_ms);
+        ctrl.stall_us(u64::from(sleep_ms) * 1000);
+        elapsed_ms = elapsed_ms.saturating_add(sleep_ms);
+    }
+}
+
 fn probe_sata_disk<B: ControllerBus>(
     ctrl: &mut Pm8011Controller<B>,
-    entry: &PhyInfoEntry,
+    candidate: &TargetCandidate,
 ) -> Result<Option<DiskInfo>, DiskError> {
     let mut fis = [0u8; FIS_SIZE];
     fis[0] = FIS_REG_H2D;
@@ -599,16 +834,18 @@ fn probe_sata_disk<B: ControllerBus>(
     fis[2] = ATA_CMD_IDENTIFY_DEVICE;
 
     let mut identify = [0u8; 512];
-    exec_stp(ctrl, entry.itct_handle, fis, StpProtocol::Pio, Direction::FromDevice, None, Some(&mut identify))?;
+    exec_stp(ctrl, candidate.itct_handle, fis, StpProtocol::Pio, Direction::FromDevice, None, Some(&mut identify))?;
 
     let Some(ident) = parse_ata_identify(&identify) else {
         return Ok(None);
     };
 
     Ok(Some(DiskInfo {
-        phy_id: entry.phy_id,
-        itct_handle: entry.itct_handle,
-        transport: DiskTransport::Sata { lba48: ident.lba48 },
+        phy_id: candidate.phy_id,
+        port_id: candidate.port_id,
+        behind_expander: candidate.behind_expander,
+        itct_handle: candidate.itct_handle,
+        transport: DiskTransport::Sata { lba48: ident.lba48, flush_ext: ident.flush_ext },
         block_size: ident.block_size,
         block_count: ident.block_count,
         model: ident.model,
@@ -616,37 +853,249 @@ fn probe_sata_disk<B: ControllerBus>(
     }))
 }
 
-fn probe_sas_disk<B: ControllerBus>(
+/// Reads the standard `INQUIRY` data, zero-filled after a short transfer.
+fn sas_inquiry<B: ControllerBus>(
     ctrl: &mut Pm8011Controller<B>,
-    entry: &PhyInfoEntry,
-) -> Result<Option<DiskInfo>, DiskError> {
-    // 1. TEST UNIT READY: handle PUIS spin-up (02/04/02 -> START STOP UNIT), Becoming Ready (02/04/01, up to 20 s),
-    // Unit Attention (06), and SCSI/firmware BUSY.
-    if !wait_sas_unit_ready(ctrl, entry.itct_handle)? {
-        return Ok(None);
+    itct_handle: u16,
+) -> Result<[u8; SCSI_INQUIRY_LEN], DiskError> {
+    let mut cdb = [0u8; 16];
+    cdb[0] = SCSI_OP_INQUIRY;
+    cdb[4] = SCSI_INQUIRY_LEN as u8;
+    let mut inquiry = [0u8; SCSI_INQUIRY_LEN];
+    exec_ssp_with_ua_retry(ctrl, itct_handle, cdb, 6, Direction::FromDevice, None, Some(&mut inquiry), true)?;
+    Ok(inquiry)
+}
+
+/// Returns whether a block device is connected: peripheral qualifier 0 and a direct-access or reduced block type.
+const fn inquiry_is_disk(inquiry: &[u8; SCSI_INQUIRY_LEN]) -> bool {
+    // Byte 0 is the qualifier (bits 7:5) and the type (bits 4:0), so qualifier 0 leaves the type alone.
+    matches!(inquiry[0], SCSI_PDT_DIRECT_ACCESS | SCSI_PDT_RBC)
+}
+
+/// Returns whether the device answered that it cannot run the command yet.
+fn is_transient(err: &DiskError) -> bool {
+    match err {
+        DiskError::ScsiError { status, sense } => {
+            matches!(*status, SCSI_STATUS_BUSY | SCSI_STATUS_TASK_SET_FULL)
+                || sense.is_some_and(|sense| matches!(sense.key, SCSI_SENSE_NOT_READY | SCSI_SENSE_UNIT_ATTENTION))
+        }
+        DiskError::FirmwareStatus(code) => *code == StatusCode::Busy,
+        DiskError::Controller(_)
+        | DiskError::UnalignedBuffer
+        | DiskError::OutOfRange
+        | DiskError::LinkDown
+        | DiskError::ShortTransfer { .. }
+        | DiskError::AtaError { .. }
+        | DiskError::InvalidGeometry => false,
+    }
+}
+
+/// Counts the targets in a row whose probing timed out, across all phases of a scan.
+struct ProbeTimeoutGuard {
+    consecutive: usize,
+}
+
+impl ProbeTimeoutGuard {
+    const fn new() -> Self {
+        Self { consecutive: 0 }
     }
 
-    // 2. INQUIRY (36 bytes): allow short transfers per SPC; skip non-block devices.
-    let mut inq_cdb = [0u8; 16];
-    inq_cdb[0] = SCSI_OP_INQUIRY;
-    inq_cdb[4] = 36;
-    let mut inq = [0u8; 36];
-    exec_ssp_with_ua_retry(ctrl, entry.itct_handle, inq_cdb, 6, Direction::FromDevice, None, Some(&mut inq), true)?;
+    /// Records the outcome for one target: any answer other than a timeout shows that the transport works.
+    fn record_result<T>(&mut self, res: &Result<T, DiskError>) {
+        self.consecutive = match res {
+            Err(DiskError::FirmwareStatus(StatusCode::Timeout) | DiskError::Controller(ControllerError::Timeout)) => {
+                self.consecutive + 1
+            }
+            Ok(_) | Err(_) => 0,
+        };
+    }
 
-    let qualifier = (inq[0] >> 5) & 0x07;
-    let pdt = inq[0] & 0x1f;
-    if qualifier != 0 || (pdt != SCSI_PDT_DIRECT_ACCESS && pdt != SCSI_PDT_RBC) {
+    const fn tripped(&self) -> bool {
+        self.consecutive >= PROBE_MAX_CONSECUTIVE_TIMEOUTS
+    }
+
+    /// Lets the next phase try the targets that a stopped one kept, up to the first timeout.
+    fn rearm(&mut self) {
+        self.consecutive = self.consecutive.min(PROBE_MAX_CONSECUTIVE_TIMEOUTS - 1);
+    }
+}
+
+/// Selects up to [`MAX_DISKS`] targets that can be disks.
+///
+/// A stopped disk answers `INQUIRY`, so enclosures are dropped before any `TEST UNIT READY` or `START STOP UNIT`. A SAS
+/// target that is not ready to answer stays: [`probe_sas_disk`] asks again after the spin-up. SATA targets get no
+/// command here and leave `guard` alone.
+fn select_disk_candidates<B: ControllerBus>(
+    ctrl: &mut Pm8011Controller<B>,
+    targets: &TargetCandidateList,
+    has_stp: bool,
+    has_ssp: bool,
+    guard: &mut ProbeTimeoutGuard,
+) -> TargetCandidateList {
+    let mut out = TargetCandidateList::new();
+    for target in targets.slice() {
+        if out.len >= MAX_DISKS || ctrl.is_faulted() || guard.tripped() {
+            break;
+        }
+        let may_be_disk = match target.protocol {
+            PhyProtocol::Sata => has_stp,
+            PhyProtocol::SasSsp if has_ssp => {
+                let inquiry = sas_inquiry(ctrl, target.itct_handle);
+                guard.record_result(&inquiry);
+                match inquiry {
+                    Ok(inquiry) => inquiry_is_disk(&inquiry),
+                    Err(err) => is_transient(&err),
+                }
+            }
+            PhyProtocol::None | PhyProtocol::SasSsp | PhyProtocol::SasExpander => false,
+        };
+        if may_be_disk {
+            out.push(*target);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SasSpinState {
+    Skip,
+    Ready,
+    Wait { start_sent: bool },
+}
+
+/// Sends one `TEST UNIT READY` and, on demand, `START STOP UNIT`. An error means that the target is not usable.
+fn step_sas_tur<B: ControllerBus>(
+    ctrl: &mut Pm8011Controller<B>,
+    itct_handle: u16,
+    start_sent: bool,
+) -> Result<SasSpinState, DiskError> {
+    let tur_cdb = [SCSI_OP_TEST_UNIT_READY; 16];
+    match exec_ssp_once(ctrl, itct_handle, tur_cdb, 6, Direction::None, None, None, false) {
+        Ok(()) => Ok(SasSpinState::Ready),
+        Err(DiskError::ScsiError {
+            status: SCSI_STATUS_CHECK_CONDITION,
+            sense:
+                Some(ScsiSense {
+                    key: SCSI_SENSE_NOT_READY,
+                    asc: SCSI_ASC_LUN_NOT_READY,
+                    ascq:
+                        SCSI_ASCQ_INIT_CMD_REQUIRED
+                        | SCSI_ASCQ_STANDBY
+                        | SCSI_ASCQ_NOTIFY_REQUIRED
+                        | SCSI_ASCQ_ENABLE_SPINUP_REQUIRED,
+                }),
+        }) => {
+            if !start_sent {
+                // Non-blocking spin-up: START STOP UNIT with IMMED=1, START=1 (1B 01 00 00 01 00).
+                let mut start_cdb = [0u8; 16];
+                start_cdb[0] = SCSI_OP_START_STOP_UNIT;
+                start_cdb[1] = 0x01; // IMMED=1
+                start_cdb[4] = 0x01; // START=1
+                match exec_ssp_once(ctrl, itct_handle, start_cdb, 6, Direction::None, None, None, false) {
+                    Ok(()) | Err(DiskError::ScsiError { .. }) | Err(DiskError::FirmwareStatus(StatusCode::Busy)) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(SasSpinState::Wait { start_sent: true })
+        }
+        Err(DiskError::ScsiError {
+            status: SCSI_STATUS_CHECK_CONDITION,
+            sense:
+                Some(ScsiSense {
+                    key: SCSI_SENSE_NOT_READY,
+                    asc: SCSI_ASC_LUN_NOT_READY,
+                    ascq: SCSI_ASCQ_CAUSE_NOT_REPORTABLE | SCSI_ASCQ_BECOMING_READY | SCSI_ASCQ_SELF_TEST_IN_PROGRESS,
+                }),
+        })
+        | Err(
+            DiskError::ScsiError {
+                status: SCSI_STATUS_CHECK_CONDITION,
+                sense: Some(ScsiSense { key: SCSI_SENSE_UNIT_ATTENTION, .. }),
+            }
+            | DiskError::ScsiError { status: SCSI_STATUS_BUSY | SCSI_STATUS_TASK_SET_FULL, .. }
+            | DiskError::FirmwareStatus(StatusCode::Busy),
+        ) => Ok(SasSpinState::Wait { start_sent }),
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns which candidates are SAS targets that became ready, including when `guard` or a fault ends the wait early.
+fn spin_up_sas_targets_parallel<B: ControllerBus>(
+    ctrl: &mut Pm8011Controller<B>,
+    candidates: &TargetCandidateList,
+    guard: &mut ProbeTimeoutGuard,
+) -> [bool; TARGET_LIST_MAX_ENTRIES] {
+    let mut states = [SasSpinState::Skip; TARGET_LIST_MAX_ENTRIES];
+    let mut ready = [false; TARGET_LIST_MAX_ENTRIES];
+
+    // Pass 1: send one quick TUR to every SAS target and immediately trigger IMMED=1 START STOP UNIT on PUIS.
+    let mut pending = 0usize;
+    for (idx, candidate) in candidates.slice().iter().enumerate() {
+        if candidate.protocol != PhyProtocol::SasSsp {
+            continue;
+        }
+        if ctrl.is_faulted() || guard.tripped() {
+            return ready;
+        }
+        let stepped = step_sas_tur(ctrl, candidate.itct_handle, false);
+        guard.record_result(&stepped);
+        let next = stepped.unwrap_or(SasSpinState::Skip);
+        states[idx] = next;
+        match next {
+            SasSpinState::Ready => ready[idx] = true,
+            SasSpinState::Wait { .. } => pending += 1,
+            SasSpinState::Skip => {}
+        }
+    }
+
+    // Pass 2: round-robin poll remaining unready SAS targets under one shared 20 s readiness budget.
+    let mut waited_ms = 0u32;
+    while pending > 0 && waited_ms < TUR_MAX_WAIT_MS && !ctrl.is_faulted() && !guard.tripped() {
+        let step = TUR_POLL_INTERVAL_MS.min(TUR_MAX_WAIT_MS - waited_ms);
+        ctrl.stall_us(u64::from(step) * 1000);
+        waited_ms = waited_ms.saturating_add(step);
+        pending = 0;
+
+        for (idx, candidate) in candidates.slice().iter().enumerate() {
+            let SasSpinState::Wait { start_sent } = states[idx] else {
+                continue;
+            };
+            if ctrl.is_faulted() || guard.tripped() {
+                return ready;
+            }
+            let stepped = step_sas_tur(ctrl, candidate.itct_handle, start_sent);
+            guard.record_result(&stepped);
+            let next = stepped.unwrap_or(SasSpinState::Skip);
+            states[idx] = next;
+            match next {
+                SasSpinState::Ready => ready[idx] = true,
+                SasSpinState::Wait { .. } => pending += 1,
+                SasSpinState::Skip => {}
+            }
+        }
+    }
+
+    ready
+}
+
+fn probe_sas_disk<B: ControllerBus>(
+    ctrl: &mut Pm8011Controller<B>,
+    candidate: &TargetCandidate,
+) -> Result<Option<DiskInfo>, DiskError> {
+    // 1. INQUIRY: a disk that was not ready before the spin-up is identified only now.
+    let inq = sas_inquiry(ctrl, candidate.itct_handle)?;
+    if !inquiry_is_disk(&inq) {
         return Ok(None);
     }
     let (model, model_len) = format_scsi_model(&inq);
 
-    // 3. READ CAPACITY(10), falling back to READ CAPACITY(16) when last_lba == 0xffff_ffff.
+    // 2. READ CAPACITY(10), falling back to READ CAPACITY(16) when last_lba == 0xffff_ffff.
     let mut cap10_cdb = [0u8; 16];
     cap10_cdb[0] = SCSI_OP_READ_CAPACITY_10;
     let mut cap10 = [0u8; 8];
     exec_ssp_with_ua_retry(
         ctrl,
-        entry.itct_handle,
+        candidate.itct_handle,
         cap10_cdb,
         10,
         Direction::FromDevice,
@@ -666,7 +1115,7 @@ fn probe_sas_disk<B: ControllerBus>(
         let mut cap16 = [0u8; 32];
         exec_ssp_with_ua_retry(
             ctrl,
-            entry.itct_handle,
+            candidate.itct_handle,
             cap16_cdb,
             16,
             Direction::FromDevice,
@@ -687,85 +1136,16 @@ fn probe_sas_disk<B: ControllerBus>(
     let block_count = last_lba.checked_add(1).ok_or(DiskError::InvalidGeometry)?;
 
     Ok(Some(DiskInfo {
-        phy_id: entry.phy_id,
-        itct_handle: entry.itct_handle,
+        phy_id: candidate.phy_id,
+        port_id: candidate.port_id,
+        behind_expander: candidate.behind_expander,
+        itct_handle: candidate.itct_handle,
         transport: DiskTransport::Sas,
         block_size,
         block_count,
         model,
         model_len,
     }))
-}
-
-fn wait_sas_unit_ready<B: ControllerBus>(ctrl: &mut Pm8011Controller<B>, itct_handle: u16) -> Result<bool, DiskError> {
-    let tur_cdb = [SCSI_OP_TEST_UNIT_READY; 16];
-    let mut waited_ms = 0u32;
-    let mut start_sent = false;
-    let mut ua_busy_retries = 0usize;
-
-    loop {
-        match exec_ssp_once(ctrl, itct_handle, tur_cdb, 6, Direction::None, None, None, false) {
-            Ok(()) => return Ok(true),
-            Err(DiskError::ScsiError {
-                status: SCSI_STATUS_CHECK_CONDITION,
-                sense:
-                    Some(ScsiSense {
-                        key: SCSI_SENSE_NOT_READY,
-                        asc: SCSI_ASC_LUN_NOT_READY,
-                        ascq: SCSI_ASCQ_INIT_CMD_REQUIRED,
-                    }),
-            }) => {
-                if !start_sent {
-                    let mut start_cdb = [0u8; 16];
-                    start_cdb[0] = SCSI_OP_START_STOP_UNIT;
-                    start_cdb[4] = 0x01; // START=1
-                    match exec_ssp_once(ctrl, itct_handle, start_cdb, 6, Direction::None, None, None, false) {
-                        Ok(())
-                        | Err(DiskError::ScsiError { .. })
-                        | Err(DiskError::FirmwareStatus(StatusCode::Busy)) => {}
-                        Err(err) => return Err(err),
-                    }
-                    start_sent = true;
-                }
-                if waited_ms >= TUR_MAX_WAIT_MS {
-                    return Ok(false);
-                }
-                let step = TUR_POLL_INTERVAL_MS.min(TUR_MAX_WAIT_MS - waited_ms);
-                ctrl.stall_us(u64::from(step) * 1000);
-                waited_ms = waited_ms.saturating_add(step);
-            }
-            Err(DiskError::ScsiError {
-                status: SCSI_STATUS_CHECK_CONDITION,
-                sense:
-                    Some(ScsiSense {
-                        key: SCSI_SENSE_NOT_READY,
-                        asc: SCSI_ASC_LUN_NOT_READY,
-                        ascq: SCSI_ASCQ_BECOMING_READY,
-                    }),
-            }) => {
-                if waited_ms >= TUR_MAX_WAIT_MS {
-                    return Ok(false);
-                }
-                let step = TUR_POLL_INTERVAL_MS.min(TUR_MAX_WAIT_MS - waited_ms);
-                ctrl.stall_us(u64::from(step) * 1000);
-                waited_ms = waited_ms.saturating_add(step);
-            }
-            Err(DiskError::ScsiError {
-                status: SCSI_STATUS_CHECK_CONDITION,
-                sense: Some(ScsiSense { key: SCSI_SENSE_UNIT_ATTENTION, .. }),
-            }) if ua_busy_retries < TUR_UA_BUSY_MAX_RETRIES => {
-                ua_busy_retries += 1;
-                ctrl.stall_us(10_000);
-            }
-            Err(
-                DiskError::ScsiError { status: SCSI_STATUS_BUSY, .. } | DiskError::FirmwareStatus(StatusCode::Busy),
-            ) if ua_busy_retries < TUR_UA_BUSY_MAX_RETRIES => {
-                ua_busy_retries += 1;
-                ctrl.stall_us(50_000);
-            }
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 fn validate_io_range(disk: &DiskInfo, lba: u64, byte_len: usize) -> Result<u64, DiskError> {
@@ -787,8 +1167,8 @@ fn validate_io_range(disk: &DiskInfo, lba: u64, byte_len: usize) -> Result<u64, 
 fn max_blocks_per_io<B: ControllerBus>(ctrl: &Pm8011Controller<B>, disk: &DiskInfo) -> usize {
     let max_by_bounce = (ctrl.max_transfer_bytes() / disk.block_size as usize).max(1);
     match disk.transport {
-        DiskTransport::Sata { lba48: true } => max_by_bounce.min(65_536),
-        DiskTransport::Sata { lba48: false } => max_by_bounce.min(256),
+        DiskTransport::Sata { lba48: true, .. } => max_by_bounce.min(65_536),
+        DiskTransport::Sata { lba48: false, .. } => max_by_bounce.min(256),
         DiskTransport::Sas => max_by_bounce.min(usize::from(u16::MAX)),
     }
 }
@@ -848,7 +1228,8 @@ fn sas_rw_chunk<B: ControllerBus>(
     let is_write = data_out.is_some();
     let dir = if is_write { Direction::ToDevice } else { Direction::FromDevice };
     let mut cdb = [0u8; 16];
-    let cdb_len = if lba.saturating_add(u64::from(count)) <= u64::from(u32::MAX) && count <= u32::from(u16::MAX) {
+    let last_lba = lba.saturating_add(u64::from(count.saturating_sub(1)));
+    let cdb_len = if last_lba <= u64::from(u32::MAX) && count <= u32::from(u16::MAX) {
         cdb[0] = if is_write { SCSI_OP_WRITE_10 } else { SCSI_OP_READ_10 };
         cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
         cdb[7..9].copy_from_slice(&(count as u16).to_be_bytes());
@@ -877,7 +1258,7 @@ fn exec_stp<B: ControllerBus>(
         protocol: protocol as u8,
         ncq_tag: 0,
         aux_len: FIS_SIZE as u16,
-        stp_flags: StpExecCmd::RETURN_D2H_ALWAYS,
+        stp_flags: 0,
         reserved: [0; 4],
     };
     let sqe = Sqe {
@@ -940,7 +1321,7 @@ fn exec_ssp_with_ua_retry<B: ControllerBus>(
                 ctrl.stall_us(10_000);
             }
             Err(
-                err @ (DiskError::ScsiError { status: SCSI_STATUS_BUSY, .. }
+                err @ (DiskError::ScsiError { status: SCSI_STATUS_BUSY | SCSI_STATUS_TASK_SET_FULL, .. }
                 | DiskError::FirmwareStatus(StatusCode::Busy)),
             ) if attempt < UA_IO_RETRIES => {
                 last_err = err;
@@ -980,11 +1361,13 @@ fn exec_ssp_once<B: ControllerBus>(
         ..Sqe::zeroed()
     };
     let mut sense = [0u8; MAX_SENSE_SIZE as usize];
+    let data_len = data_in.as_ref().map_or(0, |buf| buf.len() as u32);
     let cqe = ctrl.exec(sqe, data_out, data_in, Some(&mut sense), CMD_TIMEOUT_MS)?;
 
     match cqe.code() {
         Some(StatusCode::Ok) => {
-            if !allow_residual && cqe.residual != 0 {
+            let max_residual = if allow_residual { data_len.saturating_sub(SCSI_MIN_RESPONSE_LEN) } else { 0 };
+            if cqe.residual > max_residual {
                 return Err(DiskError::ShortTransfer { residual: cqe.residual });
             }
             Ok(())
@@ -1053,7 +1436,7 @@ mod tests {
         };
         put_word(49, 0x0300); // LBA + DMA
         if lba48 {
-            put_word(83, 0x4000 | (1 << 10));
+            put_word(83, 0x4000 | (1 << 10) | (1 << 13));
             put_word(100, sectors as u16);
             put_word(101, (sectors >> 16) as u16);
             put_word(102, (sectors >> 32) as u16);
@@ -1142,6 +1525,8 @@ mod tests {
                 Some(Opcode::StpExec) => {
                     let cmd = StpExecCmd::from_bytes(&sqe.cmd);
                     assert!(cmd.is_valid());
+                    // The driver does not ask for the D2H FIS of a successful command.
+                    assert_eq!(cmd.stp_flags, 0);
                     let detail = StpDetail { status: 0x50, error: 0, fis_len: FIS_SIZE as u8 }.to_raw();
                     match (sqe.target_id, cmd.fis[2]) {
                         (11, ATA_CMD_IDENTIFY_DEVICE) => MockCommandResult {
@@ -1210,7 +1595,8 @@ mod tests {
         assert_eq!(disks.len(), 2);
 
         let d48 = disks.get(0).unwrap();
-        assert_eq!((d48.phy_id, d48.itct_handle, d48.transport), (1, 11, DiskTransport::Sata { lba48: true }));
+        let sata48 = DiskTransport::Sata { lba48: true, flush_ext: true };
+        assert_eq!((d48.phy_id, d48.itct_handle, d48.transport), (1, 11, sata48));
         assert_eq!(d48.model_str(), "SATA 48");
 
         // Write and read back 130 sectors (66,560 B > 64 KiB bounce buffer => 2 chunks).
@@ -1222,7 +1608,8 @@ mod tests {
         flush(&mut ctrl, d48).unwrap();
 
         let d28 = disks.get(1).unwrap();
-        assert_eq!((d28.phy_id, d28.itct_handle, d28.transport), (2, 12, DiskTransport::Sata { lba48: false }));
+        let sata28 = DiskTransport::Sata { lba48: false, flush_ext: false };
+        assert_eq!((d28.phy_id, d28.itct_handle, d28.transport), (2, 12, sata28));
         let write28 = vec![0x7c; 2 * 512];
         write_blocks(&mut ctrl, d28, 3, &write28).unwrap();
         let mut read28 = vec![0u8; 2 * 512];
@@ -1233,6 +1620,53 @@ mod tests {
         // Out-of-range and unaligned buffers are refused cleanly.
         assert_eq!(read_blocks(&mut ctrl, d28, 0, &mut [0u8; 511]), Err(DiskError::UnalignedBuffer));
         assert_eq!(read_blocks(&mut ctrl, d28, 512, &mut [0u8; 512]), Err(DiskError::OutOfRange));
+    }
+
+    #[test]
+    fn sata_flush_command_follows_identify_word_83_bit_13_and_not_lba48() {
+        use alloc::rc::Rc;
+
+        // (handle, IDENTIFY word 83, expected flush command)
+        const DISKS: [(u16, u16, u8); 3] = [
+            (11, 0x4000 | (1 << 10) | (1 << 13), 0xea),
+            (12, 0x4000 | (1 << 10), 0xe7),
+            // Bits 15:14 are not 01, so the word is not valid.
+            (13, (1 << 10) | (1 << 13), 0xe7),
+        ];
+        let table = make_phy_table(&[0u8, 1, 2].map(|phy| (phy, PhyProtocol::Sata, 11 + u16::from(phy))));
+        let flushes = Rc::new(RefCell::new(Vec::<(u16, u8)>::new()));
+        let seen = Rc::clone(&flushes);
+
+        let bus = MockBus::new_ready(Capabilities::DMA_64BIT.union(Capabilities::SAS_STP)).with_handler(
+            move |sqe, _data_out| match Opcode::from_raw(sqe.opcode) {
+                Some(Opcode::PhyInfo) => {
+                    MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+                }
+                Some(Opcode::StpExec) => {
+                    let cmd = StpExecCmd::from_bytes(&sqe.cmd);
+                    let detail = StpDetail { status: 0x50, error: 0, fis_len: FIS_SIZE as u8 }.to_raw();
+                    let mut data_in = Vec::new();
+                    if cmd.fis[2] == ATA_CMD_IDENTIFY_DEVICE {
+                        let (_, word83, _) = DISKS[usize::from(sqe.target_id - 11)];
+                        let mut id = make_ata_identify("SATA", false, 512, 512);
+                        id[83 * 2..83 * 2 + 2].copy_from_slice(&word83.to_le_bytes());
+                        id[100 * 2..100 * 2 + 2].copy_from_slice(&512u16.to_le_bytes());
+                        data_in = id.to_vec();
+                    } else {
+                        seen.borrow_mut().push((sqe.target_id, cmd.fis[2]));
+                    }
+                    MockCommandResult { detail, data_in, aux_in: d2h_ok_fis(), ..MockCommandResult::ok() }
+                }
+                other => panic!("unexpected opcode: {other:?}"),
+            },
+        );
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 500, 10, 20, 50).unwrap();
+        for disk in disks.iter() {
+            flush(&mut ctrl, disk).unwrap();
+        }
+        assert_eq!(*flushes.borrow(), DISKS.map(|(handle, _, command)| (handle, command)));
     }
 
     #[test]
@@ -1280,7 +1714,6 @@ mod tests {
                             }
                             MockCommandResult::ok()
                         }
-                        (21, SCSI_OP_TEST_UNIT_READY) => MockCommandResult::ok(),
                         (20, SCSI_OP_INQUIRY) => {
                             let mut inq = vec![0u8; 36];
                             inq[0] = SCSI_PDT_DIRECT_ACCESS;
@@ -1700,7 +2133,7 @@ mod tests {
                                 }
                             }
                             SCSI_OP_START_STOP_UNIT => {
-                                assert_eq!(&cmd.cdb[..6], &[0x1b, 0x00, 0x00, 0x00, 0x01, 0x00]);
+                                assert_eq!(&cmd.cdb[..6], &[0x1b, 0x01, 0x00, 0x00, 0x01, 0x00]);
                                 *start_stop_seen_h.borrow_mut() = true;
                                 MockCommandResult::ok()
                             }
@@ -1775,6 +2208,10 @@ mod tests {
                                 cap[8..12].copy_from_slice(&512u32.to_be_bytes());
                                 MockCommandResult { data_in: cap, ..MockCommandResult::ok() }
                             }
+                            SCSI_OP_READ_10 => {
+                                assert_eq!(&cmd.cdb[2..9], &[0xff, 0xff, 0xff, 0xff, 0, 0, 1]);
+                                MockCommandResult { data_in: vec![0xbb; 512], ..MockCommandResult::ok() }
+                            }
                             SCSI_OP_READ_16 => {
                                 let residual = if *inject_residual_h.borrow() { 512 } else { 0 };
                                 MockCommandResult {
@@ -1794,7 +2231,14 @@ mod tests {
         let disks = scan_disks_with_poll(&mut ctrl, 500, 10, 20, 50).unwrap();
         let disk = disks.get(0).unwrap();
 
-        // Reading 4 blocks starting at u32::MAX - 1 crosses 2 TiB (lba + count > u32::MAX) -> MUST use READ(16)!
+        // READ(10) still addresses the block at u32::MAX itself.
+        ops_seen.borrow_mut().clear();
+        let mut last = [0u8; 512];
+        read_blocks(&mut ctrl, disk, u64::from(u32::MAX), &mut last).unwrap();
+        assert_eq!(*ops_seen.borrow(), vec![SCSI_OP_READ_10]);
+        assert_eq!(last, [0xbb; 512]);
+
+        // Reading 4 blocks starting at u32::MAX - 1 crosses 2 TiB (last block > u32::MAX) -> MUST use READ(16)!
         ops_seen.borrow_mut().clear();
         let mut buf = [0u8; 4 * 512];
         read_blocks(&mut ctrl, disk, u64::from(u32::MAX) - 1, &mut buf).unwrap();
@@ -1811,5 +2255,764 @@ mod tests {
             scan_disks_with_poll(&mut ctrl, 500, 10, 20, 50).err(),
             Some(DiskError::ShortTransfer { residual: 64 })
         );
+    }
+
+    fn build_target_list_buf(hdr: &TargetListHeader, entries: &[TargetEntry]) -> (Vec<u8>, u32) {
+        let mut buf = Vec::with_capacity(TargetListHeader::SIZE + entries.len() * TargetEntry::SIZE);
+        buf.extend_from_slice(&hdr.to_bytes());
+        for e in entries {
+            buf.extend_from_slice(&e.to_bytes());
+        }
+        let residual = (TARGET_LIST_BUF_SIZE - buf.len()) as u32;
+        (buf, residual)
+    }
+
+    #[test]
+    fn target_list_discovers_12_lff_expander_drives_handles_discovery_in_progress_and_fast_exits_empty() {
+        use alloc::rc::Rc;
+
+        let polls = RefCell::new(0u32);
+        let id_sata = make_ata_identify("SATA-LFF-BAY", true, 2048, 512);
+        let truncate = Rc::new(RefCell::new(false));
+        let truncate_h = Rc::clone(&truncate);
+
+        let caps = Capabilities::DMA_64BIT
+            .union(Capabilities::SAS_STP)
+            .union(Capabilities::SAS_SSP)
+            .union(Capabilities::EXPANDER);
+
+        let bus = MockBus::new_ready(caps).with_handler(move |sqe, _| match Opcode::from_raw(sqe.opcode) {
+            Some(Opcode::PhyInfo) => {
+                let table = make_phy_table(&[(0, PhyProtocol::SasExpander, 8)]);
+                MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::TargetList) => {
+                assert_eq!(sqe.target_id, 0);
+                assert_eq!(sqe.data_len as usize, TARGET_LIST_BUF_SIZE);
+                let mut n = polls.borrow_mut();
+                let cur = *n;
+                *n += 1;
+
+                let mut entries = Vec::new();
+                // Parent expander (must be skipped as a non-block device).
+                entries.push(TargetEntry {
+                    itct_handle: 8,
+                    protocol: PhyProtocol::SasExpander as u8,
+                    link_rate: LinkRate::Gen3 as u8,
+                    port_id: 0,
+                    parent_phy_mask: 0x0f,
+                    expander_phy_id: 0,
+                    flags: TargetEntry::DIRECT_ATTACH,
+                    sas_addr: 0x5001_4380_0000_0001,
+                    parent_sas_addr: 0,
+                    parent_handle: NO_HANDLE,
+                    reserved: [0; 6],
+                });
+
+                let (generation, flags) = if cur < 2 {
+                    // Still running SMP discovery on expander.
+                    (1, TargetListHeader::DISCOVERY_IN_PROGRESS)
+                } else {
+                    // 8 SAS drives (bays 0..7) arrive at poll 2; 4 SATA drives (bays 8..11) arrive staggered at poll 4.
+                    for bay in 0..8u8 {
+                        entries.push(TargetEntry {
+                            itct_handle: 20 + u16::from(bay),
+                            protocol: PhyProtocol::SasSsp as u8,
+                            link_rate: LinkRate::Gen3 as u8,
+                            port_id: 0,
+                            parent_phy_mask: 0x0f,
+                            expander_phy_id: bay,
+                            flags: TargetEntry::BEHIND_EXPANDER,
+                            sas_addr: 0x5000_c500_0000_0000 + u64::from(bay),
+                            parent_sas_addr: 0x5001_4380_0000_0001,
+                            parent_handle: 8,
+                            reserved: [0; 6],
+                        });
+                    }
+                    if cur >= 4 {
+                        for bay in 8..12u8 {
+                            entries.push(TargetEntry {
+                                itct_handle: 20 + u16::from(bay),
+                                protocol: PhyProtocol::Sata as u8,
+                                link_rate: LinkRate::Gen3 as u8,
+                                port_id: 0,
+                                parent_phy_mask: 0x0f,
+                                expander_phy_id: bay,
+                                flags: TargetEntry::BEHIND_EXPANDER | TargetEntry::NCQ_CAPABLE,
+                                sas_addr: 0x5001_4380_0000_0100 + u64::from(bay),
+                                parent_sas_addr: 0x5001_4380_0000_0001,
+                                parent_handle: 8,
+                                reserved: [0; 6],
+                            });
+                        }
+                        (3, 0)
+                    } else {
+                        (2, 0)
+                    }
+                };
+
+                let hdr = TargetListHeader {
+                    count: entries.len() as u16,
+                    total_targets: entries.len() as u16,
+                    generation,
+                    flags,
+                    reserved: 0,
+                };
+                let (data_in, mut residual) = build_target_list_buf(&hdr, &entries);
+                if *truncate_h.borrow() {
+                    residual += 16;
+                }
+                MockCommandResult { residual, data_in, ..MockCommandResult::ok() }
+            }
+            Some(Opcode::StpExec) => {
+                let detail = StpDetail { status: 0x50, error: 0, fis_len: FIS_SIZE as u8 }.to_raw();
+                MockCommandResult { detail, data_in: id_sata.to_vec(), aux_in: d2h_ok_fis(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::SspExec) => {
+                let cmd = SspExecCmd::from_bytes(&sqe.cmd);
+                match cmd.cdb[0] {
+                    SCSI_OP_TEST_UNIT_READY => MockCommandResult::ok(),
+                    SCSI_OP_INQUIRY => {
+                        let mut inq = vec![0u8; 36];
+                        inq[0] = SCSI_PDT_DIRECT_ACCESS;
+                        inq[8..16].copy_from_slice(b"SEAGATE ");
+                        inq[16..32].copy_from_slice(b"ST4000NM0023    ");
+                        MockCommandResult { data_in: inq, ..MockCommandResult::ok() }
+                    }
+                    SCSI_OP_READ_CAPACITY_10 => {
+                        let mut cap = vec![0u8; 8];
+                        cap[0..4].copy_from_slice(&4095u32.to_be_bytes());
+                        cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+                        MockCommandResult { data_in: cap, ..MockCommandResult::ok() }
+                    }
+                    other => panic!("unexpected SCSI op {other:#04x}"),
+                }
+            }
+            other => panic!("unexpected opcode {other:?}"),
+        });
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 20_000, 100, 300, 300).unwrap();
+        assert_eq!(disks.len(), 12);
+        for bay in 0..8usize {
+            let d = disks.get(bay).unwrap();
+            assert_eq!((d.phy_id, d.port_id, d.behind_expander, d.itct_handle), (bay as u8, 0, true, 20 + bay as u16));
+            assert_eq!(d.transport, DiskTransport::Sas);
+        }
+        for bay in 8..12usize {
+            let d = disks.get(bay).unwrap();
+            assert_eq!((d.phy_id, d.port_id, d.behind_expander, d.itct_handle), (bay as u8, 0, true, 20 + bay as u16));
+            assert_eq!(d.transport, DiskTransport::Sata { lba48: true, flush_ext: true });
+        }
+
+        // Truncated TARGET_LIST (residual too large for header + count * 32) must fail with ShortTransfer.
+        *truncate.borrow_mut() = true;
+        assert!(matches!(scan_disks_with_poll(&mut ctrl, 500, 100, 200, 200), Err(DiskError::ShortTransfer { .. })));
+
+        // Empty HBA with EXPANDER capability and 0 expanders exits promptly at empty_wait_ms (300 ms).
+        let bus_empty = MockBus::new_ready(caps).with_handler(|sqe, _| match Opcode::from_raw(sqe.opcode) {
+            Some(Opcode::PhyInfo) => {
+                let table = make_phy_table(&[]);
+                MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::TargetList) => {
+                let hdr = TargetListHeader::zeroed();
+                let (data_in, residual) = build_target_list_buf(&hdr, &[]);
+                MockCommandResult { residual, data_in, ..MockCommandResult::ok() }
+            }
+            other => panic!("unexpected opcode {other:?}"),
+        });
+        let mut ctrl_empty = Pm8011Controller::init(bus_empty).unwrap();
+        let none = scan_disks_with_poll(&mut ctrl_empty, 20_000, 100, 3_000, 300).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(ctrl_empty.bus().stalled_us, 300_000);
+    }
+
+    #[test]
+    fn parallel_puis_spin_up_sends_immed_start_stop_to_all_sas_targets_before_second_tur_round() {
+        use alloc::rc::Rc;
+
+        let caps = Capabilities::DMA_64BIT.union(Capabilities::SAS_SSP).union(Capabilities::EXPANDER);
+        let tur_counts = Rc::new(RefCell::new([0u32; 4]));
+        let ssu_before_second_tur = Rc::new(RefCell::new(0u32));
+        let tur_counts_h = Rc::clone(&tur_counts);
+        let ssu_before_second_tur_h = Rc::clone(&ssu_before_second_tur);
+
+        let entries: Vec<TargetEntry> = (0..4u8)
+            .map(|bay| TargetEntry {
+                itct_handle: 20 + u16::from(bay),
+                protocol: PhyProtocol::SasSsp as u8,
+                link_rate: LinkRate::Gen3 as u8,
+                port_id: 0,
+                parent_phy_mask: 0x0f,
+                expander_phy_id: bay,
+                flags: TargetEntry::BEHIND_EXPANDER,
+                sas_addr: 0x5000_c500_0000_0010 + u64::from(bay),
+                parent_sas_addr: 0x5001_4380_0000_0001,
+                parent_handle: 8,
+                reserved: [0; 6],
+            })
+            .collect();
+        let hdr = TargetListHeader { count: 4, total_targets: 4, generation: 1, flags: 0, reserved: 0 };
+        let (tl_buf, tl_res) = build_target_list_buf(&hdr, &entries);
+
+        let bus = MockBus::new_ready(caps).with_handler(move |sqe, _| match Opcode::from_raw(sqe.opcode) {
+            Some(Opcode::PhyInfo) => {
+                let table = make_phy_table(&[(0, PhyProtocol::SasExpander, 8)]);
+                MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::TargetList) => {
+                MockCommandResult { residual: tl_res, data_in: tl_buf.clone(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::SspExec) => {
+                let cmd = SspExecCmd::from_bytes(&sqe.cmd);
+                let idx = usize::from(sqe.target_id - 20);
+                match cmd.cdb[0] {
+                    SCSI_OP_TEST_UNIT_READY => {
+                        let mut counts = tur_counts_h.borrow_mut();
+                        let step = counts[idx];
+                        counts[idx] += 1;
+                        match step {
+                            0 => {
+                                // Pass 1: all 4 SAS drives report 02/04/02 PUIS.
+                                let mut sense = vec![0u8; 18];
+                                sense[0] = 0x70;
+                                sense[2] = 0x02;
+                                sense[12] = 0x04;
+                                sense[13] = 0x02;
+                                MockCommandResult {
+                                    status: StatusCode::DeviceError,
+                                    residual: 0,
+                                    detail: SspDetail {
+                                        status: SCSI_STATUS_CHECK_CONDITION,
+                                        sense_len: 18,
+                                        data_present: DataPresent::Sense as u8,
+                                    }
+                                    .to_raw(),
+                                    data_in: Vec::new(),
+                                    aux_in: sense,
+                                }
+                            }
+                            1 => {
+                                // Pass 2 round 1: all 4 still spinning up (02/04/01 Becoming Ready).
+                                let sense = vec![0x72, 0x02, 0x04, 0x01, 0, 0, 0, 0];
+                                MockCommandResult {
+                                    status: StatusCode::DeviceError,
+                                    residual: 0,
+                                    detail: SspDetail {
+                                        status: SCSI_STATUS_CHECK_CONDITION,
+                                        sense_len: 8,
+                                        data_present: DataPresent::Sense as u8,
+                                    }
+                                    .to_raw(),
+                                    data_in: Vec::new(),
+                                    aux_in: sense,
+                                }
+                            }
+                            _ => MockCommandResult::ok(),
+                        }
+                    }
+                    SCSI_OP_START_STOP_UNIT => {
+                        assert_eq!(&cmd.cdb[..6], &[0x1b, 0x01, 0x00, 0x00, 0x01, 0x00]);
+                        // Must happen in Pass 1 before ANY drive receives a 2nd TUR.
+                        if tur_counts_h.borrow().iter().all(|&c| c <= 1) {
+                            *ssu_before_second_tur_h.borrow_mut() += 1;
+                        }
+                        MockCommandResult::ok()
+                    }
+                    SCSI_OP_INQUIRY => {
+                        let mut inq = vec![0u8; 36];
+                        inq[0] = SCSI_PDT_DIRECT_ACCESS;
+                        inq[8..16].copy_from_slice(b"HGST    ");
+                        inq[16..32].copy_from_slice(b"HUC101860CSS200 ");
+                        MockCommandResult { data_in: inq, ..MockCommandResult::ok() }
+                    }
+                    SCSI_OP_READ_CAPACITY_10 => {
+                        let mut cap = vec![0u8; 8];
+                        cap[0..4].copy_from_slice(&2047u32.to_be_bytes());
+                        cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+                        MockCommandResult { data_in: cap, ..MockCommandResult::ok() }
+                    }
+                    other => panic!("unexpected SCSI op {other:#04x}"),
+                }
+            }
+            other => panic!("unexpected opcode {other:?}"),
+        });
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 500, 10, 0, 50).unwrap();
+        assert_eq!(disks.len(), 4);
+        // All 4 drives issued IMMED=1 START STOP UNIT during Pass 1 before any 2nd TUR.
+        assert_eq!(*ssu_before_second_tur.borrow(), 4);
+        // Shared parallel poll budget: 2 rounds * 500 ms = 1,000 ms total (NOT 4 * 1,000 ms = 4,000 ms!).
+        assert_eq!(ctrl.bus().stalled_us, 1_000_000);
+    }
+
+    fn sense_not_ready_result(ascq: u8) -> MockCommandResult {
+        let mut sense = vec![0u8; 18];
+        sense[0] = 0x70;
+        sense[2] = SCSI_SENSE_NOT_READY;
+        sense[12] = SCSI_ASC_LUN_NOT_READY;
+        sense[13] = ascq;
+        MockCommandResult {
+            status: StatusCode::DeviceError,
+            residual: 0,
+            detail: SspDetail {
+                status: SCSI_STATUS_CHECK_CONDITION,
+                sense_len: 18,
+                data_present: DataPresent::Sense as u8,
+            }
+            .to_raw(),
+            data_in: Vec::new(),
+            aux_in: sense,
+        }
+    }
+
+    #[test]
+    fn enclosures_in_a_full_target_list_get_no_tur_and_take_no_disk_slots() {
+        const FIRST_HANDLE: u16 = 8;
+        const TARGETS: u16 = pm8011_proto::sas::MAX_TARGETS as u16;
+        // The last MAX_DISKS targets are disks. The first of them answers INQUIRY only after a TUR, the second one
+        // returns 4 bytes of INQUIRY data.
+        const SLOW_DISK: u16 = FIRST_HANDLE + TARGETS - MAX_DISKS as u16;
+        const SHORT_INQUIRY_DISK: u16 = SLOW_DISK + 1;
+
+        let entries: Vec<TargetEntry> = (0..TARGETS)
+            .map(|i| TargetEntry {
+                itct_handle: FIRST_HANDLE + i,
+                protocol: PhyProtocol::SasSsp as u8,
+                flags: TargetEntry::BEHIND_EXPANDER,
+                ..TargetEntry::zeroed()
+            })
+            .collect();
+        let hdr = TargetListHeader { count: TARGETS, total_targets: TARGETS, generation: 1, flags: 0, reserved: 0 };
+        let (tl_buf, tl_res) = build_target_list_buf(&hdr, &entries);
+        let slow_disk_ready = RefCell::new(false);
+
+        let caps = Capabilities::DMA_64BIT.union(Capabilities::SAS_SSP).union(Capabilities::EXPANDER);
+        let bus = MockBus::new_ready(caps).with_handler(move |sqe, _| match Opcode::from_raw(sqe.opcode) {
+            Some(Opcode::PhyInfo) => {
+                let table = make_phy_table(&[]);
+                MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::TargetList) => {
+                MockCommandResult { residual: tl_res, data_in: tl_buf.clone(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::SspExec) => {
+                let cmd = SspExecCmd::from_bytes(&sqe.cmd);
+                match cmd.cdb[0] {
+                    SCSI_OP_TEST_UNIT_READY => {
+                        assert!(sqe.target_id >= SLOW_DISK, "TUR to enclosure {}", sqe.target_id);
+                        if sqe.target_id == SLOW_DISK {
+                            *slow_disk_ready.borrow_mut() = true;
+                        }
+                        MockCommandResult::ok()
+                    }
+                    SCSI_OP_INQUIRY => {
+                        if sqe.target_id == SLOW_DISK && !*slow_disk_ready.borrow() {
+                            return sense_not_ready_result(SCSI_ASCQ_BECOMING_READY);
+                        }
+                        let mut inq = vec![0u8; 36];
+                        inq[0] = if sqe.target_id >= SLOW_DISK {
+                            SCSI_PDT_DIRECT_ACCESS
+                        } else if sqe.target_id.is_multiple_of(2) {
+                            0x0d // Enclosure services
+                        } else {
+                            0x20 // Direct access, but qualifier 1: no device at this LUN
+                        };
+                        let residual = if sqe.target_id == SHORT_INQUIRY_DISK { 32 } else { 0 };
+                        MockCommandResult { residual, data_in: inq, ..MockCommandResult::ok() }
+                    }
+                    SCSI_OP_READ_CAPACITY_10 => {
+                        let mut cap = vec![0u8; 8];
+                        cap[0..4].copy_from_slice(&2047u32.to_be_bytes());
+                        cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+                        MockCommandResult { data_in: cap, ..MockCommandResult::ok() }
+                    }
+                    other => panic!("unexpected SCSI op {other:#04x}"),
+                }
+            }
+            other => panic!("unexpected opcode {other:?}"),
+        });
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 500, 10, 0, 50).unwrap();
+        let handles: Vec<u16> = disks.iter().map(|disk| disk.itct_handle).collect();
+        let expected: Vec<u16> =
+            (SLOW_DISK..FIRST_HANDLE + TARGETS).filter(|&handle| handle != SHORT_INQUIRY_DISK).collect();
+        assert_eq!(handles, expected);
+    }
+
+    #[test]
+    fn target_list_request_respects_the_firmware_transfer_limit() {
+        const LIMIT: u32 = 4096;
+        let caps = Capabilities::DMA_64BIT.union(Capabilities::SAS_SSP).union(Capabilities::EXPANDER);
+        let mut bus = MockBus::new_ready(caps).with_handler(|sqe, _| match Opcode::from_raw(sqe.opcode) {
+            Some(Opcode::PhyInfo) => {
+                let table = make_phy_table(&[]);
+                MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::TargetList) => {
+                assert_eq!(sqe.data_len, LIMIT);
+                MockCommandResult {
+                    residual: LIMIT - TargetListHeader::SIZE as u32,
+                    data_in: TargetListHeader::zeroed().to_bytes().to_vec(),
+                    ..MockCommandResult::ok()
+                }
+            }
+            other => panic!("unexpected opcode {other:?}"),
+        });
+        bus.cfg_mem[0x28..0x2c].copy_from_slice(&LIMIT.to_le_bytes());
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        assert!(scan_disks_with_poll(&mut ctrl, 100, 10, 20, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sas_enterprise_spinup_handles_not_ready_ascq_variants_and_task_set_full() {
+        use alloc::rc::Rc;
+
+        // Three SAS targets exercise every enterprise NOT_READY ASCQ (00/09/0b/0f/11) and TASK_SET_FULL (0x28).
+        let table =
+            make_phy_table(&[(0, PhyProtocol::SasSsp, 20), (1, PhyProtocol::SasSsp, 21), (2, PhyProtocol::SasSsp, 22)]);
+        let steps = RefCell::new([0u32; 3]);
+        let ssu_counts = Rc::new(RefCell::new([0u32; 3]));
+        let ssu_counts_h = Rc::clone(&ssu_counts);
+        let read_tsf_left = RefCell::new(1u32);
+
+        let bus =
+            MockBus::new_ready(Capabilities::DMA_64BIT.union(Capabilities::SAS_SSP)).with_handler(move |sqe, _| {
+                match Opcode::from_raw(sqe.opcode) {
+                    Some(Opcode::PhyInfo) => {
+                        MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+                    }
+                    Some(Opcode::SspExec) => {
+                        let cmd = SspExecCmd::from_bytes(&sqe.cmd);
+                        let idx = usize::from(sqe.target_id - 20);
+                        match cmd.cdb[0] {
+                            SCSI_OP_TEST_UNIT_READY => {
+                                let mut s = steps.borrow_mut();
+                                let cur = s[idx];
+                                s[idx] += 1;
+                                match (idx, cur) {
+                                    // Target 0: 02/04/00 -> 02/04/09 -> 02/04/11 (triggers SSU once) -> 02/04/0f ->
+                                    // TASK_SET_FULL (0x28) -> BUSY -> UA -> StatusCode::Busy -> OK.
+                                    (0, 0) => sense_not_ready_result(SCSI_ASCQ_CAUSE_NOT_REPORTABLE),
+                                    (0, 1) => sense_not_ready_result(SCSI_ASCQ_SELF_TEST_IN_PROGRESS),
+                                    (0, 2) => sense_not_ready_result(SCSI_ASCQ_ENABLE_SPINUP_REQUIRED),
+                                    (0, 3) => sense_not_ready_result(SCSI_ASCQ_NOTIFY_REQUIRED),
+                                    (0, 4) => MockCommandResult {
+                                        status: StatusCode::DeviceError,
+                                        residual: 0,
+                                        detail: SspDetail {
+                                            status: SCSI_STATUS_TASK_SET_FULL,
+                                            sense_len: 0,
+                                            data_present: DataPresent::None as u8,
+                                        }
+                                        .to_raw(),
+                                        data_in: Vec::new(),
+                                        aux_in: Vec::new(),
+                                    },
+                                    (0, 5) => MockCommandResult {
+                                        status: StatusCode::DeviceError,
+                                        residual: 0,
+                                        detail: SspDetail {
+                                            status: SCSI_STATUS_BUSY,
+                                            sense_len: 0,
+                                            data_present: DataPresent::None as u8,
+                                        }
+                                        .to_raw(),
+                                        data_in: Vec::new(),
+                                        aux_in: Vec::new(),
+                                    },
+                                    (0, 6) => {
+                                        let mut sense = vec![0u8; 18];
+                                        sense[0] = 0x70;
+                                        sense[2] = SCSI_SENSE_UNIT_ATTENTION;
+                                        MockCommandResult {
+                                            status: StatusCode::DeviceError,
+                                            residual: 0,
+                                            detail: SspDetail {
+                                                status: SCSI_STATUS_CHECK_CONDITION,
+                                                sense_len: 18,
+                                                data_present: DataPresent::Sense as u8,
+                                            }
+                                            .to_raw(),
+                                            data_in: Vec::new(),
+                                            aux_in: sense,
+                                        }
+                                    }
+                                    (0, 7) => MockCommandResult { status: StatusCode::Busy, ..MockCommandResult::ok() },
+                                    // Target 1: 02/04/0f triggers SSU once, then Ready.
+                                    (1, 0) => sense_not_ready_result(SCSI_ASCQ_NOTIFY_REQUIRED),
+                                    // Target 2: 02/04/0b (standby) triggers SSU once, then Ready.
+                                    (2, 0) => sense_not_ready_result(SCSI_ASCQ_STANDBY),
+                                    _ => MockCommandResult::ok(),
+                                }
+                            }
+                            SCSI_OP_START_STOP_UNIT => {
+                                assert_eq!(&cmd.cdb[..6], &[0x1b, 0x01, 0x00, 0x00, 0x01, 0x00]);
+                                ssu_counts_h.borrow_mut()[idx] += 1;
+                                MockCommandResult::ok()
+                            }
+                            SCSI_OP_INQUIRY => {
+                                let mut inq = vec![0u8; 36];
+                                inq[0] = SCSI_PDT_DIRECT_ACCESS;
+                                inq[8..16].copy_from_slice(b"SEAGATE ");
+                                inq[16..32].copy_from_slice(b"ST6000NM0034    ");
+                                MockCommandResult { data_in: inq, ..MockCommandResult::ok() }
+                            }
+                            SCSI_OP_READ_CAPACITY_10 => {
+                                let mut cap = vec![0u8; 8];
+                                cap[0..4].copy_from_slice(&2047u32.to_be_bytes());
+                                cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+                                MockCommandResult { data_in: cap, ..MockCommandResult::ok() }
+                            }
+                            SCSI_OP_READ_10 => {
+                                let mut left = read_tsf_left.borrow_mut();
+                                if *left > 0 {
+                                    *left -= 1;
+                                    return MockCommandResult {
+                                        status: StatusCode::DeviceError,
+                                        residual: 0,
+                                        detail: SspDetail {
+                                            status: SCSI_STATUS_TASK_SET_FULL,
+                                            sense_len: 0,
+                                            data_present: DataPresent::None as u8,
+                                        }
+                                        .to_raw(),
+                                        data_in: Vec::new(),
+                                        aux_in: Vec::new(),
+                                    };
+                                }
+                                MockCommandResult { data_in: vec![0x42; 512], ..MockCommandResult::ok() }
+                            }
+                            other => panic!("unexpected SCSI op {other:#04x}"),
+                        }
+                    }
+                    other => panic!("unexpected opcode {other:?}"),
+                }
+            });
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 500, 10, 20, 50).unwrap();
+        assert_eq!(disks.len(), 3);
+        // Each target must receive START STOP UNIT IMMED=1 exactly once (target 0 only on 02/04/11, not on 00/09/0f).
+        assert_eq!(*ssu_counts.borrow(), [1, 1, 1]);
+
+        // Block I/O also retries SCSI TASK_SET_FULL (0x28).
+        let mut buf = [0u8; 512];
+        read_blocks(&mut ctrl, disks.get(0).unwrap(), 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x42; 512]);
+    }
+
+    #[test]
+    fn poll_target_list_waits_for_transitional_phys_before_empty_exit() {
+        assert_eq!(EXP_SCAN_EMPTY_WAIT_MS, 8_000);
+
+        let caps = Capabilities::DMA_64BIT.union(Capabilities::SAS_SSP).union(Capabilities::EXPANDER);
+        let polls = RefCell::new(0u32);
+
+        let bus = MockBus::new_ready(caps).with_handler(move |sqe, _| match Opcode::from_raw(sqe.opcode) {
+            Some(Opcode::PhyInfo) => {
+                let cur = *polls.borrow();
+                let mut table = make_phy_table(&[]);
+                if cur < 5 {
+                    // PHY 0 is Up with NO_HANDLE (transitional uplink awaiting IDENTIFY) past empty_wait_ms (300 ms).
+                    table.entries[0].link_state = LinkState::Up as u8;
+                    table.entries[0].protocol = PhyProtocol::SasExpander as u8;
+                    table.entries[0].itct_handle = NO_HANDLE;
+                } else {
+                    table.entries[0].link_state = LinkState::Up as u8;
+                    table.entries[0].protocol = PhyProtocol::SasExpander as u8;
+                    table.entries[0].itct_handle = 8;
+                }
+                MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() }
+            }
+            Some(Opcode::TargetList) => {
+                let mut p = polls.borrow_mut();
+                let cur = *p;
+                *p += 1;
+                if cur < 5 {
+                    // Still empty and discovery_in_progress == 0: only transitional PHY keeps scan alive!
+                    let hdr = TargetListHeader::zeroed();
+                    let (data_in, residual) = build_target_list_buf(&hdr, &[]);
+                    MockCommandResult { residual, data_in, ..MockCommandResult::ok() }
+                } else {
+                    let entries = [
+                        TargetEntry {
+                            itct_handle: 8,
+                            protocol: PhyProtocol::SasExpander as u8,
+                            link_rate: LinkRate::Gen3 as u8,
+                            port_id: 0,
+                            parent_phy_mask: 0x0f,
+                            expander_phy_id: 0,
+                            flags: TargetEntry::DIRECT_ATTACH,
+                            sas_addr: 0x5001_4380_0000_0001,
+                            parent_sas_addr: 0,
+                            parent_handle: NO_HANDLE,
+                            reserved: [0; 6],
+                        },
+                        TargetEntry {
+                            itct_handle: 20,
+                            protocol: PhyProtocol::SasSsp as u8,
+                            link_rate: LinkRate::Gen3 as u8,
+                            port_id: 0,
+                            parent_phy_mask: 0x0f,
+                            expander_phy_id: 0,
+                            flags: TargetEntry::BEHIND_EXPANDER,
+                            sas_addr: 0x5000_c500_0000_0001,
+                            parent_sas_addr: 0x5001_4380_0000_0001,
+                            parent_handle: 8,
+                            reserved: [0; 6],
+                        },
+                    ];
+                    let hdr = TargetListHeader { count: 2, total_targets: 2, generation: 2, flags: 0, reserved: 0 };
+                    let (data_in, residual) = build_target_list_buf(&hdr, &entries);
+                    MockCommandResult { residual, data_in, ..MockCommandResult::ok() }
+                }
+            }
+            Some(Opcode::SspExec) => {
+                let cmd = SspExecCmd::from_bytes(&sqe.cmd);
+                match cmd.cdb[0] {
+                    SCSI_OP_TEST_UNIT_READY => MockCommandResult::ok(),
+                    SCSI_OP_INQUIRY => {
+                        let mut inq = vec![0u8; 36];
+                        inq[0] = SCSI_PDT_DIRECT_ACCESS;
+                        inq[8..16].copy_from_slice(b"HGST    ");
+                        inq[16..32].copy_from_slice(b"HUS726040AL5210 ");
+                        MockCommandResult { data_in: inq, ..MockCommandResult::ok() }
+                    }
+                    SCSI_OP_READ_CAPACITY_10 => {
+                        let mut cap = vec![0u8; 8];
+                        cap[0..4].copy_from_slice(&4095u32.to_be_bytes());
+                        cap[4..8].copy_from_slice(&512u32.to_be_bytes());
+                        MockCommandResult { data_in: cap, ..MockCommandResult::ok() }
+                    }
+                    other => panic!("unexpected SCSI op {other:#04x}"),
+                }
+            }
+            other => panic!("unexpected opcode {other:?}"),
+        });
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 5_000, 100, 200, 300).unwrap();
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks.get(0).unwrap().model_str(), "HGST HUS726040AL5210");
+        assert!(ctrl.bus().stalled_us >= 500_000);
+    }
+
+    /// Scans one target per character of `script` and returns the positions of the disks found, the number of commands
+    /// that timed out, and the positions of the targets that got a command.
+    ///
+    /// Upper case is SAS, lower case is SATA: `H` healthy, `D` times out on every command, `E` answers with an error,
+    /// `a` ATAPI. `T`, `U` and `C` time out only on `TEST UNIT READY`, `START STOP UNIT` and `READ CAPACITY(10)`.
+    fn scan_script(script: &'static str) -> (Vec<usize>, usize, Vec<usize>) {
+        use alloc::collections::BTreeSet;
+        use alloc::rc::Rc;
+
+        const FIRST_HANDLE: u16 = 20;
+
+        let entries: Vec<TargetEntry> = (FIRST_HANDLE..)
+            .zip(script.bytes())
+            .map(|(itct_handle, kind)| {
+                let protocol = if kind.is_ascii_uppercase() { PhyProtocol::SasSsp } else { PhyProtocol::Sata };
+                TargetEntry { itct_handle, protocol: protocol as u8, ..TargetEntry::zeroed() }
+            })
+            .collect();
+        let count = entries.len() as u16;
+        let hdr = TargetListHeader { count, total_targets: count, generation: 1, flags: 0, reserved: 0 };
+        let (tl_buf, tl_res) = build_target_list_buf(&hdr, &entries);
+
+        let timeouts = Rc::new(RefCell::new(0usize));
+        let probed = Rc::new(RefCell::new(BTreeSet::new()));
+        let timeouts_h = Rc::clone(&timeouts);
+        let probed_h = Rc::clone(&probed);
+
+        let caps = Capabilities::DMA_64BIT
+            .union(Capabilities::SAS_STP)
+            .union(Capabilities::SAS_SSP)
+            .union(Capabilities::EXPANDER);
+        let bus = MockBus::new_ready(caps).with_handler(move |sqe, _| {
+            let op = match Opcode::from_raw(sqe.opcode) {
+                Some(Opcode::PhyInfo) => {
+                    let table = make_phy_table(&[]);
+                    return MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() };
+                }
+                Some(Opcode::TargetList) => {
+                    return MockCommandResult { residual: tl_res, data_in: tl_buf.clone(), ..MockCommandResult::ok() };
+                }
+                Some(Opcode::SspExec) => SspExecCmd::from_bytes(&sqe.cmd).cdb[0],
+                Some(Opcode::StpExec) => StpExecCmd::from_bytes(&sqe.cmd).fis[2],
+                other => panic!("unexpected opcode {other:?}"),
+            };
+            let idx = usize::from(sqe.target_id - FIRST_HANDLE);
+            probed_h.borrow_mut().insert(idx);
+            match (script.as_bytes()[idx], op) {
+                (b'D' | b'd', _)
+                | (b'T', SCSI_OP_TEST_UNIT_READY)
+                | (b'U', SCSI_OP_START_STOP_UNIT)
+                | (b'C', SCSI_OP_READ_CAPACITY_10) => {
+                    *timeouts_h.borrow_mut() += 1;
+                    MockCommandResult { status: StatusCode::Timeout, ..MockCommandResult::ok() }
+                }
+                (b'E' | b'e', _) => MockCommandResult { status: StatusCode::DeviceError, ..MockCommandResult::ok() },
+                (b'U', SCSI_OP_TEST_UNIT_READY) => sense_not_ready_result(SCSI_ASCQ_INIT_CMD_REQUIRED),
+                (_, SCSI_OP_TEST_UNIT_READY) => MockCommandResult::ok(),
+                (_, SCSI_OP_INQUIRY) => MockCommandResult { data_in: vec![0u8; 36], ..MockCommandResult::ok() },
+                (_, SCSI_OP_READ_CAPACITY_10) => {
+                    MockCommandResult { data_in: vec![0, 0, 0x07, 0xff, 0, 0, 0x02, 0], ..MockCommandResult::ok() }
+                }
+                (kind, ATA_CMD_IDENTIFY_DEVICE) => {
+                    let mut identify = make_ata_identify("SCRIPTED", true, 4096, 512);
+                    if kind == b'a' {
+                        identify[1] = 0x80;
+                    }
+                    MockCommandResult { data_in: identify.to_vec(), ..MockCommandResult::ok() }
+                }
+                (kind, op) => panic!("unexpected command {op:#04x} for target kind {kind:#04x}"),
+            }
+        });
+
+        let mut ctrl = Pm8011Controller::init(bus).unwrap();
+        let disks = scan_disks_with_poll(&mut ctrl, 500, 10, 0, 50).unwrap();
+        let found = disks.iter().map(|disk| usize::from(disk.itct_handle - FIRST_HANDLE)).collect();
+        let timeouts = *timeouts.borrow();
+        let probed = probed.borrow().iter().copied().collect();
+        (found, timeouts, probed)
+    }
+
+    #[test]
+    fn three_timeouts_in_a_row_stop_probing_within_and_across_phases() {
+        // INQUIRY; IDENTIFY; INQUIRY then IDENTIFY; READ CAPACITY after a good INQUIRY.
+        for script in ["DDDDdd", "dddd", "DDdd", "CCCh"] {
+            assert_eq!(scan_script(script), (vec![], 3, vec![0, 1, 2]), "{script}");
+        }
+    }
+
+    #[test]
+    fn any_answer_but_a_timeout_restarts_the_timeout_count() {
+        let cases: [(&str, &[usize]); 5] =
+            [("DDHDDH", &[2, 5]), ("ddhddh", &[2, 5]), ("DDEDDH", &[5]), ("ddeddh", &[5]), ("ddaddh", &[5])];
+        for (script, found) in cases {
+            assert_eq!(scan_script(script), (found.to_vec(), 4, vec![0, 1, 2, 3, 4, 5]), "{script}");
+        }
+    }
+
+    #[test]
+    fn disks_accepted_before_the_stop_are_kept() {
+        let cases: [(&str, &[usize], usize, &[usize]); 6] = [
+            ("Hdddd", &[0], 3, &[0, 1, 2, 3]),
+            ("HDDDH", &[0], 3, &[0, 1, 2, 3]),
+            // A SATA target gets no command during INQUIRY, so it does not restart the count there.
+            ("DDhDH", &[2], 3, &[0, 1, 2, 3]),
+            ("HTTTH", &[0], 3, &[0, 1, 2, 3, 4]),
+            ("HUUUH", &[0], 3, &[0, 1, 2, 3, 4]),
+            // The SATA targets accepted before the stop get one more timeout, not three.
+            ("ddDDD", &[], 4, &[0, 2, 3, 4]),
+        ];
+        for (script, found, timeouts, probed) in cases {
+            assert_eq!(scan_script(script), (found.to_vec(), timeouts, probed.to_vec()), "{script}");
+        }
     }
 }

@@ -20,6 +20,8 @@ MAX_ROM_SIZE = 16384
 BLOCK_SIZE = 512
 EXPECTED_VID = 0x103C
 EXPECTED_DID = 0x323A
+EXPECTED_PNP_DEVID = 0x103C323A
+EXPECTED_CLASS = (0x01, 0x07, 0x00)
 
 
 def finalize_rom(raw: bytes) -> bytearray:
@@ -92,6 +94,8 @@ def verify_rom(rom: bytes) -> dict:
         raise ValueError(f"unexpected PCI ID {vid:04x}:{did:04x}")
     if plen != 24:
         raise ValueError(f"unexpected PCIR length {plen}")
+    if (c2, c1, c0) != EXPECTED_CLASS:
+        raise ValueError(f"unexpected PCIR class {c2:02x}{c1:02x}{c0:02x} (expected 010700)")
     if img_len != blocks:
         raise ValueError(f"PCIR ImageLen ({img_len}) != blocks ({blocks})")
     if ctype != 0x00:
@@ -105,6 +109,12 @@ def verify_rom(rom: bytes) -> dict:
     )
     if psig != b"$PnP":
         raise ValueError("bad $PnP signature")
+    if pdevid != EXPECTED_PNP_DEVID:
+        raise ValueError(
+            f"unexpected $PnP device ID 0x{pdevid:08x} (expected 0x{EXPECTED_PNP_DEVID:08x})"
+        )
+    if (d0, d1, d2) != EXPECTED_CLASS:
+        raise ValueError(f"unexpected $PnP device type {d0:02x}{d1:02x}{d2:02x} (expected 010700)")
     pnp_len = ppara * 16
     if (sum(rom[pnp_off : pnp_off + pnp_len]) & 0xFF) != 0:
         raise ValueError("bad $PnP checksum")

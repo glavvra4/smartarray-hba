@@ -8,6 +8,13 @@
  *  - Self-contained 16->32->16-bit Protected Mode MMIO thunk (stack GDT,
  *    clean 64 KiB limit restore on exit)
  *  - BAR4 32-bit I/O, PCI BIOS (INT 1Ah), BDA/IVT/far-copy, INT 10h output
+ *
+ * Calls between this file and the C code follow -mregparm=3 (see Makefile):
+ * the first three arguments are in EAX, EDX and ECX, the rest is on the stack
+ * and stays there for the caller to remove. An argument narrower than 32 bits
+ * has undefined upper bits. The result is in EAX; EBX, ESI, EDI, EBP, DS, ES
+ * and DF = 0 are preserved. C functions are called with calll and helpers
+ * return with retl; the upper half of ESP is always zero.
  */
 
 	.code16
@@ -46,7 +53,7 @@ pcir_header:
 	.word 0x0000			/* +0x08: VPD / Device List pointer */
 	.word 24			/* +0x0A: Structure length */
 	.byte 0x00			/* +0x0C: Structure revision */
-	.byte 0x00, 0x04, 0x01		/* +0x0D: Class (ProgIF=0, Sub=04 RAID, Base=01) */
+	.byte 0x00, 0x07, 0x01		/* +0x0D: Class (ProgIF=0, Sub=07 SAS, Base=01) */
 	.word 0x0000			/* +0x10: Image length in 512B blocks (fixrom.py) */
 	.word 0x0001			/* +0x12: Code revision */
 	.byte 0x00			/* +0x14: Code type (x86 PC-AT) */
@@ -62,10 +69,10 @@ pnp_header:
 	.word 0x0000			/* +0x06: Next header offset */
 	.byte 0x00			/* +0x08: Reserved */
 	.byte 0x00			/* +0x09: Checksum (patched by fixrom.py) */
-	.long 0x323a103c		/* +0x0A: Device identifier */
+	.long 0x103c323a		/* +0x0A: Device identifier (LE bytes 3a 32 3c 10) */
 	.word pnp_mfg_str		/* +0x0E: Manufacturer string offset */
 	.word pnp_prod_str		/* +0x10: Product string offset */
-	.byte 0x01, 0x04, 0x00		/* +0x12: Device type (Base=01, Sub=04, ProgIF=00) */
+	.byte 0x01, 0x07, 0x00		/* +0x12: Device type (Base=01, Sub=07 SAS, ProgIF=00) */
 	.byte 0xe4			/* +0x15: Device indicators (IPL/BCV/DDIM/shadow) */
 	.word rom_bcv_entry		/* +0x16: Boot Connection Vector (BCV) */
 	.word 0x0000			/* +0x18: Disconnect Vector (DV) */
@@ -104,21 +111,16 @@ rom_init_entry:
 	pushfw
 	cld
 
-	/* Save BDF (AX) in BX before A20 check */
-	movzwl %ax, %ebx
-
 	/* Ensure A20 is enabled so MMIO above 1 MiB (BAR0) is reachable */
 	call bios_enable_a20_raw
 
 	/* Align DS = ES = SS (caller's stack segment) for early stack-only probe */
-	movw %ss, %ax
-	movw %ax, %ds
-	movw %ax, %es
+	movw %ss, %dx
+	movw %dx, %ds
+	movw %dx, %es
 	movzwl %sp, %esp
 
-	pushl %ebx
-	calll pm8011_rom_init
-	addl $4, %esp
+	calll pm8011_rom_init		/* bdf is in AX since the entry */
 
 	/* Patch saved AX inside pushal frame ([sp+34]) with BBS 1.01 DDIM status */
 	xorw %dx, %dx
@@ -152,13 +154,10 @@ bios_run_on_state_stack:
 	pushw %ds
 	pushw %es
 
-	/* Read arguments from caller stack before switching SS:ESP */
-	movw 8(%bp), %ax		/* state_seg */
-	movzwl 12(%bp), %ebx		/* bdf */
-	movl 16(%bp), %ecx		/* bar0 */
-	movl 20(%bp), %edx		/* ctmem */
-	movzwl 24(%bp), %esi		/* bar4 */
-	movzbl 28(%bp), %edi		/* has_bar4 */
+	/* Read stack arguments before switching SS:ESP; EDX (bdf) and ECX (bar0) stay */
+	movl 8(%bp), %ebx		/* ctmem */
+	movzwl 12(%bp), %esi		/* bar4 */
+	movzbl 16(%bp), %edi		/* has_bar4 */
 
 	/* Save caller SS:SP in state_seg scratch */
 	movw %ax, %ds
@@ -176,15 +175,11 @@ bios_run_on_state_stack:
 	/* Call pm8011_init_controller(st, bdf, bar0, ctmem, bar4, has_bar4) */
 	pushl %edi			/* has_bar4 */
 	pushl %esi			/* bar4 */
-	pushl %edx			/* ctmem */
-	pushl %ecx			/* bar0 */
-	pushl %ebx			/* bdf */
-	pushl $PM8011_BIOS_STATE_OFF	/* st */
+	pushl %ebx			/* ctmem */
+	movl $PM8011_BIOS_STATE_OFF, %eax	/* st */
 	calll pm8011_init_controller
-	addl $24, %esp
-	movzbl %al, %eax
 
-	/* Restore caller stack */
+	/* Restore caller stack; the arguments above go with the private one */
 	cli
 	movw PM8011_SCRATCH_CALLER_SS, %ss
 	movzwl PM8011_SCRATCH_CALLER_SP, %esp
@@ -195,7 +190,6 @@ bios_run_on_state_stack:
 	popl %edi
 	popl %esi
 	popl %ebx
-	movl %ebp, %esp
 	popl %ebp
 	retl
 
@@ -228,9 +222,8 @@ rom_bcv_entry:
 	sti
 	cld
 
-	pushl $PM8011_BIOS_STATE_OFF
+	movl $PM8011_BIOS_STATE_OFF, %eax	/* st */
 	calll pm8011_rom_bcv
-	addl $4, %esp
 
 	cli
 	movw PM8011_SCRATCH_CALLER_SS, %ss
@@ -269,8 +262,10 @@ int13_isr:
 	movb PM8011_SCRATCH_FIRST_DRV, %al
 	cmpb %al, %dl
 	jb .Lchain
-	addb PM8011_SCRATCH_NUM_DRV, %al
-	cmpb %al, %dl
+	/* Compare DL - first with the count: first + count may overflow 8 bits */
+	negb %al
+	addb %dl, %al
+	cmpb PM8011_SCRATCH_NUM_DRV, %al
 	jae .Lchain
 
 	/* --- Drive belongs to PM8011-HBA --- */
@@ -318,10 +313,9 @@ int13_isr:
 	cld
 	sti
 
-	pushl %ebp			/* arg2: struct bios_regs *r */
-	pushl $PM8011_BIOS_STATE_OFF	/* arg1: struct pm8011_bios_state *st */
+	movl $PM8011_BIOS_STATE_OFF, %eax	/* arg1: struct pm8011_bios_state *st */
+	movl %ebp, %edx				/* arg2: struct bios_regs *r */
 	calll int13_dispatch
-	addl $8, %esp
 
 	cli
 
@@ -411,34 +405,23 @@ int13_isr:
 /* uint32_t pm8011_mmio_read32(uint32_t phys_addr) */
 	.global pm8011_mmio_read32
 pm8011_mmio_read32:
-	pushl %ebp
-	movl %esp, %ebp
 	pushl %ebx
 	pushl %esi
-	movl 8(%bp), %ebx		/* phys_addr */
 	xorw %si, %si			/* 0 = read */
-	call pm8011_mmio_core
-	popl %esi
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
-	retl
+	jmp 1f
 
 /* void pm8011_mmio_write32(uint32_t phys_addr, uint32_t val) */
 	.global pm8011_mmio_write32
 pm8011_mmio_write32:
-	pushl %ebp
-	movl %esp, %ebp
 	pushl %ebx
 	pushl %esi
-	movl 8(%bp), %ebx		/* phys_addr */
-	movl 12(%bp), %ecx		/* val */
 	movw $1, %si			/* 1 = write */
+1:
+	movl %eax, %ebx			/* phys_addr */
+	movl %edx, %ecx			/* val, unused by a read */
 	call pm8011_mmio_core
 	popl %esi
 	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /*
@@ -452,6 +435,11 @@ pm8011_mmio_core:
 	testb $1, %al
 	jnz .Lmmio_fail
 
+	/* With A20 off an address with bit 20 set would reach another device */
+	testl $0x00100000, %ebx
+	jz 5f
+	call bios_enable_a20_raw
+5:
 	pushfl
 	cli
 	pushw %ds
@@ -528,10 +516,12 @@ pm8011_mmio_core:
 	ret
 
 /* =========================================================================
- * A20 Gate Helper (used once during POST init_entry)
+ * A20 Gate Helper (POST init_entry and every MMIO access that needs A20)
+ * Preserves all registers and flags.
  * ========================================================================= */
 bios_enable_a20_raw:
-	pushw %ax
+	pushfw
+	pushal
 	pushw %ds
 	pushw %es
 	call .La20_test
@@ -552,7 +542,8 @@ bios_enable_a20_raw:
 .La20_done:
 	popw %es
 	popw %ds
-	popw %ax
+	popal
+	popfw
 	ret
 
 /* Returns ZF=0 if A20 is enabled, ZF=1 if disabled. Preserves memory. */
@@ -591,161 +582,125 @@ bios_enable_a20_raw:
 /* uint8_t bios_io_in8(uint16_t port) */
 	.global bios_io_in8
 bios_io_in8:
-	pushl %ebp
-	movl %esp, %ebp
-	movw 8(%bp), %dx
+	movw %ax, %dx
 	inb %dx, %al
 	movzbl %al, %eax
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /* uint32_t bios_io_in32(uint16_t port) */
 	.global bios_io_in32
 bios_io_in32:
-	pushl %ebp
-	movl %esp, %ebp
-	movw 8(%bp), %dx
+	movw %ax, %dx
 	inl %dx, %eax
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /* void bios_io_out32(uint16_t port, uint32_t val) */
 	.global bios_io_out32
 bios_io_out32:
-	pushl %ebp
-	movl %esp, %ebp
-	movw 8(%bp), %dx
-	movl 12(%bp), %eax
+	xchgl %eax, %edx
 	outl %eax, %dx
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /* =========================================================================
  * PCI BIOS (INT 1Ah) Configuration Space Access
  * ========================================================================= */
 
+/*
+ * PCI BIOS call (near 16-bit call). The function number is a word on the stack
+ * and is removed on return.
+ * Input:  AX = BDF, DX = register, ECX = value of a write
+ * Output: EAX = 0 and ECX = value of a read, or EAX = -1
+ */
+pci_bios_call:
+	pushl %ebx
+	pushl %edi
+	pushw %ds
+	pushw %es
+	movw %ax, %bx
+	movw %dx, %di
+	/* 12 bytes saved above and the 2-byte return address */
+	movw 14(%esp), %ax
+	int $0x1a
+	popw %es			/* pops and cld leave CF alone */
+	popw %ds
+	popl %edi
+	popl %ebx
+	cld
+	jc 1f
+	testb %ah, %ah
+	jnz 1f
+	xorl %eax, %eax
+	retw $2
+1:
+	movl $-1, %eax
+	retw $2
+
 /* int bios_pci_read32(uint16_t bdf, uint16_t reg, uint32_t *out) */
 	.global bios_pci_read32
 bios_pci_read32:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	pushl %edi
-	movw 8(%bp), %bx		/* BDF */
-	movw 12(%bp), %di		/* reg */
-	movw $0xb10a, %ax		/* PCI BIOS: Read Config Dword */
-	int $0x1a
-	jc .Lpci_err
-	testb %ah, %ah
-	jnz .Lpci_err
-	movw 16(%bp), %di		/* out pointer */
-	movl %ecx, (%di)
-	xorl %eax, %eax
-	jmp .Lpci_out
-.Lpci_err:
-	movl $-1, %eax
-.Lpci_out:
-	popl %edi
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	pushl %ecx			/* out */
+	pushw $0xb10a			/* PCI BIOS: Read Config Dword */
+	call pci_bios_call
+	popl %edx
+	testl %eax, %eax
+	jnz 1f
+	movl %ecx, (%edx)
+1:
 	retl
 
 /* int bios_pci_read16(uint16_t bdf, uint16_t reg, uint16_t *out) */
 	.global bios_pci_read16
 bios_pci_read16:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	pushl %edi
-	movw 8(%bp), %bx
-	movw 12(%bp), %di
-	movw $0xb109, %ax		/* PCI BIOS: Read Config Word */
-	int $0x1a
-	jc .Lpci_err
-	testb %ah, %ah
-	jnz .Lpci_err
-	movw 16(%bp), %di
-	movw %cx, (%di)
-	xorl %eax, %eax
-	jmp .Lpci_out
+	pushl %ecx			/* out */
+	pushw $0xb109			/* PCI BIOS: Read Config Word */
+	call pci_bios_call
+	popl %edx
+	testl %eax, %eax
+	jnz 1f
+	movw %cx, (%edx)
+1:
+	retl
 
 /* int bios_pci_write16(uint16_t bdf, uint16_t reg, uint16_t val) */
 	.global bios_pci_write16
 bios_pci_write16:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	pushl %edi
-	movw 8(%bp), %bx
-	movw 12(%bp), %di
-	movw 16(%bp), %cx
-	movw $0xb10c, %ax		/* PCI BIOS: Write Config Word */
-	int $0x1a
-	jc .Lpci_err
-	testb %ah, %ah
-	jnz .Lpci_err
-	xorl %eax, %eax
-	jmp .Lpci_out
+	pushw $0xb10c			/* PCI BIOS: Write Config Word */
+	call pci_bios_call
+	retl
 
 /* =========================================================================
  * BIOS Video Output (INT 10h AH=0x0E)
  * ========================================================================= */
 
-/* void bios_putc(char c) */
+/* void bios_putc(char c) -- preserves every register, which bios_puts_cs relies on */
 	.global bios_putc
 bios_putc:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	pushl %esi
-	pushl %edi
-	movb 8(%bp), %al
-	pushl %ebp
+	pushal
+	pushw %ds
+	pushw %es
 	movb $0x0e, %ah
 	movw $0x0007, %bx		/* page 0, light grey */
 	int $0x10
-	popl %ebp
-	popl %edi
-	popl %esi
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	popw %es
+	popw %ds
+	popal
+	cld
 	retl
 
 /* void bios_puts_cs(const char *cs_str) */
 	.global bios_puts_cs
 bios_puts_cs:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
 	pushl %esi
-	pushl %edi
-	movw 8(%bp), %si
+	movw %ax, %si
 1:
 	movb %cs:(%si), %al
 	testb %al, %al
 	jz 2f
 	incw %si
-	pushl %ebp
-	pushl %esi
-	pushl %edi
-	movb $0x0e, %ah
-	movw $0x0007, %bx
-	int $0x10
-	popl %edi
-	popl %esi
-	popl %ebp
+	calll bios_putc
 	jmp 1b
 2:
-	popl %edi
 	popl %esi
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /* =========================================================================
@@ -758,26 +713,22 @@ bios_puts_cs:
  */
 	.global bios_copy_from_far
 bios_copy_from_far:
-	pushl %ebp
-	movl %esp, %ebp
 	pushl %esi
 	pushl %edi
 	pushw %ds
 	pushw %es
 	cld
-	movw %ds, %ax
-	movw %ax, %es
-	movw 8(%bp), %di		/* dst (in caller DS == state_seg) */
-	movw 12(%bp), %ds		/* src_seg */
-	movw 16(%bp), %si		/* src_off */
-	movw 20(%bp), %cx		/* len */
+	pushw %ds
+	popw %es
+	movw %ax, %di			/* dst (in caller DS == state_seg) */
+	movw %cx, %si			/* src_off */
+	movw 16(%esp), %cx		/* len: above 12 saved bytes and the return address */
+	movw %dx, %ds			/* src_seg */
 	rep movsb
 	popw %es
 	popw %ds
 	popl %edi
 	popl %esi
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /*
@@ -786,186 +737,168 @@ bios_copy_from_far:
  */
 	.global bios_copy_to_far
 bios_copy_to_far:
-	pushl %ebp
-	movl %esp, %ebp
 	pushl %esi
 	pushl %edi
 	pushw %es
 	cld
-	movw 8(%bp), %es		/* dst_seg */
-	movw 12(%bp), %di		/* dst_off */
-	movw 16(%bp), %si		/* src (in caller DS == state_seg) */
-	movw 20(%bp), %cx		/* len */
+	movw %ax, %es			/* dst_seg */
+	movw %dx, %di			/* dst_off */
+	movw %cx, %si			/* src (in caller DS == state_seg) */
+	movw 14(%esp), %cx		/* len: above 10 saved bytes and the return address */
 	rep movsb
 	popw %es
 	popl %edi
 	popl %esi
-	movl %ebp, %esp
-	popl %ebp
+	retl
+
+/*
+ * void bios_move_seg_kb(uint16_t dst_seg, uint16_t src_seg, uint8_t kb)
+ * Moves kb (>= 1) KiB from src_seg:0 to dst_seg:0. Both segments are multiples
+ * of 1 KiB, so ranges that overlap are at least 1 KiB apart: no single 1 KiB
+ * step overlaps itself, and only the order of the steps matters.
+ */
+	.global bios_move_seg_kb
+bios_move_seg_kb:
+	pushl %ebx
+	pushl %esi
+	pushl %edi
+	pushw %ds
+	pushw %es
+	cld
+	movw $0x0040, %bx		/* 1 KiB in paragraphs */
+	xorb %ch, %ch			/* CX = steps left */
+	cmpw %dx, %ax
+	jbe 1f
+
+	/* The destination is higher: start with the last KiB and go down */
+	movw %cx, %si
+	decw %si
+	shlw $6, %si
+	addw %si, %ax
+	addw %si, %dx
+	negw %bx
+1:
+	movw %ax, %es
+	movw %dx, %ds
+	xorw %si, %si
+	xorw %di, %di
+	pushw %cx
+	movw $512, %cx
+	rep movsw
+	popw %cx
+	addw %bx, %ax
+	addw %bx, %dx
+	loop 1b
+
+	popw %es
+	popw %ds
+	popl %edi
+	popl %esi
+	popl %ebx
 	retl
 
 /* uint8_t bios_bda_read8(uint16_t off) */
 	.global bios_bda_read8
 bios_bda_read8:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	pushw %es
+	movw %ax, %dx
 	movw $0x0040, %ax
+	/* falls through */
+
+/* uint8_t bios_far_read8(uint16_t seg, uint16_t off) */
+	.global bios_far_read8
+bios_far_read8:
+	pushw %es
 	movw %ax, %es
-	movw 8(%bp), %bx
-	movzbl %es:(%bx), %eax
+	movzwl %dx, %edx
+	movzbl %es:(%edx), %eax
 	popw %es
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
 /* void bios_bda_write8(uint16_t off, uint8_t val) */
 	.global bios_bda_write8
 bios_bda_write8:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
 	pushw %es
-	movw $0x0040, %ax
-	movw %ax, %es
-	movw 8(%bp), %bx
-	movb 12(%bp), %al
-	movb %al, %es:(%bx)
+	pushw $0x0040
 	popw %es
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzwl %ax, %eax
+	movb %dl, %es:(%eax)
+	popw %es
 	retl
 
 /* uint16_t bios_bda_read16(uint16_t off) */
 	.global bios_bda_read16
 bios_bda_read16:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
 	pushw %es
-	movw $0x0040, %ax
-	movw %ax, %es
-	movw 8(%bp), %bx
-	movzwl %es:(%bx), %eax
+	pushw $0x0040
 	popw %es
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzwl %ax, %eax
+	movzwl %es:(%eax), %eax
+	popw %es
 	retl
 
 /* void bios_bda_write16(uint16_t off, uint16_t val) */
 	.global bios_bda_write16
 bios_bda_write16:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
 	pushw %es
-	movw $0x0040, %ax
-	movw %ax, %es
-	movw 8(%bp), %bx
-	movw 12(%bp), %ax
-	movw %ax, %es:(%bx)
+	pushw $0x0040
 	popw %es
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzwl %ax, %eax
+	movw %dx, %es:(%eax)
+	popw %es
 	retl
 
 /* uint32_t bios_bda_ticks32(void) */
 	.global bios_bda_ticks32
 bios_bda_ticks32:
-	pushl %ebp
-	movl %esp, %ebp
 	pushw %es
-	movw $0x0040, %ax
-	movw %ax, %es
+	pushw $0x0040
+	popw %es
 	movl %es:0x006c, %eax
 	popw %es
-	movl %ebp, %esp
-	popl %ebp
 	retl
 
-/* void bios_ivt_read(uint8_t vec, uint16_t *off, uint16_t *seg) */
+/*
+ * void bios_ivt_read(uint8_t vec, uint16_t *off, uint16_t *seg)
+ * One 32-bit access reads both halves, so no interrupt comes between them.
+ */
 	.global bios_ivt_read
 bios_ivt_read:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	pushl %esi
 	pushw %es
-	xorw %ax, %ax
-	movw %ax, %es
-	movzbw 8(%bp), %bx
-	shlw $2, %bx
-	pushfw
-	cli
-	movw %es:0(%bx), %ax
-	movw %es:2(%bx), %dx
-	popfw
-	movw 12(%bp), %si
-	movw %ax, (%si)
-	movw 16(%bp), %si
-	movw %dx, (%si)
+	pushw $0
 	popw %es
-	popl %esi
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzbl %al, %eax
+	movl %es:(,%eax,4), %eax
+	movw %ax, (%edx)
+	shrl $16, %eax
+	movw %ax, (%ecx)
+	popw %es
 	retl
 
 /* void bios_ivt_write(uint8_t vec, uint16_t off, uint16_t seg) */
 	.global bios_ivt_write
 bios_ivt_write:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
 	pushw %es
-	xorw %ax, %ax
-	movw %ax, %es
-	movzbw 8(%bp), %bx
-	shlw $2, %bx
-	movw 12(%bp), %ax
-	movw 16(%bp), %dx
-	pushfw
-	cli
-	movw %ax, %es:0(%bx)
-	movw %dx, %es:2(%bx)
-	popfw
+	pushw $0
 	popw %es
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzbl %al, %eax
+	shll $16, %ecx
+	movw %dx, %cx
+	movl %ecx, %es:(,%eax,4)
+	popw %es
 	retl
 
 /* void bios_scratch_write16(uint16_t off, uint16_t val) */
 	.global bios_scratch_write16
 bios_scratch_write16:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	movw 8(%bp), %bx
-	movw 12(%bp), %ax
-	movw %ax, (%bx)
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzwl %ax, %eax
+	movw %dx, (%eax)
 	retl
 
 /* void bios_scratch_write8(uint16_t off, uint8_t val) */
 	.global bios_scratch_write8
 bios_scratch_write8:
-	pushl %ebp
-	movl %esp, %ebp
-	pushl %ebx
-	movw 8(%bp), %bx
-	movb 12(%bp), %al
-	movb %al, (%bx)
-	popl %ebx
-	movl %ebp, %esp
-	popl %ebp
+	movzwl %ax, %eax
+	movb %dl, (%eax)
 	retl
 
 /* uint16_t bios_get_cs(void) */
@@ -988,13 +921,25 @@ bios_get_state_seg:
 	movw %cs:g_state_seg, %ax
 	retl
 
-/* void bios_set_state_seg(uint16_t seg) -- ONLY valid during POST init_entry */
+/*
+ * void bios_set_state_seg(uint16_t seg) -- ONLY valid during POST init_entry
+ *
+ * The BIOS may verify the 8-bit checksum of the shadowed ROM after POST init, so
+ * the last byte of the ROM takes the difference. It is computed from what the
+ * memory holds after the store: a write-protected ROM gives a difference of 0.
+ */
 	.global bios_set_state_seg
 bios_set_state_seg:
-	pushl %ebp
-	movl %esp, %ebp
-	movw 8(%bp), %ax
+	pushl %ebx
+	movw %cs:g_state_seg, %cx	/* old value */
 	movw %ax, %cs:g_state_seg
-	movl %ebp, %esp
-	popl %ebp
+	movw %cs:g_state_seg, %dx	/* stored value */
+	addb %ch, %cl
+	subb %dl, %cl
+	subb %dh, %cl
+	movzbw %cs:0x0002, %bx		/* ROM size in 512-byte blocks */
+	shlw $9, %bx
+	decw %bx
+	addb %cl, %cs:(%bx)
+	popl %ebx
 	retl

@@ -1,10 +1,9 @@
 //! UEFI Device Path helpers for appending a SCSI Messaging Device Path node to a controller path.
 //!
-//! Each discovered SATA or SAS disk attached to a PM8011 PHY is exposed as a child handle whose device path is the
-//! parent PCI controller's device path followed by `MSG_SCSI_DP(pun = phy_id, lun = 0)` and an End Entire node.
+//! Each discovered SATA or SAS disk is exposed as a child handle whose device path is the parent PCI controller's
+//! device path followed by `MSG_SCSI_DP(pun = target_index, lun = 0)` and an End Entire node.
 
-use pm8011_proto::sas::MAX_PHYS;
-
+use crate::disk::MAX_DISKS;
 use crate::efi::EfiDevicePathProtocol;
 
 /// Messaging Device Path node type (`MESSAGING_DEVICE_PATH`).
@@ -33,10 +32,10 @@ pub enum RemainingPath {
     All,
     /// Points directly to an End-of-Device-Path node: start controller only, create no children.
     End,
-    /// Points to a valid `MSG_SCSI_DP(pun, lun)` node addressing one controller PHY (`pun < MAX_PHYS`, `lun == 0`).
+    /// Points to a valid `MSG_SCSI_DP(pun, lun)` node addressing one controller target (`pun < MAX_DISKS`, `lun == 0`).
     Scsi {
-        /// Target ID matching the controller PHY index.
-        pun: u8,
+        /// Target ID matching the controller target index (`0..MAX_DISKS`).
+        pun: u16,
     },
 }
 
@@ -61,8 +60,8 @@ pub fn parse_remaining_path_bytes(raw: &[u8]) -> Option<RemainingPath> {
     if node_type == MESSAGING_DEVICE_PATH && sub_type == MSG_SCSI_DP && node_len == SCSI_NODE_LEN {
         let pun = u16::from_le_bytes([raw[4], raw[5]]);
         let lun = u16::from_le_bytes([raw[6], raw[7]]);
-        if usize::from(pun) < MAX_PHYS && lun == 0 {
-            return Some(RemainingPath::Scsi { pun: pun as u8 });
+        if usize::from(pun) < MAX_DISKS && lun == 0 {
+            return Some(RemainingPath::Scsi { pun });
         }
     }
     None
@@ -100,7 +99,7 @@ pub unsafe fn parse_remaining_path(dp: *const EfiDevicePathProtocol) -> Option<R
     None
 }
 
-/// Builds an 8-byte `MSG_SCSI_DP` node for target ID `pun` (PHY ID) and logical unit `lun`.
+/// Builds an 8-byte `MSG_SCSI_DP` node for target ID `pun` and logical unit `lun`.
 pub const fn build_scsi_node(pun: u16, lun: u16) -> [u8; SCSI_NODE_LEN] {
     let [len_lo, len_hi] = (SCSI_NODE_LEN as u16).to_le_bytes();
     let [pun_lo, pun_hi] = pun.to_le_bytes();
@@ -233,9 +232,15 @@ mod tests {
         assert_eq!(parse_remaining_path_bytes(&[0x7f, 0x01, 0x04, 0x00]), Some(RemainingPath::End));
         assert_eq!(parse_remaining_path_bytes(&build_scsi_node(0, 0)), Some(RemainingPath::Scsi { pun: 0 }));
         assert_eq!(parse_remaining_path_bytes(&build_scsi_node(7, 0)), Some(RemainingPath::Scsi { pun: 7 }));
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(8, 0)), Some(RemainingPath::Scsi { pun: 8 }));
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(12, 0)), Some(RemainingPath::Scsi { pun: 12 }));
+        assert_eq!(
+            parse_remaining_path_bytes(&build_scsi_node((MAX_DISKS - 1) as u16, 0)),
+            Some(RemainingPath::Scsi { pun: (MAX_DISKS - 1) as u16 })
+        );
 
-        // Out-of-range PHY, non-zero LUN, wrong node type, wrong length, or truncated node must be rejected.
-        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(8, 0)), None);
+        // Out-of-range target index (>= MAX_DISKS), non-zero LUN, wrong node type, wrong length, or truncated node.
+        assert_eq!(parse_remaining_path_bytes(&build_scsi_node(MAX_DISKS as u16, 0)), None);
         assert_eq!(parse_remaining_path_bytes(&build_scsi_node(0, 1)), None);
         assert_eq!(parse_remaining_path_bytes(&[0x03, 0x12, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]), None); // SATA DP
         assert_eq!(parse_remaining_path_bytes(&[0x03, 0x02, 0x06, 0x00, 0x00, 0x00]), None); // bad SCSI len

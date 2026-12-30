@@ -20,13 +20,14 @@
  * ------------------------------------------------------------------------- */
 
 #define PM8011_BIOS_PROTO_MAJOR		1u
-#define PM8011_BIOS_PROTO_MINOR		2u
+#define PM8011_BIOS_PROTO_MINOR		3u
 
 #define PM8011_BIOS_MIN_QUEUE_DEPTH	16u
 #define PM8011_BIOS_QUEUE_DEPTH		16u
 #define PM8011_BIOS_HOST_PAGE_SIZE	4096u
 #define PM8011_BIOS_RING_ALIGN		64u
 #define PM8011_BIOS_MAX_PHYS		8u
+#define PM8011_BIOS_MAX_DISKS		24u
 #define PM8011_BIOS_NO_HANDLE		0xffffu
 
 /* BAR0 / BAR4 register offsets (0x00..0xff are mirrored in BAR4 I/O space) */
@@ -44,6 +45,16 @@
 #define PM8011_BIOS_CTCFG_BAR0		0x10u
 #define PM8011_BIOS_CFG_TABLE_ALIGN	0x1000u
 #define PM8011_BIOS_BAR0_SIZE		(2u * 1024u * 1024u)
+
+/*
+ * Firmware log ring in BAR0 (driver/protocol/src/log.rs). The offset and size
+ * are the defaults for a CfgTable that holds no usable log_offset/log_size.
+ */
+#define PM8011_BIOS_LOG_OFFSET		0x2000u
+#define PM8011_BIOS_LOG_SIZE		0x2000u
+#define PM8011_BIOS_LOG_HDR_SIZE	16u
+#define PM8011_BIOS_LOG_MAGIC		0x31474f4cu	/* "LOG1" */
+#define PM8011_BIOS_LOG_FLAG_WRAPPED	(1u << 2)
 
 #define PM8011_BIOS_DB_CFG_COMMIT	0x01u
 #define PM8011_BIOS_DB_SOFT_RESET	0x04u
@@ -64,6 +75,10 @@
 #define PM8011_CFG_OFF_CAPS_LO		0x18u
 #define PM8011_CFG_OFF_CAPS_HI		0x1cu
 #define PM8011_CFG_OFF_MAX_Q		0x20u
+#define PM8011_CFG_OFF_MAX_XFER		0x28u
+#define PM8011_CFG_OFF_LAST_ERROR	0x34u
+#define PM8011_CFG_OFF_LOG_OFFSET	0x48u
+#define PM8011_CFG_OFF_LOG_SIZE		0x4cu
 #define PM8011_CFG_OFF_HOST_PROTO	0x80u
 #define PM8011_CFG_OFF_RESERVED2	0x84u
 #define PM8011_CFG_OFF_HOST_FEAT_LO	0x88u
@@ -74,10 +89,13 @@
 #define PM8011_CFG_OFF_QDESC_HI		0x9cu
 #define PM8011_CFG_OFF_PAGE_SIZE	0xa0u
 #define PM8011_CFG_OFF_CMD_TIMEOUT	0xa4u
+#define PM8011_CFG_OFF_RESERVED4	0xa8u
+#define PM8011_CFG_OFF_RESERVED4_END	0xf0u
 
 /* Capabilities */
 #define PM8011_BIOS_CAP_SAS_STP		(1ULL << 3)
 #define PM8011_BIOS_CAP_SAS_SSP		(1ULL << 4)
+#define PM8011_BIOS_CAP_EXPANDER	(1ULL << 12)
 
 /* Host features */
 #define PM8011_BIOS_FEAT_POLLING	(1u << 1)
@@ -87,6 +105,7 @@
 
 /* Opcodes */
 #define PM8011_BIOS_OP_PHY_INFO		0x0010u
+#define PM8011_BIOS_OP_TARGET_LIST	0x0012u
 #define PM8011_BIOS_OP_STP_EXEC		0x0020u
 #define PM8011_BIOS_OP_SSP_EXEC		0x0021u
 
@@ -96,11 +115,12 @@
 #define PM8011_BIOS_SQE_DIR_FROM_DEV	0x0002u
 
 #ifndef PM8011_ROM_VERSION
-#define PM8011_ROM_VERSION		"0.2.1"
+#define PM8011_ROM_VERSION		"0.3.0"
 #endif
 
 /* CQE status codes (bits 15:1) */
 #define PM8011_BIOS_SC_OK		0u
+#define PM8011_BIOS_SC_INVALID		2u
 #define PM8011_BIOS_SC_DMA_ERROR	3u
 #define PM8011_BIOS_SC_TIMEOUT		4u
 #define PM8011_BIOS_SC_DEVICE_ERROR	6u
@@ -123,11 +143,18 @@ static inline uint16_t pm8011_ddim_return(uint8_t num_drives)
 	return num_drives > 0u ? PM8011_BIOS_DDIM_IPL_INT13 : 0x0000u;
 }
 
-/* PHY info */
+/* PHY / target info */
 #define PM8011_BIOS_LINK_UP		2u
 #define PM8011_BIOS_PROTO_NONE		0u
 #define PM8011_BIOS_PROTO_SATA		1u
 #define PM8011_BIOS_PROTO_SAS_SSP	2u
+#define PM8011_BIOS_PROTO_SAS_EXPANDER	3u
+
+/* TargetList header & entry flags */
+#define PM8011_BIOS_TL_DISCOVERY_IN_PROGRESS	(1u << 0)
+#define PM8011_BIOS_TARGET_BEHIND_EXPANDER	(1u << 0)
+#define PM8011_BIOS_TARGET_NCQ_CAPABLE		(1u << 1)
+#define PM8011_BIOS_TARGET_DIRECT_ATTACH	(1u << 2)
 
 /* STP / FIS */
 #define PM8011_BIOS_FIS_SIZE		20u
@@ -181,7 +208,31 @@ struct pm8011_bios_phy_entry {
 	uint32_t loss_of_sync_count;
 	uint32_t phy_reset_failed_count;
 	uint8_t sata_sig_fis[20];
-	uint8_t reserved[12];
+	uint8_t port_id;
+	uint8_t port_phy_mask;
+	uint8_t reserved[10];
+};
+
+struct pm8011_bios_target_list_hdr {
+	uint16_t count;
+	uint16_t total_targets;
+	uint32_t generation;
+	uint32_t flags;
+	uint32_t reserved;
+};
+
+struct pm8011_bios_target_entry {
+	uint16_t itct_handle;
+	uint8_t protocol;
+	uint8_t link_rate;
+	uint8_t port_id;
+	uint8_t parent_phy_mask;
+	uint8_t expander_phy_id;
+	uint8_t flags;
+	uint64_t sas_addr;
+	uint64_t parent_sas_addr;
+	uint16_t parent_handle;
+	uint8_t reserved[6];
 };
 
 struct pm8011_bios_stp_cmd {
@@ -207,6 +258,8 @@ _Static_assert(sizeof(struct pm8011_bios_qdesc) == 32, "qdesc size");
 _Static_assert(sizeof(struct pm8011_bios_sqe) == 64, "sqe size");
 _Static_assert(sizeof(struct pm8011_bios_cqe) == 16, "cqe size");
 _Static_assert(sizeof(struct pm8011_bios_phy_entry) == 64, "phy_entry size");
+_Static_assert(sizeof(struct pm8011_bios_target_list_hdr) == 16, "target_list_hdr size");
+_Static_assert(sizeof(struct pm8011_bios_target_entry) == 32, "target_entry size");
 _Static_assert(sizeof(struct pm8011_bios_stp_cmd) == 32, "stp_cmd size");
 _Static_assert(sizeof(struct pm8011_bios_ssp_cmd) == 32, "ssp_cmd size");
 
@@ -225,6 +278,14 @@ _Static_assert(sizeof(struct pm8011_bios_ssp_cmd) == 32, "ssp_cmd size");
 #define PM8011_BIOS_BOUNCE_SIZE		4096u
 #define PM8011_BIOS_MAX_STATE_SIZE	7168u
 
+/*
+ * pm8011_init_controller() result: no drives, and the controller did not
+ * confirm the reset, so it may still write to the reserved block.
+ */
+#define PM8011_BIOS_INIT_DMA_LIVE	0xffu
+_Static_assert(PM8011_BIOS_MAX_DISKS < PM8011_BIOS_INIT_DMA_LIVE,
+	       "drive count must not reach PM8011_BIOS_INIT_DMA_LIVE");
+
 /* ASM trampoline scratch offsets in state_seg:0x0000..0x003F */
 #define PM8011_SCRATCH_CALLER_SP	0x00u
 #define PM8011_SCRATCH_CALLER_SS	0x02u
@@ -233,19 +294,26 @@ _Static_assert(sizeof(struct pm8011_bios_ssp_cmd) == 32, "ssp_cmd size");
 #define PM8011_SCRATCH_FIRST_DRV	0x08u
 #define PM8011_SCRATCH_NUM_DRV		0x09u
 
+/* struct pm8011_bios_disk.flags */
+#define PM8011_BIOS_DISK_BEHIND_EXP	(1u << 0)
+#define PM8011_BIOS_DISK_LBA48		(1u << 1)
+#define PM8011_BIOS_DISK_PRESENT	(1u << 2)
+#define PM8011_BIOS_DISK_BOOTABLE	(1u << 3)	/* LBA 0 holds an MBR with boot code */
+
 struct pm8011_bios_disk {
 	uint64_t total_sectors;
 	uint32_t sector_size;
 	uint16_t itct_handle;
-	uint8_t phy_id;
+	uint8_t port_id;
+	uint8_t expander_phy_id;
 	uint8_t protocol;
-	uint8_t lba48;
-	uint8_t present;
-	uint8_t pad[2];
-	char model[44];
+	uint8_t link_rate;
+	uint8_t flags;
+	uint8_t reserved;
+	char model[28];
 };
 
-_Static_assert(sizeof(struct pm8011_bios_disk) == 64, "bios_disk size");
+_Static_assert(sizeof(struct pm8011_bios_disk) == 48, "bios_disk size");
 
 struct pm8011_bios_state {
 	/* 0x0000: 64-byte aligned QueueDesc (32 B + 32 B pad) */
@@ -259,9 +327,9 @@ struct pm8011_bios_state {
 	uint8_t aux[PM8011_BIOS_AUX_SIZE];
 	/* 0x0640: 64-byte aligned bounce buffer (4096 B: up to 8x512 or 1x4096) */
 	uint8_t bounce[PM8011_BIOS_BOUNCE_SIZE];
-	/* 0x1640: discovered disks (8 * 64 = 512 B) */
-	struct pm8011_bios_disk disks[PM8011_BIOS_MAX_PHYS];
-	/* 0x1840: controller & BIOS runtime fields */
+	/* 0x1640: discovered disks (24 * 48 = 1152 B) */
+	struct pm8011_bios_disk disks[PM8011_BIOS_MAX_DISKS];
+	/* 0x1AC0: controller & BIOS runtime fields */
 	uint32_t bar0_base;
 	uint32_t ctmem_offset;
 	uint32_t state_phys;	/* physical address of &st->qdesc (64 B aligned) */
@@ -275,13 +343,19 @@ struct pm8011_bios_state {
 	uint16_t sq_tail;
 	uint16_t cq_head;
 	uint16_t fw_proto_minor;
+	uint16_t diag_hidden_targets;	/* targets that did not fit in the TARGET_LIST buffer */
 	uint8_t has_bar4;
 	uint8_t first_drive;
 	uint8_t num_drives;
 	uint8_t last_status;
 	uint8_t cq_phase;
 	uint8_t faulted;
-	uint8_t pad[2];
+	uint8_t diag_phys_up;
+	uint8_t diag_exp_count;
+	uint8_t diag_raw_targets;
+	uint8_t diag_last_err;
+	uint8_t dma_live;	/* queues handed to the firmware and no reset confirmed since */
+	uint8_t pad[3];
 };
 
 _Static_assert(offsetof(struct pm8011_bios_state, qdesc) % 64 == 0, "qdesc align");
@@ -291,7 +365,7 @@ _Static_assert(offsetof(struct pm8011_bios_state, aux) % 64 == 0, "aux align");
 _Static_assert(offsetof(struct pm8011_bios_state, bounce) % 64 == 0, "bounce align");
 _Static_assert(sizeof(struct pm8011_bios_state) <= PM8011_BIOS_MAX_STATE_SIZE,
 	       "pm8011_bios_state exceeds 7168 B");
-_Static_assert(PM8011_BIOS_STATE_OFF + sizeof(struct pm8011_bios_state) + 4096u <=
+_Static_assert(PM8011_BIOS_STATE_OFF + sizeof(struct pm8011_bios_state) + 5000u <=
 	       PM8011_BIOS_STACK_TOP, "insufficient private stack");
 
 /* -------------------------------------------------------------------------
@@ -349,14 +423,19 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 /* Standard CHS translation geometry (LBA assist) */
 #define BIOS_CHS_HEADS			255u
 #define BIOS_CHS_SPT			63u
+#define BIOS_CHS_SPC			(BIOS_CHS_HEADS * BIOS_CHS_SPT)	/* 16065 */
 #define BIOS_CHS_MAX_CYLS		1024u
 #define BIOS_EDD_MAX_CYLS		16383u
+
+/* Information flags of INT 13h AH=48h (EDD 3.0) */
+#define EDD_FLAG_DMA_BOUNDARY		0x0001u	/* DMA boundary errors handled transparently */
+#define EDD_FLAG_CHS_VALID		0x0002u	/* cylinders, heads and sectors per track are valid */
 
 /* BDA 0x0040 offsets */
 #define BDA_EBDA_SEG			0x000eu
 #define BDA_BASE_MEM_KB			0x0013u
-#define BDA_HD_STATUS			0x0041u
 #define BDA_TIMER_TICKS			0x006cu
+#define BDA_HD_STATUS			0x0074u	/* 0x0041 is the diskette status */
 #define BDA_HD_COUNT			0x0075u
 
 /* Helper for ROM string literals stored in .rodata.cs (read via CS segment) */
@@ -370,6 +449,9 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 		__cs_s;							\
 	})
 #endif
+
+/* For large or cold functions: GCC would inline them into a caller with a big stack frame */
+#define PM8011_NOINLINE			__attribute__((noinline))
 
 /* -------------------------------------------------------------------------
  * Low-level hardware / BIOS primitives (head.S in ROM, mocked in host tests)
@@ -393,6 +475,9 @@ void bios_copy_from_far(void *dst, uint16_t src_seg, uint16_t src_off,
 			uint16_t len);
 void bios_copy_to_far(uint16_t dst_seg, uint16_t dst_off, const void *src,
 		      uint16_t len);
+/* Moves kb (>= 1) KiB between segments that are multiples of 1 KiB; they may overlap */
+void bios_move_seg_kb(uint16_t dst_seg, uint16_t src_seg, uint8_t kb);
+uint8_t bios_far_read8(uint16_t seg, uint16_t off);
 
 uint8_t bios_bda_read8(uint16_t off);
 void bios_bda_write8(uint16_t off, uint8_t val);
@@ -458,6 +543,9 @@ struct pm8011_scsi_sense {
 
 bool pm8011_parse_scsi_sense(const uint8_t *sense, uint16_t len,
 			     struct pm8011_scsi_sense *out);
+
+/* Returns whether a sector 0 has the MBR signature and boot code, unlike a GPT protective MBR */
+bool pm8011_mbr_is_bootable(const uint8_t sector[512]);
 
 bool pm8011_parse_ata_identify(const uint8_t id[512], struct pm8011_bios_disk *disk);
 bool pm8011_parse_scsi_inquiry(const uint8_t inq[36], struct pm8011_bios_disk *disk);

@@ -64,6 +64,17 @@ static void advance_seg_off(uint16_t *seg, uint16_t *off, uint32_t bytes)
 	*off = (uint16_t)(linear & 0x000fu);
 }
 
+/*
+ * String instructions wrap at the end of a 64 KiB segment. Rebase a pointer whose
+ * len bytes would cross it; segments whose range reaches the HMA have no
+ * rebased form below 1 MiB and stay as they are.
+ */
+static void unwrap_far(uint16_t *seg, uint16_t *off, uint16_t len)
+{
+	if ((uint32_t)*off + len > 0x10000u && *seg < 0xf000u)
+		advance_seg_off(seg, off, 0u);
+}
+
 static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 				const struct pm8011_bios_disk *disk,
 				bool is_write, uint64_t lba,
@@ -75,18 +86,15 @@ static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 	uint16_t done = 0;
 	uint32_t total_bytes, linear_start, linear_end, state_linear, state_end;
 
+	*done_out = 0u;
 	if (max_chunk == 0u)
 		return INT13_ERR_CONTROLLER;
 
-	if (total_count == 0u) {
-		*done_out = 0u;
+	if (total_count == 0u)
 		return INT13_OK;
-	}
 
-	if (!lba_range_valid(disk, lba, total_count)) {
-		*done_out = 0u;
+	if (!lba_range_valid(disk, lba, total_count))
 		return INT13_ERR_SECTOR_NOT_FOUND;
-	}
 
 	/*
 	 * Validate caller linear range stays within conventional memory (< 640 KiB)
@@ -95,16 +103,11 @@ static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 	total_bytes = (uint32_t)total_count * disk->sector_size;
 	linear_start = ((uint32_t)buf_seg << 4) + (uint32_t)buf_off;
 	linear_end = linear_start + total_bytes;
-	if (linear_end < linear_start || linear_end > 0x000a0000u) {
-		*done_out = 0u;
-		return INT13_ERR_DMA_BOUNDARY;
-	}
 	state_linear = (uint32_t)st->state_seg << 4;
 	state_end = state_linear + PM8011_BIOS_RESERVE_BYTES;
-	if (state_linear != 0u && linear_start < state_end && linear_end > state_linear) {
-		*done_out = 0u;
+	if (linear_end < linear_start || linear_end > 0x000a0000u ||
+	    (state_linear != 0u && linear_start < state_end && linear_end > state_linear))
 		return INT13_ERR_DMA_BOUNDARY;
-	}
 
 	/* Normalize buf_seg:buf_off so buf_off <= 0x0F (eliminating 64 KiB segment wrap) */
 	advance_seg_off(&buf_seg, &buf_off, 0u);
@@ -115,31 +118,21 @@ static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 		uint16_t chunk_bytes = (uint16_t)(chunk * disk->sector_size);
 		uint8_t rc;
 
-		if (is_write) {
+		if (is_write)
 			bios_copy_from_far(st->bounce, buf_seg, buf_off,
 					   chunk_bytes);
-			rc = pm8011_disk_rw_bounce(st, disk, true,
-						   lba + done, chunk);
-			if (rc != INT13_OK) {
-				*done_out = done;
-				return rc;
-			}
-		} else {
-			rc = pm8011_disk_rw_bounce(st, disk, false,
-						   lba + done, chunk);
-			if (rc != INT13_OK) {
-				*done_out = done;
-				return rc;
-			}
+		rc = pm8011_disk_rw_bounce(st, disk, is_write, lba + done, chunk);
+		if (rc != INT13_OK)
+			return rc;
+		if (!is_write)
 			bios_copy_to_far(buf_seg, buf_off, st->bounce,
 					 chunk_bytes);
-		}
 
 		done = (uint16_t)(done + chunk);
+		*done_out = done;
 		advance_seg_off(&buf_seg, &buf_off, chunk_bytes);
 	}
 
-	*done_out = done;
 	return INT13_OK;
 }
 
@@ -176,22 +169,23 @@ static void handle_chs_rw(struct pm8011_bios_state *st,
 	set_result(st, r, rc, true);
 }
 
+/* Cylinders in the 255 x 63 translation geometry: at least 1, at most max_cyls */
+static uint32_t cylinder_count(const struct pm8011_bios_disk *disk, uint32_t max_cyls)
+{
+	uint32_t cyls;
+
+	if (disk->total_sectors >= (uint64_t)max_cyls * BIOS_CHS_SPC)
+		return max_cyls;
+	cyls = (uint32_t)disk->total_sectors / BIOS_CHS_SPC;
+	return cyls != 0u ? cyls : 1u;
+}
+
 static void handle_get_params(struct pm8011_bios_state *st,
 			      const struct pm8011_bios_disk *disk,
 			      struct bios_regs *r)
 {
-	const uint32_t spc = BIOS_CHS_HEADS * BIOS_CHS_SPT; /* 16065 */
-	uint32_t cyls;
-	uint16_t max_cyl;
+	uint16_t max_cyl = (uint16_t)(cylinder_count(disk, BIOS_CHS_MAX_CYLS) - 1u);
 
-	if (disk->total_sectors >= (uint64_t)BIOS_CHS_MAX_CYLS * spc)
-		cyls = BIOS_CHS_MAX_CYLS;
-	else
-		cyls = (uint32_t)disk->total_sectors / spc;
-	if (cyls == 0u)
-		cyls = 1u;
-
-	max_cyl = (uint16_t)(cyls - 1u);
 	r->ax = 0x0000u;
 	r->bx = (uint16_t)(r->bx & 0xff00u);	/* BL = 0 for hard disk */
 	r->cx = (uint16_t)(((max_cyl & 0xffu) << 8) |
@@ -210,13 +204,10 @@ static void handle_get_disk_type(struct pm8011_bios_state *st,
 				   ? 0xffffffffu
 				   : (uint32_t)disk->total_sectors;
 
-	/* AH = 0x03 (hard disk) with CF = 0 */
-	r->ax = (uint16_t)((r->ax & 0x00ffu) | 0x0300u);
 	r->cx = (uint16_t)(total32 >> 16);
 	r->dx = (uint16_t)(total32 & 0xffffu);
-	r->flags &= (uint16_t)~EFLAGS_CF;
-	st->last_status = INT13_OK;
-	bios_bda_write8(BDA_HD_STATUS, INT13_OK);
+	set_result(st, r, INT13_OK, true);
+	r->ax |= 0x0300u;	/* AH = 0x03 (hard disk) with CF = 0 */
 }
 
 static void handle_edd_check(struct pm8011_bios_state *st, struct bios_regs *r)
@@ -226,12 +217,10 @@ static void handle_edd_check(struct pm8011_bios_state *st, struct bios_regs *r)
 		return;
 	}
 	/* AH = 0x21 (EDD 1.1/2.0), BX = 0xAA55, CX = 0x0001 (fixed disk subset), CF = 0 */
-	r->ax = (uint16_t)((r->ax & 0x00ffu) | 0x2100u);
+	set_result(st, r, INT13_OK, true);
+	r->ax |= 0x2100u;
 	r->bx = 0xaa55u;
 	r->cx = 0x0001u;
-	r->flags &= (uint16_t)~EFLAGS_CF;
-	st->last_status = INT13_OK;
-	bios_bda_write8(BDA_HD_STATUS, INT13_OK);
 }
 
 static void handle_edd_rw(struct pm8011_bios_state *st,
@@ -239,18 +228,23 @@ static void handle_edd_rw(struct pm8011_bios_state *st,
 			  struct bios_regs *r, bool is_write, bool verify_only)
 {
 	struct edd_dap dap;
-	uint16_t done = 0;
+	uint16_t dap_seg = r->ds, dap_off = r->si;
+	uint16_t req_count, done = 0;
 	uint8_t rc;
 
-	bios_copy_from_far(&dap, r->ds, r->si, (uint16_t)sizeof(dap));
+	unwrap_far(&dap_seg, &dap_off, (uint16_t)sizeof(dap));
+	bios_copy_from_far(&dap, dap_seg, dap_off, (uint16_t)sizeof(dap));
 
 	if (dap.size < 16u) {
 		set_result(st, r, INT13_ERR_INVALID_PARAM, true);
 		return;
 	}
 
+	/* EDD 3.0: the count is the byte at +0x02; +0x03 is reserved and may hold anything */
+	req_count = (uint8_t)(dap.count & 0xffu);
+
 	if (verify_only) {
-		if (dap.count > 0u && !lba_range_valid(disk, dap.lba, dap.count)) {
+		if (req_count > 0u && !lba_range_valid(disk, dap.lba, req_count)) {
 			set_result(st, r, INT13_ERR_SECTOR_NOT_FOUND, true);
 			return;
 		}
@@ -259,17 +253,17 @@ static void handle_edd_rw(struct pm8011_bios_state *st,
 	}
 
 	/* 64-bit flat buffer pointers (0xFFFF:0xFFFF) are not valid in 16-bit mode */
-	if (dap.count > 0u && dap.buf_seg == 0xffffu && dap.buf_off == 0xffffu) {
+	if (req_count > 0u && dap.buf_seg == 0xffffu && dap.buf_off == 0xffffu) {
 		set_result(st, r, INT13_ERR_INVALID_PARAM, true);
 		return;
 	}
 
-	rc = transfer_sectors(st, disk, is_write, dap.lba, dap.count,
+	rc = transfer_sectors(st, disk, is_write, dap.lba, req_count,
 			      dap.buf_seg, dap.buf_off, &done);
 
 	/* EDD requires updating dap.count with actual sectors transferred */
 	dap.count = done;
-	bios_copy_to_far(r->ds, (uint16_t)(r->si + offsetof(struct edd_dap, count)),
+	bios_copy_to_far(dap_seg, (uint16_t)(dap_off + offsetof(struct edd_dap, count)),
 			 &dap.count, (uint16_t)sizeof(dap.count));
 
 	set_result(st, r, rc, true);
@@ -279,13 +273,13 @@ static void handle_edd_get_params(struct pm8011_bios_state *st,
 				  const struct pm8011_bios_disk *disk,
 				  struct bios_regs *r)
 {
-	const uint32_t spc = BIOS_CHS_HEADS * BIOS_CHS_SPT; /* 16065 */
 	struct edd_drive_params p;
+	uint16_t buf_seg = r->ds, buf_off = r->si;
 	uint16_t caller_size = 0;
 	uint16_t write_len;
-	uint32_t cyls;
 
-	bios_copy_from_far(&caller_size, r->ds, r->si,
+	unwrap_far(&buf_seg, &buf_off, (uint16_t)sizeof(p));
+	bios_copy_from_far(&caller_size, buf_seg, buf_off,
 			   (uint16_t)sizeof(caller_size));
 
 	if (caller_size < 26u) {
@@ -294,24 +288,19 @@ static void handle_edd_get_params(struct pm8011_bios_state *st,
 	}
 
 	write_len = caller_size >= 30u ? 30u : 26u;
-	if (disk->total_sectors >= (uint64_t)BIOS_EDD_MAX_CYLS * spc)
-		cyls = BIOS_EDD_MAX_CYLS;
-	else
-		cyls = (uint32_t)disk->total_sectors / spc;
-	if (cyls == 0u)
-		cyls = 1u;
-
 	rom_memzero(&p, sizeof(p));
 	p.size = write_len;
-	p.flags = 0x0002u;	/* DMA boundary errors handled transparently */
-	p.cyls = cyls;
+	p.flags = EDD_FLAG_DMA_BOUNDARY;
+	if (disk->total_sectors <= (uint64_t)BIOS_EDD_MAX_CYLS * BIOS_CHS_SPC)
+		p.flags |= EDD_FLAG_CHS_VALID;
+	p.cyls = cylinder_count(disk, BIOS_EDD_MAX_CYLS);
 	p.heads = BIOS_CHS_HEADS;
 	p.spt = BIOS_CHS_SPT;
 	p.total_sectors = disk->total_sectors;
 	p.bytes_per_sector = (uint16_t)disk->sector_size;
 	p.edd_cfg_ptr = 0xffffffffu;
 
-	bios_copy_to_far(r->ds, r->si, &p, write_len);
+	bios_copy_to_far(buf_seg, buf_off, &p, write_len);
 	set_result(st, r, INT13_OK, true);
 }
 
@@ -330,7 +319,7 @@ void int13_dispatch(struct pm8011_bios_state *st, struct bios_regs *r)
 
 	idx = (uint8_t)(dl - st->first_drive);
 	disk = &st->disks[idx];
-	if (!disk->present) {
+	if ((disk->flags & PM8011_BIOS_DISK_PRESENT) == 0u) {
 		set_result(st, r, INT13_ERR_CONTROLLER, true);
 		return;
 	}
@@ -340,7 +329,8 @@ void int13_dispatch(struct pm8011_bios_state *st, struct bios_regs *r)
 	case 0x0du:	/* Alternate Hard Disk Reset */
 	case 0x10u:	/* Test Drive Ready */
 	case 0x11u:	/* Recalibrate */
-		set_result(st, r, INT13_OK, true);
+		/* A faulted controller takes no commands until the next POST */
+		set_result(st, r, st->faulted != 0u ? INT13_ERR_CONTROLLER : INT13_OK, true);
 		break;
 
 	case 0x01u:	/* Get Status of Last Operation (preserve last_status) */

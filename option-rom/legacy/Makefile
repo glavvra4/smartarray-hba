@@ -5,12 +5,17 @@ CC		?= gcc
 LD		?= ld
 OBJCOPY		?= objcopy
 PYTHON		?= python3
-VERSION		?= 0.2.1
+VERSION		?= 0.3.0
 
 GCC_INC		:= $(shell $(CC) -print-file-name=include)
 
-ROM_CFLAGS	:= -m16 -Os -std=c11 -ffreestanding -nostdinc -isystem $(GCC_INC) \
+# Without SSE nothing needs a 16-byte aligned stack, and the padding around every
+# call costs ROM space. Switch conversion would emit DS-relative .rodata tables.
+# Arguments in registers save about 6 bytes for each one that a 16-bit code
+# segment would have to load from the stack; head.S relies on -mregparm=3.
+ROM_CFLAGS	:= -m16 -mregparm=3 -Os -std=c11 -ffreestanding -nostdinc -isystem $(GCC_INC) \
 		   -Wall -Wextra -Werror \
+		   -mpreferred-stack-boundary=2 -fno-tree-switch-conversion \
 		   -DPM8011_ROM_VERSION=\"$(VERSION)\" \
 		   -fno-pic -fno-pie -fno-stack-protector -fno-jump-tables \
 		   -fno-asynchronous-unwind-tables -fno-unwind-tables \
