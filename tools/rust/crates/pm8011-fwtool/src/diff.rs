@@ -51,7 +51,13 @@ pub(crate) fn compare(a: &Summary<'_, '_>, b: &Summary<'_, '_>) -> Result<String
     let configs = [cfg_a, cfg_b];
     comparison.add(
         "boot_cfg PCIe",
-        configs.map(|cfg| format!("subsystem {}", summary::subsystem(&cfg.pcie))),
+        configs.map(|cfg| {
+            format!(
+                "subsystem {}, class {}",
+                summary::subsystem(&cfg.pcie),
+                summary::format_pci_class_be(cfg.pcie.class_code_be())
+            )
+        }),
         cfg_a.pcie == cfg_b.pcie,
     );
     comparison.add("boot_cfg GSM", configs.map(summary::gsm), cfg_a.gsm_queue_depths == cfg_b.gsm_queue_depths);

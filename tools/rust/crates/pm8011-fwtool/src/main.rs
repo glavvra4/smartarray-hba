@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use pm8011_image::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
     BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump, HbaBuildOptions, IlaCore,
-    IlaElfReport, ReplacedContainer, build_hba_image_with_options, build_option_rom_chain, known_wcs_name,
+    IlaElfReport, PciClass, ReplacedContainer, build_hba_image_with_options, build_option_rom_chain, known_wcs_name,
     parse_standalone_chain, patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
 };
 
@@ -109,11 +109,11 @@ fn run(command: &Command) -> Result<(), ToolError> {
             let report = check_elf(elf, &read(elf)?, *core)?;
             print(&hba::describe_elf(&report, *core))
         }
-        Command::BuildOptionRom { legacy, uefi, vendor_id, device_id, output } => {
-            build_option_rom(legacy.as_deref(), uefi.as_deref(), *vendor_id, *device_id, output)
+        Command::BuildOptionRom { legacy, uefi, vendor_id, device_id, pci_class, output } => {
+            build_option_rom(legacy.as_deref(), uefi.as_deref(), *vendor_id, *device_id, *pci_class, output)
         }
-        Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom } => {
-            build_hba(base, elf, output, *with_wcs, *allow_unknown_wcs, option_rom.as_deref())
+        Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom, pci_class } => {
+            build_hba(base, elf, output, *with_wcs, *allow_unknown_wcs, option_rom.as_deref(), *pci_class)
         }
     }
 }
@@ -128,18 +128,21 @@ fn build_option_rom(
     uefi_path: Option<&Path>,
     vendor_id: u16,
     device_id: u16,
+    pci_class: Option<PciClass>,
     output: &Path,
 ) -> Result<(), ToolError> {
     let legacy = legacy_path.map(read).transpose()?;
     let uefi = uefi_path.map(read).transpose()?;
-    let rom = build_option_rom_chain(legacy.as_deref(), uefi.as_deref(), vendor_id, device_id).map_err(|source| {
-        let path = match &source {
-            Error::BadEfiImage { .. } => uefi_path.or(legacy_path).unwrap_or(output),
-            Error::BadOptionRomInput { .. } => legacy_path.or(uefi_path).unwrap_or(output),
-            _ => output,
-        };
-        ToolError::OptionRom { path: path.to_owned(), source }
-    })?;
+    let rom = build_option_rom_chain(legacy.as_deref(), uefi.as_deref(), vendor_id, device_id, pci_class).map_err(
+        |source| {
+            let path = match &source {
+                Error::BadEfiImage { .. } => uefi_path.or(legacy_path).unwrap_or(output),
+                Error::BadOptionRomInput { .. } => legacy_path.or(uefi_path).unwrap_or(output),
+                _ => output,
+            };
+            ToolError::OptionRom { path: path.to_owned(), source }
+        },
+    )?;
     let chain =
         parse_standalone_chain(&rom).map_err(|source| ToolError::OptionRom { path: output.to_owned(), source })?;
     write_new(output, &rom)?;
@@ -154,13 +157,15 @@ fn build_hba(
     with_wcs: bool,
     allow_unknown_wcs: bool,
     option_rom_path: Option<&Path>,
+    pci_class: Option<PciClass>,
 ) -> Result<(), ToolError> {
     let image = read(base)?;
     let program = read(elf)?;
     let option_rom = option_rom_path.map(read).transpose()?;
     // The builder checks the program too; here its error gets the name of the right file.
     check_elf(elf, &program, IlaCore::Aap1)?;
-    let options = HbaBuildOptions { embed_wcs: with_wcs, allow_unknown_wcs, option_rom: option_rom.as_deref() };
+    let options =
+        HbaBuildOptions { embed_wcs: with_wcs, allow_unknown_wcs, option_rom: option_rom.as_deref(), pci_class };
     let built = build_hba_image_with_options(&image, &program, options).map_err(|source| match &source {
         Error::SlotOverflow { slot, .. } => ToolError::Component { name: slot.to_string(), source },
         Error::BadWcsTable { .. } | Error::BadWcsContents { .. } | Error::UnknownWcs { .. } => {

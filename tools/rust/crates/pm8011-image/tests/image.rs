@@ -4,7 +4,8 @@ use pm8011_image::checksum::sum8;
 use pm8011_image::{
     BootCfgSlot, ByteOrder, CldKind, CldTable, CodeType, EfiMachine, Error, FirmwareImage, IMAGE_SIZE,
     InboundAtuWindow, Initstring, InitstringDefect, MAX_UNPACKED_SIZE, OPTION_ROM_MAX_SIZE, OptionRomImage,
-    OutboundAtuWindow, PcieConfig, SandmanHeader, build_option_rom_chain, parse_standalone_chain, wrap_efi_option_rom,
+    OutboundAtuWindow, PciClass, PcieConfig, SandmanHeader, build_option_rom_chain, parse_standalone_chain,
+    patch_boot_cfg_pci_class, wrap_efi_option_rom,
 };
 
 mod common;
@@ -52,6 +53,7 @@ fn every_structure_of_an_image_is_parsed() {
             length: 1024,
             vendor_id,
             device_id: 0x323a,
+            class_code: [0xff, 0xff, 0xff],
             code_type: x86,
             efi_machine: None,
             efi_subsystem: None,
@@ -64,6 +66,7 @@ fn every_structure_of_an_image_is_parsed() {
             length: 512,
             vendor_id,
             device_id: 0x3230,
+            class_code: [0xff, 0xff, 0xff],
             code_type: efi,
             efi_machine: None,
             efi_subsystem: None,
@@ -216,8 +219,8 @@ fn sample_efi_pe(machine: u16, magic: u16, subsystem: u16, total_len: usize) -> 
     pe
 }
 
-/// Builds a minimal Legacy x86 Option ROM with a valid `$PnP` header and BCV.
-fn sample_legacy_rom(blocks: u16, bcv: u16) -> Vec<u8> {
+/// Builds a minimal Legacy x86 Option ROM with a valid `$PnP` header, BCV and PCI class code.
+fn sample_legacy_rom(blocks: u16, bcv: u16, class_code: [u8; 3]) -> Vec<u8> {
     let mut rom = vec![0_u8; usize::from(blocks) * 512];
     rom[0..2].copy_from_slice(&[0x55, 0xaa]);
     rom[2] = blocks as u8;
@@ -227,6 +230,7 @@ fn sample_legacy_rom(blocks: u16, bcv: u16) -> Vec<u8> {
     rom[0x24..0x26].copy_from_slice(&0x103c_u16.to_le_bytes());
     rom[0x26..0x28].copy_from_slice(&0x323a_u16.to_le_bytes());
     rom[0x2a..0x2c].copy_from_slice(&24_u16.to_le_bytes());
+    rom[0x2d..0x30].copy_from_slice(&class_code);
     rom[0x30..0x32].copy_from_slice(&blocks.to_le_bytes());
     rom[0x34] = 0; // x86
     rom[0x35] = 0x80; // last image initially
@@ -260,6 +264,7 @@ fn efi_pe_is_wrapped_into_a_pci_30_option_rom() {
                 length: 1024,
                 vendor_id: 0x103c,
                 device_id: 0x323a,
+                class_code: [0x00, 0x04, 0x01],
                 code_type: CodeType::Efi,
                 efi_machine: Some(expected),
                 efi_subsystem: Some(subsys),
@@ -304,27 +309,52 @@ fn malformed_or_oversized_efi_pe_is_refused() {
 
 #[test]
 fn option_rom_chain_combines_legacy_and_efi_and_balances_checksum() {
-    let legacy = sample_legacy_rom(2, 0x0098);
+    let legacy = sample_legacy_rom(2, 0x0098, PciClass::Sas.class_code_pcir());
     let pe = sample_efi_pe(0x8664, 0x020b, 11, 600);
 
-    // Chained Legacy + EFI.
-    let chain = build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x323a).unwrap();
+    // Chained Legacy + EFI: EFI automatically inherits Legacy's SAS PCIR class code.
+    let chain = build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x323a, None).unwrap();
     assert_eq!(chain.len(), 2048);
     assert_eq!(chain[0x35] & 0x80, 0, "Legacy is no longer the last image");
     assert_eq!(sum8(&chain[..1024]), 0, "Legacy checksum balanced to 0");
     let parsed = parse_standalone_chain(&chain).unwrap();
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed[0].code_type, CodeType::X86);
+    assert_eq!(parsed[0].class_code, PciClass::Sas.class_code_pcir());
     assert_eq!(parsed[0].checksum_ok, Some(true));
     assert_eq!(parsed[0].pnp_bcv, Some(0x0098));
     assert_eq!(parsed[1].offset, 1024);
     assert_eq!(parsed[1].code_type, CodeType::Efi);
+    assert_eq!(parsed[1].class_code, PciClass::Sas.class_code_pcir());
     assert_eq!(parsed[1].efi_machine, Some(EfiMachine::X64));
+
+    // Chained RAID Legacy + EFI: EFI automatically inherits RAID class code.
+    let legacy_raid = sample_legacy_rom(2, 0x0098, PciClass::Raid.class_code_pcir());
+    let raid_chain = build_option_rom_chain(Some(&legacy_raid), Some(&pe), 0x103c, 0x323a, None).unwrap();
+    let parsed_raid = parse_standalone_chain(&raid_chain).unwrap();
+    assert_eq!(parsed_raid[0].pci_class(), Some(PciClass::Raid));
+    assert_eq!(parsed_raid[1].pci_class(), Some(PciClass::Raid));
+
+    // EFI-only defaults to SAS and honors explicit RAID override.
+    let efi_default = build_option_rom_chain(None, Some(&pe), 0x103c, 0x323a, None).unwrap();
+    assert_eq!(parse_standalone_chain(&efi_default).unwrap()[0].pci_class(), Some(PciClass::Sas));
+    let efi_raid = build_option_rom_chain(None, Some(&pe), 0x103c, 0x323a, Some(PciClass::Raid)).unwrap();
+    assert_eq!(parse_standalone_chain(&efi_raid).unwrap()[0].pci_class(), Some(PciClass::Raid));
+
+    // Mismatched explicit pci_class vs Legacy PCIR class is refused.
+    assert!(matches!(
+        build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x323a, Some(PciClass::Raid)),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+    assert!(matches!(
+        build_option_rom_chain(Some(&legacy_raid), None, 0x103c, 0x323a, Some(PciClass::Sas)),
+        Err(Error::BadOptionRomInput { .. })
+    ));
 
     // Legacy-only sets last-image indicator and balances checksum.
     let mut non_last = legacy.clone();
     non_last[0x35] = 0;
-    let only_legacy = build_option_rom_chain(Some(&non_last), None, 0x103c, 0x323a).unwrap();
+    let only_legacy = build_option_rom_chain(Some(&non_last), None, 0x103c, 0x323a, Some(PciClass::Sas)).unwrap();
     assert_eq!(only_legacy[0x35] & 0x80, 0x80);
     assert_eq!(sum8(&only_legacy), 0);
     assert_eq!(parse_standalone_chain(&only_legacy).unwrap().len(), 1);
@@ -335,15 +365,15 @@ fn option_rom_chain_combines_legacy_and_efi_and_balances_checksum() {
     assert_eq!(parse_standalone_chain(&with_garbage), Err(Error::BadOptionRom { offset: 1024 }));
 
     // Empty inputs and invalid legacy inputs are rejected.
-    assert!(matches!(build_option_rom_chain(None, None, 0x103c, 0x323a), Err(Error::BadOptionRomInput { .. })));
+    assert!(matches!(build_option_rom_chain(None, None, 0x103c, 0x323a, None), Err(Error::BadOptionRomInput { .. })));
     assert!(matches!(
-        build_option_rom_chain(Some(&legacy[..500]), None, 0x103c, 0x323a),
+        build_option_rom_chain(Some(&legacy[..500]), None, 0x103c, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
     let mut efi_as_legacy = legacy.clone();
     efi_as_legacy[0x34] = 3;
     assert!(matches!(
-        build_option_rom_chain(Some(&efi_as_legacy), None, 0x103c, 0x323a),
+        build_option_rom_chain(Some(&efi_as_legacy), None, 0x103c, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
 
@@ -351,13 +381,13 @@ fn option_rom_chain_combines_legacy_and_efi_and_balances_checksum() {
     let mut bad_header_blocks = legacy.clone();
     bad_header_blocks[2] = 1;
     assert!(matches!(
-        build_option_rom_chain(Some(&bad_header_blocks), None, 0x103c, 0x323a),
+        build_option_rom_chain(Some(&bad_header_blocks), None, 0x103c, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
     let mut zero_header_blocks = legacy.clone();
     zero_header_blocks[2] = 0;
     assert!(matches!(
-        build_option_rom_chain(Some(&zero_header_blocks), None, 0x103c, 0x323a),
+        build_option_rom_chain(Some(&zero_header_blocks), None, 0x103c, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
 
@@ -365,23 +395,57 @@ fn option_rom_chain_combines_legacy_and_efi_and_balances_checksum() {
     let mut bad_pnp_sum = legacy.clone();
     bad_pnp_sum[0x40 + 9] ^= 1;
     assert!(matches!(
-        build_option_rom_chain(Some(&bad_pnp_sum), None, 0x103c, 0x323a),
+        build_option_rom_chain(Some(&bad_pnp_sum), None, 0x103c, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
     let mut bad_pnp_len = legacy.clone();
     bad_pnp_len[0x40 + 5] = 1; // 16 bytes < 32 minimum
     assert!(matches!(
-        build_option_rom_chain(Some(&bad_pnp_len), None, 0x103c, 0x323a),
+        build_option_rom_chain(Some(&bad_pnp_len), None, 0x103c, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
 
     // Mismatched Legacy PCIR VID:DID vs requested vendor_id:device_id is refused.
     assert!(matches!(
-        build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x9999),
+        build_option_rom_chain(Some(&legacy), Some(&pe), 0x103c, 0x9999, None),
         Err(Error::BadOptionRomInput { .. })
     ));
     assert!(matches!(
-        build_option_rom_chain(Some(&legacy), None, 0x9999, 0x323a),
+        build_option_rom_chain(Some(&legacy), None, 0x9999, 0x323a, None),
         Err(Error::BadOptionRomInput { .. })
     ));
+}
+
+#[test]
+fn pci_class_conversions_and_boot_cfg_patching_preserve_revision_byte() {
+    assert_eq!(PciClass::Raid.class_code_pcir(), [0x00, 0x04, 0x01]);
+    assert_eq!(PciClass::Raid.class_code_be(), [0x01, 0x04, 0x00]);
+    assert_eq!(PciClass::Raid.name(), "RAID (01:04:00)");
+    assert_eq!(PciClass::from_pcir([0x00, 0x04, 0x01]), Some(PciClass::Raid));
+    assert_eq!(PciClass::from_be([0x01, 0x04, 0x00]), Some(PciClass::Raid));
+
+    assert_eq!(PciClass::Sas.class_code_pcir(), [0x00, 0x07, 0x01]);
+    assert_eq!(PciClass::Sas.class_code_be(), [0x01, 0x07, 0x00]);
+    assert_eq!(PciClass::Sas.name(), "SAS (01:07:00)");
+    assert_eq!(PciClass::from_pcir([0x00, 0x07, 0x01]), Some(PciClass::Sas));
+    assert_eq!(PciClass::from_be([0x01, 0x07, 0x00]), Some(PciClass::Sas));
+
+    assert_eq!(PciClass::from_pcir([0x00, 0x00, 0x00]), None);
+    assert_eq!(PciClass::from_be([0x01, 0x08, 0x02]), None);
+
+    let mut image = common::synthetic_image();
+    assert_eq!(image[0x28_10dd], 0x76);
+    patch_boot_cfg_pci_class(&mut image, PciClass::Sas).unwrap();
+    assert_eq!(&image[0x28_10da..0x28_10de], &[0x01, 0x07, 0x00, 0x76]);
+    let parsed = FirmwareImage::parse(&image).unwrap();
+    assert_eq!(parsed.pcie().class_rev, 0x0107_0076);
+    assert_eq!(parsed.pcie().pci_class(), Some(PciClass::Sas));
+
+    // Wrong size and damaged boot_cfg signature are refused.
+    assert_eq!(
+        patch_boot_cfg_pci_class(&mut image[1..], PciClass::Raid),
+        Err(Error::ImageSize { actual: IMAGE_SIZE - 1 })
+    );
+    image[0x28_0001] = 0;
+    assert_eq!(patch_boot_cfg_pci_class(&mut image, PciClass::Raid), Err(Error::BadBootCfg { offset: 0x28_0000 }));
 }

@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use crate::image::{BOOT_CFG, IMAGE_SIZE};
 use crate::{BoardModel, Error, read};
 
 /// The length of the block (`re/firmware-layout/stock-6.64-layout.md`, 1).
@@ -263,6 +264,86 @@ impl InboundAtuWindow {
     }
 }
 
+/// Known PCI class codes of the PM8011 endpoint (`boot_cfg + 0x10da` and Option ROM `PCIR + 0x0d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PciClass {
+    /// RAID storage controller (`01:04:00`), stock HPE Smart Array class.
+    Raid,
+    /// Serial Attached SCSI (SAS) HBA controller (`01:07:00`).
+    Sas,
+}
+
+impl PciClass {
+    /// Returns the 3-byte class code in Option ROM `PCIR` order: `[prog_if, subclass, base]`.
+    pub const fn class_code_pcir(self) -> [u8; 3] {
+        match self {
+            Self::Raid => [0x00, 0x04, 0x01],
+            Self::Sas => [0x00, 0x07, 0x01],
+        }
+    }
+
+    /// Returns the 3-byte class code in `boot_cfg + 0x10da` big-endian order: `[base, subclass, prog_if]`.
+    pub const fn class_code_be(self) -> [u8; 3] {
+        match self {
+            Self::Raid => [0x01, 0x04, 0x00],
+            Self::Sas => [0x01, 0x07, 0x00],
+        }
+    }
+
+    /// Decodes a 3-byte class code in Option ROM `PCIR` order (`[prog_if, subclass, base]`).
+    pub const fn from_pcir(code: [u8; 3]) -> Option<Self> {
+        match code {
+            [0x00, 0x04, 0x01] => Some(Self::Raid),
+            [0x00, 0x07, 0x01] => Some(Self::Sas),
+            _ => None,
+        }
+    }
+
+    /// Decodes a 3-byte class code in `boot_cfg` big-endian order (`[base, subclass, prog_if]`).
+    pub const fn from_be(code: [u8; 3]) -> Option<Self> {
+        match code {
+            [0x01, 0x04, 0x00] => Some(Self::Raid),
+            [0x01, 0x07, 0x00] => Some(Self::Sas),
+            _ => None,
+        }
+    }
+
+    /// Returns a human-readable description of the PCI class code.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Raid => "RAID (01:04:00)",
+            Self::Sas => "SAS (01:07:00)",
+        }
+    }
+}
+
+/// Patches the 3-byte PCI class code at `boot_cfg + 0x10da` (`0x2810da..0x2810dd`), preserving the chip revision byte
+/// at `0x2810dd`.
+///
+/// Recalculate the ILA 8-bit checksum afterwards with [`crate::checksum::recalculate_checksum8`].
+///
+/// # Errors
+///
+/// - [`Error::ImageSize`] when `image` is not 4 MiB long;
+/// - [`Error::BadBootCfg`] when the `boot_cfg` signature at `0x280000` is missing.
+pub fn patch_boot_cfg_pci_class(image: &mut [u8], pci_class: PciClass) -> Result<(), Error> {
+    patch_boot_cfg_class_bytes(image, pci_class.class_code_be())
+}
+
+/// Patches raw 3-byte big-endian PCI class code `[base, subclass, prog_if]` at `0x2810da..0x2810dd`, preserving the
+/// chip revision byte at `0x2810dd`.
+pub(crate) fn patch_boot_cfg_class_bytes(image: &mut [u8], class_be: [u8; 3]) -> Result<(), Error> {
+    if image.len() != IMAGE_SIZE {
+        return Err(Error::ImageSize { actual: image.len() });
+    }
+    if !image[BOOT_CFG..].starts_with(&SIGNATURE) {
+        return Err(Error::BadBootCfg { offset: BOOT_CFG });
+    }
+    let offset = BOOT_CFG + CLASS_REV;
+    image[offset..offset + 3].copy_from_slice(&class_be);
+    Ok(())
+}
+
 /// What the firmware programs into the PCIe endpoint. The fields are big-endian in the image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcieConfig {
@@ -300,6 +381,17 @@ impl PcieConfig {
     /// Returns the board the subsystem IDs name.
     pub fn board_model(&self) -> BoardModel {
         BoardModel::from_subsys(self.subsys_vendor, self.subsys_device)
+    }
+
+    /// Returns the 3-byte PCI class code `[base, subclass, prog_if]` from `class_rev`.
+    pub const fn class_code_be(&self) -> [u8; 3] {
+        let [base, sub, prog_if, _rev] = self.class_rev.to_be_bytes();
+        [base, sub, prog_if]
+    }
+
+    /// Returns the recognized [`PciClass`] of `class_rev`, if any.
+    pub const fn pci_class(&self) -> Option<PciClass> {
+        PciClass::from_be(self.class_code_be())
     }
 
     fn fields(block: &[u8]) -> Option<Self> {

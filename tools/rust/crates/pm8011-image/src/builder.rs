@@ -3,13 +3,14 @@
 //! A copy differs from the base only in what was asked for, in the CRC-32 of the changed slot and in the balance byte
 //! of the ILA checksum.
 
+use crate::boot_cfg::patch_boot_cfg_class_bytes;
 use crate::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use crate::image::{ERASED, OPTION_ROM};
 use crate::wcs::{verify_known_flash_wcs, verify_known_wcs_set};
 use crate::{
     BOOTBLOCK_SIZE, ContainerName, CpqLzhContainer, Error, FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FirmwareImage,
-    FlashWcsInfo, IMAGE_SIZE, IlaCore, OPTION_ROM_MAX_SIZE, SlotLayout, build_mips_park_elf, encode_flash_wcs,
-    parse_standalone_chain, update_slot_crc, validate_ila_elf, verify_checksums,
+    FlashWcsInfo, IMAGE_SIZE, IlaCore, OPTION_ROM_MAX_SIZE, OptionRomImage, PciClass, SlotLayout, build_mips_park_elf,
+    encode_flash_wcs, parse_standalone_chain, update_slot_crc, validate_ila_elf, verify_checksums,
 };
 
 /// Where the parked program of AAP2 runs: the start of the DDR2 of the stock AAP2.
@@ -61,6 +62,11 @@ pub struct HbaBuildOptions<'a> {
     pub allow_unknown_wcs: bool,
     /// Optional standalone Option ROM chain to install into `0x340000..0x37ff00`.
     pub option_rom: Option<&'a [u8]>,
+    /// Optional PCI class code to patch into `boot_cfg + 0x10da` (`0x2810da..0x2810dd`).
+    ///
+    /// When `None` and `option_rom` is `Some`, `boot_cfg + 0x10da` is automatically synced to the Option ROM's `PCIR`
+    /// class code. When both are `None`, `boot_cfg + 0x10da` is left untouched.
+    pub pci_class: Option<PciClass>,
 }
 
 /// An image with programs of one's own for all three cores.
@@ -178,12 +184,16 @@ pub fn build_hba_image_with_options(
 ) -> Result<HbaImage, Error> {
     validate_ila_elf(hba_elf, IlaCore::Aap1)?;
 
-    if let Some(rom) = options.option_rom {
-        parse_standalone_chain(rom)?;
+    let rom_class_be = if let Some(rom) = options.option_rom {
+        let chain = parse_standalone_chain(rom)?;
         if rom.len() > OPTION_ROM_MAX_SIZE {
             return Err(Error::OptionRomTooLarge { size: rom.len(), max: OPTION_ROM_MAX_SIZE });
         }
-    }
+        resolve_option_rom_class_be(&chain, options.pci_class)?
+    } else {
+        None
+    };
+    let target_class_be = options.pci_class.map(PciClass::class_code_be).or(rom_class_be);
 
     let wcs_pkg = if options.embed_wcs {
         let base_parsed = FirmwareImage::parse(base_image)?;
@@ -232,6 +242,9 @@ pub fn build_hba_image_with_options(
     if let Some(rom) = options.option_rom {
         write_slot(&mut image[OPTION_ROM..OPTION_ROM + OPTION_ROM_MAX_SIZE], rom);
     }
+    if let Some(class_be) = target_class_be {
+        patch_boot_cfg_class_bytes(&mut image, class_be)?;
+    }
 
     recalculate_checksum8(&mut image)?;
     verify_checksums(&image)?;
@@ -255,4 +268,43 @@ fn write_slot(slot: &mut [u8], bytes: &[u8]) {
     let (head, tail) = slot.split_at_mut(bytes.len());
     head.copy_from_slice(bytes);
     tail.fill(ERASED);
+}
+
+/// Extracts a single agreed big-endian PCI class code from an Option ROM chain and checks it against `requested`.
+fn resolve_option_rom_class_be(
+    chain: &[OptionRomImage],
+    requested: Option<PciClass>,
+) -> Result<Option<[u8; 3]>, Error> {
+    let format_be = |code: [u8; 3]| match PciClass::from_be(code) {
+        Some(cls) => cls.name().to_owned(),
+        None => format!("{:02x}:{:02x}:{:02x}", code[0], code[1], code[2]),
+    };
+    let mut found: Option<[u8; 3]> = None;
+    for rom in chain {
+        if !rom.has_class_code() {
+            continue;
+        }
+        let class_be = rom.class_code_be();
+        if let Some(prev) = found
+            && prev != class_be
+        {
+            return Err(Error::BadOptionRomInput {
+                reason: format!(
+                    "images in Option ROM chain have different PCIR classes: {} and {}",
+                    format_be(prev),
+                    format_be(class_be)
+                ),
+            });
+        }
+        found = Some(class_be);
+    }
+    if let Some(expected) = requested
+        && found != Some(expected.class_code_be())
+    {
+        let actual = found.map_or_else(|| "unset (00:00:00)".to_owned(), format_be);
+        return Err(Error::BadOptionRomInput {
+            reason: format!("Option ROM PCIR class ({actual}) does not match requested {}", expected.name()),
+        });
+    }
+    Ok(found)
 }

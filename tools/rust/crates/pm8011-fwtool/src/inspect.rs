@@ -93,7 +93,11 @@ pub(crate) fn describe<'a>(bytes: &'a [u8], image: &FirmwareImage<'a>) -> String
         lines.push(format!("  BAR{index}   {mask:#010x}"));
     }
     lines.push(format!("  ExpROM {:#010x}", pcie.exp_rom_mask));
-    lines.push(format!("  class/rev {:#010x}", pcie.class_rev));
+    lines.push(format!(
+        "  class/rev {:#010x} ({})",
+        pcie.class_rev,
+        summary::format_pci_class_be(pcie.class_code_be())
+    ));
     lines.push(format!("  flags {:#04x}, capabilities {:#04x}", pcie.flags, pcie.caps_bitmap));
     lines.push(format!("  default MSI-X vector {:#04x} (0x280084)", pcie.default_msix_vector));
     lines.push(format!("  CfgTable BAR offset {:#04x} (0x280085)", pcie.cfg_table_bar_offset));
@@ -184,6 +188,7 @@ pub(crate) fn option_rom_summary(chain: &[OptionRomImage]) -> String {
 }
 
 fn format_option_rom_details(rom: &OptionRomImage) -> String {
+    let class_tag = rom.has_class_code().then(|| format!("class {}", summary::format_pci_class_pcir(rom.class_code)));
     match rom.code_type {
         CodeType::X86 => {
             let mut parts = Vec::new();
@@ -192,6 +197,9 @@ fn format_option_rom_details(rom: &OptionRomImage) -> String {
             }
             if let Some(bcv) = rom.pnp_bcv {
                 parts.push(format!("$PnP BCV {bcv:#06x}"));
+            }
+            if let Some(tag) = class_tag {
+                parts.push(tag);
             }
             if parts.is_empty() { "x86 Legacy".to_owned() } else { format!("x86 Legacy ({})", parts.join(", ")) }
         }
@@ -207,9 +215,15 @@ fn format_option_rom_details(rom: &OptionRomImage) -> String {
             if let Some(compression) = rom.efi_compression {
                 parts.push(efi_compression_name(compression));
             }
+            if let Some(tag) = class_tag {
+                parts.push(tag);
+            }
             if parts.is_empty() { head } else { format!("{head} ({})", parts.join(", ")) }
         }
-        CodeType::Other(code) => format!("type {code:#04x}"),
+        CodeType::Other(code) => match class_tag {
+            Some(tag) => format!("type {code:#04x} ({tag})"),
+            None => format!("type {code:#04x}"),
+        },
     }
 }
 

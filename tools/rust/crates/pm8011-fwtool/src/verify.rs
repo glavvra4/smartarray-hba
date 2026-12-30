@@ -66,7 +66,7 @@ pub(crate) fn check(bytes: &[u8], image: &FirmwareImage<'_>) -> Report {
     let boot_cfg = image.boot_cfg();
     report.add("initstring", check_initstring(boot_cfg));
     report.add("CLD tables", check_cld(boot_cfg));
-    report.add("Option ROM", check_option_rom(image.option_rom()));
+    report.add("Option ROM", check_option_rom(image.option_rom(), boot_cfg.pcie.class_code_be()));
     if let Some(wcs) = image.flash_wcs {
         report.add(&format!("Flash WCS ({FLASH_WCS_OFFSET:#08x})"), Ok(inspect::format_flash_wcs(wcs)));
     }
@@ -114,10 +114,25 @@ fn check_cld(boot_cfg: &BootCfg<'_>) -> Result<String, String> {
     if boot_cfg.cld.iter().all(Option::is_some) { Ok(text) } else { Err(text) }
 }
 
-/// Checks that every Legacy x86 Option ROM in the chain has a valid 8-bit checksum.
-fn check_option_rom(chain: &[OptionRomImage]) -> Result<String, String> {
+/// Checks that every Legacy x86 Option ROM in the chain has a valid 8-bit checksum and every non-zero `PCIR` class
+/// code matches `boot_cfg`.
+fn check_option_rom(chain: &[OptionRomImage], boot_cfg_class_be: [u8; 3]) -> Result<String, String> {
     let text = inspect::option_rom_summary(chain);
-    if chain.iter().any(|rom| rom.checksum_ok == Some(false)) { Err(text) } else { Ok(text) }
+    if chain.iter().any(|rom| rom.checksum_ok == Some(false)) {
+        return Err(text);
+    }
+    if boot_cfg_class_be != [0, 0, 0] {
+        for rom in chain {
+            if rom.has_class_code() && rom.class_code_be() != boot_cfg_class_be {
+                return Err(format!(
+                    "{text}; PCIR class {} does not match boot_cfg {}",
+                    summary::format_pci_class_pcir(rom.class_code),
+                    summary::format_pci_class_be(boot_cfg_class_be)
+                ));
+            }
+        }
+    }
+    Ok(text)
 }
 
 fn check_contents(name: &str, data: &[u8]) -> Result<String, String> {
@@ -146,17 +161,18 @@ fn ila_version(strings: &[u8]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use pm8011_image::{CodeType, OptionRomImage};
+    use pm8011_image::{CodeType, OptionRomImage, PciClass};
 
     use super::{check_option_rom, ila_version};
 
     #[test]
-    fn option_rom_check_fails_when_any_legacy_checksum_is_bad() {
-        let rom = |code_type, checksum_ok| OptionRomImage {
+    fn option_rom_check_fails_when_any_legacy_checksum_is_bad_or_class_mismatches() {
+        let rom = |code_type, class_code, checksum_ok| OptionRomImage {
             offset: 0x34_0000,
             length: 1024,
             vendor_id: 0x103c,
             device_id: 0x323a,
+            class_code,
             code_type,
             efi_machine: None,
             efi_subsystem: None,
@@ -164,9 +180,38 @@ mod tests {
             checksum_ok,
             pnp_bcv: None,
         };
-        assert!(check_option_rom(&[rom(CodeType::X86, Some(true)), rom(CodeType::Efi, None)]).is_ok());
-        let err = check_option_rom(&[rom(CodeType::X86, Some(false)), rom(CodeType::Efi, None)]).unwrap_err();
+        let raid = PciClass::Raid.class_code_pcir();
+        let sas = PciClass::Sas.class_code_pcir();
+        // Stock 6.64 pattern: Legacy RAID + EFI 00:00:00 against boot_cfg RAID.
+        assert!(
+            check_option_rom(
+                &[rom(CodeType::X86, raid, Some(true)), rom(CodeType::Efi, [0, 0, 0], None)],
+                PciClass::Raid.class_code_be()
+            )
+            .is_ok()
+        );
+        // HBA SAS pattern: Legacy SAS + EFI SAS against boot_cfg SAS.
+        assert!(
+            check_option_rom(
+                &[rom(CodeType::X86, sas, Some(true)), rom(CodeType::Efi, sas, None)],
+                PciClass::Sas.class_code_be()
+            )
+            .is_ok()
+        );
+        // Bad checksum fails.
+        let err = check_option_rom(
+            &[rom(CodeType::X86, sas, Some(false)), rom(CodeType::Efi, sas, None)],
+            PciClass::Sas.class_code_be(),
+        )
+        .unwrap_err();
         assert!(err.contains("checksum != 0x00"), "{err}");
+        // Mismatched PCIR vs boot_cfg class fails.
+        let err = check_option_rom(
+            &[rom(CodeType::X86, sas, Some(true)), rom(CodeType::Efi, sas, None)],
+            PciClass::Raid.class_code_be(),
+        )
+        .unwrap_err();
+        assert!(err.contains("PCIR class 01:07:00 SAS does not match boot_cfg 01:04:00 RAID"), "{err}");
     }
 
     #[test]

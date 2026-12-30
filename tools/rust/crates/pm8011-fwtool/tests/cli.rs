@@ -8,7 +8,7 @@ use std::process::Command;
 use std::{env, fs, process};
 
 use pm8011_image::checksum::{crc32_bzip2, recalculate_checksum8, sum8};
-use pm8011_image::{CpqLzhContainer, build_hba_image, build_mips_park_elf, replace_container};
+use pm8011_image::{CpqLzhContainer, PciClass, build_hba_image, build_mips_park_elf, replace_container};
 
 #[path = "../../pm8011-image/tests/common/aap2.rs"]
 mod aap2;
@@ -77,7 +77,7 @@ boot_cfg PCIe @ 0x281060
   BAR4   0x00000001
   BAR5   0x00000000
   ExpROM 0x0007ffff
-  class/rev 0x73747576
+  class/rev 0x73747576 (73:74:75)
   flags 0x71, capabilities 0x72
   default MSI-X vector 0x03 (0x280084)
   CfgTable BAR offset 0x18 (0x280085)
@@ -432,7 +432,7 @@ const COMPARED_BANKS: &str = "\
 [!] SHA-256 0x010000..0x38ffff: ef6d22955e78520609b00bc6bc29e7cd9aa9022db3500a47027ae52598b6f1e7 -> 82580469d78cbfc8cab61beb3fe77dfd92996061e2a7e2acd4909217635945e6
 [=] SANDMAN: BB=2.00 FW=6.63
 [!] ILA: SHA-256 581f9b1e6dd42dee4af2643be701375eb422a356846d59da9b3cf31a2680bf9f -> none, selector sector occupies its space
-[=] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212)
+[=] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212), class 73:74:75
 [=] boot_cfg GSM: queue 9: depth 0x400, 3 of 128 rings active
 [=] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
 [=] boot_cfg initstring: 4 records, keys: 0x01 0x06 0xf0
@@ -511,7 +511,7 @@ fn diff_names_every_part_that_differs_between_two_images() {
     let expected = [
         "[!] SANDMAN: BB=2.00 FW=6.63 -> BB=2.00 FW=6.64",
         "[!] ILA: SHA-256 581f9b1e6dd42dee4af2643be701375eb422a356846d59da9b3cf31a2680bf9f -> SHA-256 87bcc190161b874f75e35a4725d0f980713c24f12be4e6a4c3870effa04caefc",
-        "[!] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212) -> subsystem 103c:3245 (HPE Smart Array P410i)",
+        "[!] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212), class 73:74:75 -> subsystem 103c:3245 (HPE Smart Array P410i), class 73:74:75",
         "[!] boot_cfg GSM: queue 9: depth 0x400, 3 of 128 rings active -> queue 9: depth 0x410, 4 of 128 rings active",
         "[!] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp), contents differ",
         "[!] boot_cfg initstring: 4 records, keys: 0x01 0x06 0xf0, contents differ",
@@ -880,7 +880,7 @@ fn sample_efi_pe_x64() -> Vec<u8> {
     pe
 }
 
-fn sample_legacy_rom_with_pnp() -> Vec<u8> {
+fn sample_legacy_rom_with_pnp(class_code: [u8; 3]) -> Vec<u8> {
     let mut rom = vec![0_u8; 1024];
     rom[0..2].copy_from_slice(&[0x55, 0xaa]);
     rom[2] = 2;
@@ -890,6 +890,7 @@ fn sample_legacy_rom_with_pnp() -> Vec<u8> {
     rom[0x24..0x26].copy_from_slice(&0x103c_u16.to_le_bytes());
     rom[0x26..0x28].copy_from_slice(&0x323a_u16.to_le_bytes());
     rom[0x2a..0x2c].copy_from_slice(&24_u16.to_le_bytes());
+    rom[0x2d..0x30].copy_from_slice(&class_code);
     rom[0x30..0x32].copy_from_slice(&2_u16.to_le_bytes());
     rom[0x34] = 0;
     rom[0x35] = 0x80;
@@ -905,7 +906,7 @@ fn sample_legacy_rom_with_pnp() -> Vec<u8> {
 #[test]
 fn build_option_rom_inspect_rom_and_build_hba_image_round_trip() {
     let dir = Workdir::new("option-rom-wcs-roundtrip");
-    let legacy = dir.file("legacy.rom", &sample_legacy_rom_with_pnp());
+    let legacy = dir.file("legacy.rom", &sample_legacy_rom_with_pnp(PciClass::Sas.class_code_pcir()));
     let uefi = dir.file("driver.efi", &sample_efi_pe_x64());
     let chain_path = dir.0.join("chain.rom");
 
@@ -922,8 +923,11 @@ fn build_option_rom_inspect_rom_and_build_hba_image_round_trip() {
         chain_path.as_os_str(),
     ]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
-    assert!(stdout.contains("x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
-    assert!(stdout.contains("EFI x64 (subsystem 11 (Boot Service Driver), uncompressed)"), "{stdout}");
+    assert!(stdout.contains("x86 Legacy (checksum OK, $PnP BCV 0x0098, class 01:07:00 SAS)"), "{stdout}");
+    assert!(
+        stdout.contains("EFI x64 (subsystem 11 (Boot Service Driver), uncompressed, class 01:07:00 SAS)"),
+        "{stdout}"
+    );
 
     // Existing file is never overwritten.
     assert_eq!(
@@ -931,13 +935,19 @@ fn build_option_rom_inspect_rom_and_build_hba_image_round_trip() {
         Some(1)
     );
 
-    // inspect-rom describes the standalone chain.
+    // inspect-rom describes the standalone chain including PCI class.
     let (code, stdout, stderr) = fwtool(&["inspect-rom".as_ref(), chain_path.as_os_str()]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
     assert!(stdout.contains("Size:    2048 B (images: 2)"), "{stdout}");
-    assert!(stdout.contains("0x000000     1024 B  103c:323a  x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
     assert!(
-        stdout.contains("0x000400     1024 B  103c:323a  EFI x64 (subsystem 11 (Boot Service Driver), uncompressed)"),
+        stdout
+            .contains("0x000000     1024 B  103c:323a  x86 Legacy (checksum OK, $PnP BCV 0x0098, class 01:07:00 SAS)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "0x000400     1024 B  103c:323a  EFI x64 (subsystem 11 (Boot Service Driver), uncompressed, class 01:07:00 SAS)"
+        ),
         "{stdout}"
     );
 
@@ -971,8 +981,24 @@ fn build_option_rom_inspect_rom_and_build_hba_image_round_trip() {
     ]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
     assert!(stdout.contains("Flash WCS: rev1 CRC-32 0x"), "{stdout}");
-    assert!(stdout.contains("Option ROM: x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
+    assert!(stdout.contains("Option ROM: x86 Legacy (checksum OK, $PnP BCV 0x0098, class 01:07:00 SAS)"), "{stdout}");
     assert!(stdout.contains("EFI x64"), "{stdout}");
+
+    // Mismatched --pci-class raid against SAS Option ROM is refused.
+    let mismatch_out = dir.0.join("mismatch.bin");
+    let (code, _, stderr) = fwtool(&[
+        "build-hba-image".as_ref(),
+        base.as_os_str(),
+        hba.as_os_str(),
+        mismatch_out.as_os_str(),
+        "--option-rom".as_ref(),
+        chain_path.as_os_str(),
+        "--pci-class".as_ref(),
+        "raid".as_ref(),
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("does not match requested RAID (01:04:00)"), "{stderr}");
+    assert!(!mismatch_out.exists());
 
     // Rebuilding from the HBA image with --with-wcs reuses the validated PM8011WC package cleanly.
     let rebuilt = dir.0.join("hba-rebuilt.bin");
@@ -987,22 +1013,42 @@ fn build_option_rom_inspect_rom_and_build_hba_image_round_trip() {
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
     assert!(stdout.contains("Flash WCS: rev1 CRC-32 0x"), "{stdout}");
 
-    // diff reports the Flash WCS difference between base (none) and out (PM8011WC).
+    // diff reports both the Flash WCS and the synced boot_cfg PCI class difference (73:74:75 -> 01:07:00 SAS).
     let (code, stdout, stderr) = fwtool(&["diff".as_ref(), base.as_os_str(), out.as_os_str()]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
     assert!(stdout.contains("[!] Flash WCS (0x300000): none -> rev1 CRC-32 0x"), "{stdout}");
+    assert!(
+        stdout.contains("class 73:74:75 -> subsystem 103c:3241 (HPE Smart Array P212), class 01:07:00 SAS"),
+        "{stdout}"
+    );
 
-    // verify reports Option ROM and Flash WCS (0x300000).
+    // verify reports Option ROM and Flash WCS (0x300000), and catches boot_cfg/PCIR class mismatch.
     let (code, stdout, stderr) = fwtool(&["verify".as_ref(), out.as_os_str()]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
-    assert!(stdout.contains("[OK  ] Option ROM: x86 Legacy (checksum OK, $PnP BCV 0x0098)"), "{stdout}");
+    assert!(
+        stdout.contains("[OK  ] Option ROM: x86 Legacy (checksum OK, $PnP BCV 0x0098, class 01:07:00 SAS)"),
+        "{stdout}"
+    );
     assert!(stdout.contains("[OK  ] Flash WCS (0x300000): rev1 CRC-32 0x"), "{stdout}");
 
-    // inspect shows Flash WCS @ 0x300000 and rich Option ROM details.
+    let mut mismatched_verify = fs::read(&out).unwrap();
+    mismatched_verify[0x28_10da..0x28_10dd].copy_from_slice(&PciClass::Raid.class_code_be());
+    recalculate_checksum8(&mut mismatched_verify).unwrap();
+    let mismatch_img = dir.file("mismatch_verify.bin", &mismatched_verify);
+    let (code, stdout, _) = fwtool(&["verify".as_ref(), mismatch_img.as_os_str()]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("[FAIL] Option ROM:"), "{stdout}");
+    assert!(stdout.contains("PCIR class 01:07:00 SAS does not match boot_cfg 01:04:00 RAID"), "{stdout}");
+
+    // inspect shows boot_cfg PCI class 01:07:00 SAS, Flash WCS @ 0x300000 and rich Option ROM details.
     let (code, stdout, stderr) = fwtool(&["inspect".as_ref(), out.as_os_str()]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(stdout.contains("class/rev 0x01070076 (01:07:00 SAS)"), "{stdout}");
     assert!(stdout.contains("\nFlash WCS @ 0x300000\n"), "{stdout}");
-    assert!(stdout.contains("EFI x64 (subsystem 11 (Boot Service Driver), uncompressed)"), "{stdout}");
+    assert!(
+        stdout.contains("EFI x64 (subsystem 11 (Boot Service Driver), uncompressed, class 01:07:00 SAS)"),
+        "{stdout}"
+    );
 
     // Corrupted Flash WCS CRC is rejected by verify.
     let mut bad_wcs = fs::read(&out).unwrap();

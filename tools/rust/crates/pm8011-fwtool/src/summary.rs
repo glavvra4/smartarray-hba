@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use pm8011_image::{
-    BankState, BootCfg, ByteOrder, CldKind, CpqLzhContainer, Error, FirmwareImage, FlashWcsInfo, PcieConfig,
+    BankState, BootCfg, ByteOrder, CldKind, CpqLzhContainer, Error, FirmwareImage, FlashWcsInfo, PciClass, PcieConfig,
     SandmanHeader, SecondBankImage, SlotLayout, verify_slot_crc,
 };
 
@@ -95,6 +95,21 @@ pub(crate) fn subsystem(pcie: &PcieConfig) -> String {
         None => "unknown board".to_owned(),
     };
     format!("{:04x}:{:04x} ({board})", pcie.subsys_vendor, pcie.subsys_device)
+}
+
+/// Formats a 3-byte big-endian PCI class code (`[base, subclass, prog_if]`) with its known name.
+pub(crate) fn format_pci_class_be(code: [u8; 3]) -> String {
+    let [base, sub, prog_if] = code;
+    match PciClass::from_be(code) {
+        Some(PciClass::Raid) => "01:04:00 RAID".to_owned(),
+        Some(PciClass::Sas) => "01:07:00 SAS".to_owned(),
+        None => format!("{base:02x}:{sub:02x}:{prog_if:02x}"),
+    }
+}
+
+/// Formats a 3-byte Option ROM `PCIR` class code (`[prog_if, subclass, base]`) with its known name.
+pub(crate) fn format_pci_class_pcir(code: [u8; 3]) -> String {
+    format_pci_class_be([code[2], code[1], code[0]])
 }
 
 /// Returns a line about each table of `boot_cfg` apart from the PCIe one.

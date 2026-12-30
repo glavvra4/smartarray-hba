@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::checksum::sum8;
-use crate::{Error, read};
+use crate::{Error, PciClass, read};
 
 /// Maximum Option ROM size allowed in the PM8011 flash window (`0x340000..0x37ff00`, strictly below the `0x37ffff`
 /// sector marker and `0x38ffff` ILA balance byte).
@@ -28,8 +28,6 @@ const EFI_IMAGE_HEADER_OFFSET: usize = EFI_PCIR_OFFSET + PCIR_LENGTH;
 const BLOCK: usize = 512;
 /// The indicator bit of the last image of the chain.
 const LAST_IMAGE: u8 = 0x80;
-/// Default PCI class code for PM8011 (`01:04:00` RAID / Storage Controller, stored as `[prog_if, subclass, base]`).
-const PM8011_CLASS_CODE: [u8; 3] = [0x00, 0x04, 0x01];
 
 /// COFF machine types for PE/COFF EFI images.
 const MACHINE_IA32: u16 = 0x014c;
@@ -130,6 +128,8 @@ pub struct OptionRomImage {
     pub vendor_id: u16,
     /// The device ID of the `PCIR` structure.
     pub device_id: u16,
+    /// The 3-byte PCI class code from `PCIR + 0x0d..0x10` in PCIR order (`[prog_if, subclass, base]`).
+    pub class_code: [u8; 3],
     /// What runs the code.
     pub code_type: CodeType,
     /// The EFI machine architecture when `code_type` is [`CodeType::Efi`] and the `0x00000ef1` header is present.
@@ -142,6 +142,23 @@ pub struct OptionRomImage {
     pub checksum_ok: Option<bool>,
     /// The `$PnP` Boot Connection Vector (BCV) offset when `code_type` is [`CodeType::X86`] and a `$PnP` header exists.
     pub pnp_bcv: Option<u16>,
+}
+
+impl OptionRomImage {
+    /// Returns the 3-byte PCI class code in big-endian `boot_cfg` order (`[base, subclass, prog_if]`).
+    pub const fn class_code_be(&self) -> [u8; 3] {
+        [self.class_code[2], self.class_code[1], self.class_code[0]]
+    }
+
+    /// Returns the recognized [`PciClass`] of this Option ROM image, if any.
+    pub const fn pci_class(&self) -> Option<PciClass> {
+        PciClass::from_pcir(self.class_code)
+    }
+
+    /// Returns whether `PCIR` carries a non-zero, non-erased PCI class code.
+    pub const fn has_class_code(&self) -> bool {
+        !matches!(self.class_code, [0x00, 0x00, 0x00] | [0xff, 0xff, 0xff])
+    }
 }
 
 /// Returns the chain of images that starts at `start` and stays below `end`.
@@ -234,9 +251,14 @@ pub fn wrap_efi_option_rom(
 ///
 /// Updates the Legacy ROM's `PCIR.Indicator` last-image bit and balances its final byte so its 8-bit sum is 0.
 ///
+/// When `legacy` is provided, its `PCIR` class code must match `pci_class` (if given), and any chained EFI image
+/// receives the exact same `PCIR` class code so Legacy and EFI images always agree. When building an EFI-only chain
+/// without `pci_class`, defaults to [`PciClass::Sas`] (`01:07:00`).
+///
 /// # Errors
 ///
-/// - [`Error::BadOptionRomInput`] when neither image is provided or the Legacy ROM header/length is invalid;
+/// - [`Error::BadOptionRomInput`] when neither image is provided, the Legacy ROM header/length is invalid, or the
+///   Legacy ROM's `PCIR` class code does not match `pci_class`;
 /// - [`Error::BadEfiImage`] when the EFI PE image is invalid;
 /// - [`Error::OptionRomTooLarge`] when the resulting chain exceeds [`OPTION_ROM_MAX_SIZE`];
 /// - [`Error::BadOptionRom`] when the resulting chain fails round-trip parsing.
@@ -245,6 +267,7 @@ pub fn build_option_rom_chain(
     efi_pe: Option<&[u8]>,
     vendor_id: u16,
     device_id: u16,
+    pci_class: Option<PciClass>,
 ) -> Result<Vec<u8>, Error> {
     if legacy.is_none() && efi_pe.is_none() {
         return Err(Error::BadOptionRomInput {
@@ -253,23 +276,51 @@ pub fn build_option_rom_chain(
     }
 
     let mut chain = Vec::new();
-    if let Some(legacy_bytes) = legacy {
-        let legacy_img = prepare_legacy_image(legacy_bytes, efi_pe.is_none(), vendor_id, device_id)?;
+    let efi_class_code = if let Some(legacy_bytes) = legacy {
+        let (legacy_img, legacy_class) =
+            prepare_legacy_image(legacy_bytes, efi_pe.is_none(), vendor_id, device_id, pci_class)?;
         chain.extend_from_slice(&legacy_img);
-    }
+        legacy_class
+    } else {
+        pci_class.unwrap_or(PciClass::Sas).class_code_pcir()
+    };
     if let Some(pe_bytes) = efi_pe {
-        let efi_img = wrap_efi_option_rom(pe_bytes, vendor_id, device_id, PM8011_CLASS_CODE)?;
+        let efi_img = wrap_efi_option_rom(pe_bytes, vendor_id, device_id, efi_class_code)?;
         chain.extend_from_slice(&efi_img);
     }
     if chain.len() > OPTION_ROM_MAX_SIZE {
         return Err(Error::OptionRomTooLarge { size: chain.len(), max: OPTION_ROM_MAX_SIZE });
     }
-    parse_standalone_chain(&chain)?;
+    let parsed = parse_standalone_chain(&chain)?;
+    if parsed.len() == 2 && parsed[0].class_code != parsed[1].class_code {
+        return Err(Error::BadOptionRomInput {
+            reason: format!(
+                "Legacy ROM PCIR class ({}) does not match EFI ROM ({})",
+                format_pcir_class(parsed[0].class_code),
+                format_pcir_class(parsed[1].class_code),
+            ),
+        });
+    }
     Ok(chain)
 }
 
+fn format_pcir_class(code: [u8; 3]) -> String {
+    match PciClass::from_pcir(code) {
+        Some(cls) => cls.name().to_owned(),
+        None => format!("{:02x}:{:02x}:{:02x}", code[2], code[1], code[0]),
+    }
+}
+
 /// Validates a Legacy x86 Option ROM, updates its `PCIR.Indicator` bit 7 and balances its 8-bit sum to 0.
-fn prepare_legacy_image(bytes: &[u8], is_last: bool, vendor_id: u16, device_id: u16) -> Result<Vec<u8>, Error> {
+///
+/// Returns the balanced Legacy ROM bytes together with its `PCIR` class code (`[prog_if, subclass, base]`).
+fn prepare_legacy_image(
+    bytes: &[u8],
+    is_last: bool,
+    vendor_id: u16,
+    device_id: u16,
+    pci_class: Option<PciClass>,
+) -> Result<(Vec<u8>, [u8; 3]), Error> {
     let bad = |reason: &str| Error::BadOptionRomInput { reason: reason.to_owned() };
     if bytes.is_empty() || !bytes.len().is_multiple_of(BLOCK) {
         return Err(Error::BadOptionRomInput {
@@ -301,6 +352,18 @@ fn prepare_legacy_image(bytes: &[u8], is_last: bool, vendor_id: u16, device_id: 
         return Err(Error::BadOptionRomInput {
             reason: format!(
                 "Legacy ROM PCIR has {legacy_vid:04x}:{legacy_did:04x}, expected {vendor_id:04x}:{device_id:04x}"
+            ),
+        });
+    }
+    let legacy_class: [u8; 3] = read::array(pcir, 0x0d).ok_or_else(|| bad("missing PCI class code in PCIR"))?;
+    if let Some(expected) = pci_class
+        && legacy_class != expected.class_code_pcir()
+    {
+        return Err(Error::BadOptionRomInput {
+            reason: format!(
+                "Legacy ROM PCIR has class {}, expected {}",
+                format_pcir_class(legacy_class),
+                expected.name()
             ),
         });
     }
@@ -344,7 +407,7 @@ fn prepare_legacy_image(bytes: &[u8], is_last: bool, vendor_id: u16, device_id: 
         *last = last.wrapping_sub(sum);
     }
     debug_assert_eq!(sum8(&out), 0);
-    Ok(out)
+    Ok((out, legacy_class))
 }
 
 /// Validates a PE32 / PE32+ EFI binary and returns `(machine, subsystem)`.
@@ -410,6 +473,7 @@ fn parse_image(window: &[u8], offset: usize) -> Option<(OptionRomImage, bool)> {
     if length == 0 || length > window.len() {
         return None;
     }
+    let class_code: [u8; 3] = read::array(pcir, 0x0d)?;
     let [code_type, indicator] = read::array(pcir, 0x14)?;
     let img = &window[..length];
     let code_type = match code_type {
@@ -442,6 +506,7 @@ fn parse_image(window: &[u8], offset: usize) -> Option<(OptionRomImage, bool)> {
         length,
         vendor_id: read::u16_le(pcir, 0x04)?,
         device_id: read::u16_le(pcir, 0x06)?,
+        class_code,
         code_type,
         efi_machine,
         efi_subsystem,

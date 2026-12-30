@@ -24,7 +24,7 @@ mod wcs;
 pub use board::BoardModel;
 pub use boot_cfg::{
     BootCfg, BootCfgSlot, ByteOrder, CldKind, CldTable, InboundAtuWindow, Initstring, InitstringDefect,
-    OutboundAtuWindow, PcieConfig,
+    OutboundAtuWindow, PciClass, PcieConfig, patch_boot_cfg_pci_class,
 };
 pub use builder::{
     HbaBuildOptions, HbaImage, ReplacedContainer, SlotUsage, build_hba_image, build_hba_image_with_options,

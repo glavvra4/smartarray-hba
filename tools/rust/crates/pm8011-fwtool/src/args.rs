@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::PathBuf;
 
-use pm8011_image::{Bank, ContainerName, IlaCore};
+use pm8011_image::{Bank, ContainerName, IlaCore, PciClass};
 
 /// Default PCI Vendor ID for HPE Smart Array PM8011.
 const DEFAULT_VENDOR_ID: u16 = 0x103c;
@@ -36,9 +36,9 @@ Usage: pm8011-fwtool <command>
                                             write a 4 MiB copy with new payload in container <name>,
                                             updated slot CRC-32 and zero ILA checksum
   check-elf <file.elf> [aap1|aap2|iop]      run ILA ELF load checks for a core (default: aap1)
-  build-option-rom [--legacy <legacy.rom>] [--uefi <driver.efi>] [--vid <hex>] [--did <hex>] <out.rom>
-                                            build a PCI Option ROM chain (default 103c:323a)
-  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--allow-unknown-wcs] [--option-rom <rom>]
+  build-option-rom [--legacy <legacy.rom>] [--uefi <driver.efi>] [--vid <hex>] [--did <hex>] [--pci-class <sas|raid>] <out.rom>
+                                            build a PCI Option ROM chain (default 103c:323a, EFI-only: SAS)
+  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--allow-unknown-wcs] [--option-rom <rom>] [--pci-class <sas|raid>]
                                             write a 4 MiB copy with pm8011-hba in aap1.mem and park stubs
                                             in aap2.mem and firmware.stp; ILA bootblock is preserved
   --help                                    show this help
@@ -108,6 +108,7 @@ pub(crate) enum Command {
         uefi: Option<PathBuf>,
         vendor_id: u16,
         device_id: u16,
+        pci_class: Option<PciClass>,
         output: PathBuf,
     },
     BuildHbaImage {
@@ -117,6 +118,7 @@ pub(crate) enum Command {
         with_wcs: bool,
         allow_unknown_wcs: bool,
         option_rom: Option<PathBuf>,
+        pci_class: Option<PciClass>,
     },
 }
 
@@ -143,6 +145,8 @@ pub(crate) enum UsageError {
     DuplicateOption(&'static str),
     /// A hexadecimal 16-bit option value could not be parsed.
     InvalidHex { option: &'static str, value: OsString },
+    /// An unrecognized PCI class name was passed to `--pci-class`.
+    UnknownPciClass(OsString),
     /// `build-option-rom` was called with neither `--legacy` nor `--uefi`.
     NoOptionRomInput,
 }
@@ -162,6 +166,7 @@ impl fmt::Display for UsageError {
             Self::InvalidHex { option, value } => {
                 write!(f, "invalid hexadecimal u16 value {value:?} for {option}")
             }
+            Self::UnknownPciClass(value) => write!(f, "unknown PCI class {value:?}, expected sas or raid"),
             Self::NoOptionRomInput => write!(f, "at least one flag is required: --legacy and/or --uefi"),
         }
     }
@@ -227,6 +232,7 @@ fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
     let mut with_wcs = false;
     let mut allow_unknown_wcs = false;
     let mut option_rom: Option<PathBuf> = None;
+    let mut pci_class: Option<PciClass> = None;
     let mut index = 0;
     while index < rest.len() {
         let arg = &rest[index];
@@ -251,13 +257,21 @@ fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
                 let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--option-rom"))?;
                 option_rom = Some(value.into());
             }
+            Some("--pci-class") => {
+                if pci_class.is_some() {
+                    return Err(UsageError::DuplicateOption("--pci-class"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--pci-class"))?;
+                pci_class = Some(parse_pci_class(value)?);
+            }
             Some(flag) if flag.starts_with('-') => return Err(UsageError::UnknownOption(arg.clone())),
             _ => positional.push(arg.into()),
         }
         index += 1;
     }
     let [base, elf, output]: [PathBuf; 3] = positional.try_into().map_err(|_| UsageError::ArgumentCount)?;
-    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom })
+    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom, pci_class })
 }
 
 fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
@@ -266,6 +280,7 @@ fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
     let mut uefi: Option<PathBuf> = None;
     let mut vendor_id: Option<u16> = None;
     let mut device_id: Option<u16> = None;
+    let mut pci_class: Option<PciClass> = None;
     let mut index = 0;
     while index < rest.len() {
         let arg = &rest[index];
@@ -302,6 +317,14 @@ fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
                 let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--did"))?;
                 device_id = Some(hex_u16("--did", value)?);
             }
+            Some("--pci-class") => {
+                if pci_class.is_some() {
+                    return Err(UsageError::DuplicateOption("--pci-class"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--pci-class"))?;
+                pci_class = Some(parse_pci_class(value)?);
+            }
             Some(flag) if flag.starts_with('-') => return Err(UsageError::UnknownOption(arg.clone())),
             _ => positional.push(arg.into()),
         }
@@ -316,8 +339,17 @@ fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
         uefi,
         vendor_id: vendor_id.unwrap_or(DEFAULT_VENDOR_ID),
         device_id: device_id.unwrap_or(DEFAULT_DEVICE_ID),
+        pci_class,
         output,
     })
+}
+
+fn parse_pci_class(value: &OsStr) -> Result<PciClass, UsageError> {
+    match value.to_str() {
+        Some("sas") => Ok(PciClass::Sas),
+        Some("raid") => Ok(PciClass::Raid),
+        _ => Err(UsageError::UnknownPciClass(value.to_owned())),
+    }
 }
 
 fn hex_u16(option: &'static str, value: &OsStr) -> Result<u16, UsageError> {
@@ -352,7 +384,7 @@ fn bank_number(number: &OsStr) -> Result<Bank, UsageError> {
 
 #[cfg(test)]
 mod tests {
-    use pm8011_image::IlaCore;
+    use pm8011_image::{IlaCore, PciClass};
 
     use super::{Command, UsageError};
 
@@ -382,6 +414,8 @@ mod tests {
                 "--allow-unknown-wcs",
                 "--option-rom",
                 "opt.rom",
+                "--pci-class",
+                "sas",
             ]
             .iter()
             .map(Into::into),
@@ -395,6 +429,7 @@ mod tests {
                 with_wcs: true,
                 allow_unknown_wcs: true,
                 option_rom: Some("opt.rom".into()),
+                pci_class: Some(PciClass::Sas),
             })
         );
     }
@@ -409,6 +444,7 @@ mod tests {
                 uefi: Some("drv.efi".into()),
                 vendor_id: 0x103c,
                 device_id: 0x323a,
+                pci_class: None,
                 output: "out.rom".into(),
             })
         );
@@ -424,6 +460,8 @@ mod tests {
                 "0x1234",
                 "--did",
                 "abcd",
+                "--pci-class",
+                "raid",
                 "out.rom",
             ]
             .iter()
@@ -436,6 +474,7 @@ mod tests {
                 uefi: Some("drv.efi".into()),
                 vendor_id: 0x1234,
                 device_id: 0xabcd,
+                pci_class: Some(PciClass::Raid),
                 output: "out.rom".into(),
             })
         );
@@ -443,7 +482,7 @@ mod tests {
 
     #[test]
     fn wrong_arguments_are_told_apart() {
-        let cases: [(&[&str], UsageError); 27] = [
+        let cases: [(&[&str], UsageError); 32] = [
             (&[], UsageError::NoCommand),
             (&["flash"], UsageError::UnknownCommand("flash".into())),
             (&["inspect"], UsageError::ArgumentCount),
@@ -463,6 +502,12 @@ mod tests {
             (&["build-hba-image", "a", "b"], UsageError::ArgumentCount),
             (&["build-hba-image", "a", "b", "c", "--unknown"], UsageError::UnknownOption("--unknown".into())),
             (&["build-hba-image", "a", "b", "c", "--option-rom"], UsageError::MissingOptionValue("--option-rom")),
+            (&["build-hba-image", "a", "b", "c", "--pci-class"], UsageError::MissingOptionValue("--pci-class")),
+            (&["build-hba-image", "a", "b", "c", "--pci-class", "scsi"], UsageError::UnknownPciClass("scsi".into())),
+            (
+                &["build-hba-image", "a", "b", "c", "--pci-class", "sas", "--pci-class", "raid"],
+                UsageError::DuplicateOption("--pci-class"),
+            ),
             (
                 &["build-hba-image", "a", "b", "c", "--with-wcs", "--with-wcs"],
                 UsageError::DuplicateOption("--with-wcs"),
@@ -477,6 +522,11 @@ mod tests {
                 UsageError::InvalidHex { option: "--vid", value: "zzzz".into() },
             ),
             (&["build-option-rom", "--legacy"], UsageError::MissingOptionValue("--legacy")),
+            (&["build-option-rom", "--uefi", "a", "--pci-class"], UsageError::MissingOptionValue("--pci-class")),
+            (
+                &["build-option-rom", "--uefi", "a", "--pci-class", "nvme", "out.rom"],
+                UsageError::UnknownPciClass("nvme".into()),
+            ),
             (&["build-option-rom", "--uefi", "a", "--uefi", "b", "out.rom"], UsageError::DuplicateOption("--uefi")),
             (&["pack-lzh", "../a", "in", "out"], UsageError::Name(pm8011_image::Error::BadContainerName)),
             (&["replace-container", "a", "", "b", "c"], UsageError::Name(pm8011_image::Error::BadContainerName)),

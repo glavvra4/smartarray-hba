@@ -6,9 +6,9 @@ use pm8011_image::checksum::{crc32_bzip2, crc32_ieee, ila_image_checksum8, recal
 use pm8011_image::{
     AsicRevision, CodeType, ContainerName, CpqLzhContainer, EfiMachine, ElfDefect, Error, FIRMWARE_SLOTS,
     FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FirmwareImage, FlashWcsInfo, HbaBuildOptions, HbaImage, IMAGE_SIZE,
-    OPTION_ROM_MAX_SIZE, ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image, build_hba_image_with_options,
-    build_mips_park_elf, build_option_rom_chain, patch_ila_bootblock, replace_container, verify_checksums,
-    verify_slot_crc,
+    OPTION_ROM_MAX_SIZE, PciClass, ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image,
+    build_hba_image_with_options, build_mips_park_elf, build_option_rom_chain, patch_ila_bootblock, replace_container,
+    verify_checksums, verify_slot_crc,
 };
 
 #[path = "common/aap2.rs"]
@@ -317,14 +317,14 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
     recalculate_checksum8(&mut base).unwrap();
 
     let hba = hba_elf(0x2000);
-    let rom = build_option_rom_chain(None, Some(&sample_efi_pe_x64()), 0x103c, 0x323a).unwrap();
+    let rom = build_option_rom_chain(None, Some(&sample_efi_pe_x64()), 0x103c, 0x323a, None).unwrap();
 
     // Unknown (synthetic, non-6.64) WCS is rejected unless allow_unknown_wcs is explicitly set.
     assert!(matches!(
         build_hba_image_with_options(
             &base,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: Some(&rom) }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: Some(&rom), pci_class: None }
         ),
         Err(Error::UnknownWcs { revision: AsicRevision::RevB, .. })
     ));
@@ -332,7 +332,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
     let built = build_hba_image_with_options(
         &base,
         &hba,
-        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: Some(&rom) },
+        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: Some(&rom), pci_class: None },
     )
     .unwrap();
 
@@ -352,20 +352,23 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
     assert_eq!(parsed.option_rom().len(), 1);
     assert_eq!(parsed.option_rom()[0].code_type, CodeType::Efi);
     assert_eq!(parsed.option_rom()[0].efi_machine, Some(EfiMachine::X64));
+    assert_eq!(parsed.option_rom()[0].pci_class(), Some(PciClass::Sas));
+    // boot_cfg + 0x10da is automatically synced to match the embedded SAS Option ROM, preserving revision byte 0x76.
+    assert_eq!(parsed.pcie().class_rev, 0x0107_0076);
 
     // Rebuilding from an already-built HBA image (where aap2.mem is the park stub) reuses the validated PM8011WC.
     assert!(matches!(
         build_hba_image_with_options(
             &built.image,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: None }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: None, pci_class: None }
         ),
         Err(Error::UnknownWcs { revision: AsicRevision::RevB, .. })
     ));
     let rebuilt = build_hba_image_with_options(
         &built.image,
         &hba,
-        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None },
+        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None, pci_class: None },
     )
     .unwrap();
     assert_eq!(rebuilt.flash_wcs, Some(expected_wcs));
@@ -383,7 +386,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &occupied,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None, pci_class: None }
         ),
         Err(Error::BadFlashWcs { .. })
     ));
@@ -397,7 +400,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &base_with_wcs,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None, pci_class: None }
         )
         .is_ok()
     );
@@ -414,8 +417,63 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &base_with_wcs,
             &hba,
-            HbaBuildOptions { embed_wcs: false, allow_unknown_wcs: false, option_rom: Some(&big_rom) }
+            HbaBuildOptions { embed_wcs: false, allow_unknown_wcs: false, option_rom: Some(&big_rom), pci_class: None }
         ),
         Err(Error::OptionRomTooLarge { .. })
+    ));
+}
+
+#[test]
+fn hba_image_builder_patches_and_validates_pci_class_against_option_rom() {
+    let base = common::synthetic_image();
+    let hba = hba_elf(0x2000);
+    let sas_rom =
+        build_option_rom_chain(None, Some(&sample_efi_pe_x64()), 0x103c, 0x323a, Some(PciClass::Sas)).unwrap();
+    let raid_rom =
+        build_option_rom_chain(None, Some(&sample_efi_pe_x64()), 0x103c, 0x323a, Some(PciClass::Raid)).unwrap();
+
+    // Explicit pci_class without option_rom patches boot_cfg + 0x10da and preserves revision byte 0x76.
+    let patched = build_hba_image_with_options(
+        &base,
+        &hba,
+        HbaBuildOptions { pci_class: Some(PciClass::Sas), ..HbaBuildOptions::default() },
+    )
+    .unwrap();
+    assert_eq!(verify_checksums(&patched.image), Ok(()));
+    assert_eq!(FirmwareImage::parse(&patched.image).unwrap().pcie().class_rev, 0x0107_0076);
+
+    // Matching pci_class + option_rom succeeds.
+    let matched = build_hba_image_with_options(
+        &base,
+        &hba,
+        HbaBuildOptions { option_rom: Some(&raid_rom), pci_class: Some(PciClass::Raid), ..HbaBuildOptions::default() },
+    )
+    .unwrap();
+    assert_eq!(FirmwareImage::parse(&matched.image).unwrap().pcie().class_rev, 0x0104_0076);
+
+    // Mismatched pci_class vs option_rom PCIR class is refused.
+    assert!(matches!(
+        build_hba_image_with_options(
+            &base,
+            &hba,
+            HbaBuildOptions {
+                option_rom: Some(&sas_rom),
+                pci_class: Some(PciClass::Raid),
+                ..HbaBuildOptions::default()
+            },
+        ),
+        Err(Error::BadOptionRomInput { .. })
+    ));
+    assert!(matches!(
+        build_hba_image_with_options(
+            &base,
+            &hba,
+            HbaBuildOptions {
+                option_rom: Some(&raid_rom),
+                pci_class: Some(PciClass::Sas),
+                ..HbaBuildOptions::default()
+            },
+        ),
+        Err(Error::BadOptionRomInput { .. })
     ));
 }
