@@ -152,10 +152,10 @@ Verification order is set by `sub_0xbfc014e8` `[static]`: AAP1 (`$a1 = 2`, alway
 
 `sub_0xbfc01324` checks a single sub-image `[static]`:
 
-1. `0xbfc02b78` reads four BE32 words from `boot_cfg` at `0x1010 + idx * 0x18` (`fw 0x281010 + idx * 0x18`): flash address, slot length, stored checksum address, and one additional word. The next two words of the entry (`+0x10` and `+0x14`) are read by `0xbfc02b28`; from call sites these are the decompression destination address and size `[inferred]`.
+1. `0xbfc02b78` (call `0xbfc01348`) reads four BE32 words `w0..w3` from `boot_cfg` at `0x1010 + idx * 0x18` (`fw 0x281010 + idx * 0x18`): `w0` is the flash address and `w1` is the slot length; `w2` and `w3` are zero in stock images. The next two words (`w4` and `w5` at `+0x10`, `+0x14`) are read by `0xbfc02b28` (`0xbfc013c0`, its only caller) into `0x18($sp)` and `0x1c($sp)` and immediately overwritten by step 6 (`0xbfc01458..0xbfc0145c`).
 2. Requires non-zero address and length, and `address - 0xb8000000 < 0x800000`. For bank 2 (`mailbox[4] == 2`), adds `0x400000` to the addresses.
-3. Calls `[0x9fc1d008]`(`$a0` = address, `$a1` = slot length) → length `N`. If `N > 0xd0000`, the image is rejected.
-4. Calls `0x9fc07344`(`$a0` = address, `$a1` = slot length) → **pointer to the stored checksum**, replacing the address from step 1 and pairing it with size `0x100`.
+3. Calls `[0x9fc1d008]`(`$a0` = address, `$a1` = slot length) → length `N`. If `N > 0xd0000`, the image is rejected (`0xbfc013d8..0xbfc013e0`). The cap applies to `N = slot_len - 0x210`, not the raw slot length.
+4. Calls `0x9fc07344`(`$a0` = address, `$a1` = slot length) → **pointer to the stored checksum**, replacing `w2` at `0x10($sp)` and pairing it with size `0x100` in `0x14($sp)` (`0xbfc01428..0xbfc01430`).
 5. Calls `[0x9fc1d008]` again → `N`.
 6. Calls `0x9fc0ba44` → **computed 32-bit checksum**:
 
@@ -179,6 +179,31 @@ P212 entries (`hexdump -C -s 0x281010 -n 72 firmware.bin`) `[static]`:
 | 0 | `fw 0x281010` | `0xb8290000` | `0x00010000` | `aap1.mem`, `0x290000..0x29ffff` |
 | 1 | `fw 0x281028` | `0xb8200000` | `0x00040000` | `aap2.mem`, `0x200000..0x23ffff` |
 | 2 | `fw 0x281040` | `0xb8010100` | `0x0009ff00` | `firmware.stp`, `0x010100..0x0affff` |
+
+Words `w2..w5` are zero in all three entries `[static]`.
+
+**Unpack buffers live in a separate table immediately before the slot entries `[static]`.** `0xbfc02ad0` (called from `0xbfc01718` in `sub_0xbfc016b0`) takes the same `idx`, computes `off = (idx == 0) ? 0 : 8` (`0xbfc02ae4..0xbfc02ae8`), and reads BE32 `boot_cfg + 0x1000 + off` (address) and `+ 0x1004 + off` (size) into `0x18($sp)` and `0x1c($sp)`. `0xbfc01744..0xbfc01760` converts the address to `kseg0` and passes both to the decompressor; the container flash address comes from `0xbfc02b78` (`0xbfc016e0`).
+
+| Offset | Core | Address | Size |
+|---|---|---|---|
+| `fw 0x281000` | AAP1 (`idx == 0`) | `0x804a0000` | `0x00050000` |
+| `fw 0x281008` | AAP2 & IOP (`idx != 0`) | `0x804a0000` | `0x00160000` |
+
+Bytes `0x281000..0x281057` are identical in stock HPE `6.64` dumps from both P212 and P410i `[static]`.
+
+**Swapping the AAP1 slot with AAP2 or IOP.** Custom HBA firmware occupies `aap1.mem` while the other two FFR slots hold tiny sleep stubs. Because the unpack buffer is chosen by core index rather than flash slot, entry 0 can be swapped verbatim (24 bytes) with entry 1 or entry 2 `[inferred]`. Each slot keeps its own trailer and CRC-32/BZIP2.
+
+| Slot for `aap1.mem` | Swap | Max Container | `N` (limit `0xd0000`) | Status |
+|---|---|---|---|---|
+| `0x290000..0x29ffff` (64 KiB) | none | `0xfdef` (`65,007 B`) | `0xfdf0` | `[verified]` on P212 |
+| `0x200000..0x23ffff` (256 KiB) | `0 <-> 1` (`aap2.mem`) | `0x3fdef` (`261,615 B`) | `0x3fdf0` | `[verified]` on P410i (Bank 2) and P212 |
+| `0x010100..0x0affff` (639 KiB) | `0 <-> 2` (`firmware.stp`) | `0x9fcef` (`654,575 B`) | `0x9fcf0` | `[static]` (live boot pending) |
+
+`pm8011-fwtool build-hba-image --aap1-slot <auto|keep|wide|max>` manages this automatically: `auto` (default) uses the smallest fitting slot (`64 KiB -> 256 KiB -> 639 KiB`), `wide` targets the 256 KiB slot, `max` targets the 639 KiB slot, and `keep` leaves `boot_cfg` untouched. Rebuilding on top of an already-swapped base image never shrinks the slot.
+
+**Expanding the AAP1 unpack buffer.** Both unpack buffers share the same base address `0x804a0000`, and ILA reads the ELF loader's reserved range (§3.6) from the same table. Raising `boot_cfg + 0x1004` to match `boot_cfg + 0x100c` expands the unpacked AAP1 ELF ceiling from `0x50000` (320 KiB) to `0x160000` (1.375 MiB) `[inferred]`. `build-hba-image` performs this expansion automatically whenever the ELF exceeds the current buffer size (unless `--aap1-slot keep` is passed), reserving `0x004a0000..0x005fffff` for decompression. Live boot of the expanded `0x160000` buffer is not yet hardware-verified `[inferred]`.
+
+**Per-bank `boot_cfg` on fallback `[static]`.** In `0xbfc01fa8..0xbfc0203c`, ILA updates `[0x9fc1d03c]` unconditionally via `0xbfc0d02c(0, $s4)` when switching from bank 2 (`0xb8680000`) back to bank 1 (`0xb8280000`), so swapping slots in bank 2 never breaks automatic fallback to an untouched stock bank 1.
 
 Because the index comes from `[0x9fc1d0b4]` (core 2's own slot index), all three calls on core 2 appear to read entry 0 despite printing different sub-image names `[inferred]`, meaning only the AAP1 slot gets the 32-bit check while IOP and AAP2 are covered only by the 8-bit sum. Custom firmware tooling should not rely on this quirk and should write a valid CRC into every modified slot.
 
@@ -281,8 +306,10 @@ Validation is at `0xbfc0303c..0xbfc035f8`, field reading at `0xbfc029f8..0xbfc02
 An ELF is accepted only if:
 
 - It is ELF32 little-endian, `ET_EXEC`, `EM_MIPS`; `e_flags` is not checked.
-- `p_align` is `< 3` or a power of two.
-- `p_vaddr % p_align == 0` (`0xbfc032f8`), otherwise error `0xaa000015`. (An ELF with a segment at `0x80181000` and `lld`'s default 64 KiB page alignment is rejected by this check.)
+- `p_align` is `< 3` (alignment check skipped) or (`0xbfc032dc..0xbfc03334`):
+  - `p_align` is a power of two (otherwise error `0xaa000015`); and
+  - `(p_vaddr & (p_align - 1)) == (p_offset & (p_align - 1))` (otherwise error `0xaa000016`).
+  `pm8011-hba` links as a single `PT_LOAD` segment (`p_vaddr = 0x80180000`, `p_offset = 0x80`, `p_align = 64`), satisfying both checks. `pm8011-fwtool check-elf` enforces the exact same rule.
 - No segment overlaps memory reserved by ILA (`0xbfc03408`), **only when `p_filesz != 0`**: when `p_filesz == 0`, the reserved-range check is skipped (`0xbfc03424: beqz $a2, 0xbfc03540`), as are copying and zero-filling (`0xbfc03358: beqzl $a2, 0xbfc03384`). This explains the 11th segment in stock `firmware.stp` at `0x804a0000` (`p_filesz = 0`, `p_memsz = 0x1ef800`).
 
 | Core | Reserved ranges |
@@ -290,13 +317,13 @@ An ELF is accepted only if:
 | AAP1 | `0x1c400000..0x1c42ffff`, `0x004a0000..0x004effff` |
 | AAP2, IOP | `0x1fc00000..0x1fc2ffff`, `0x004a0000..0x005fffff` |
 
-`0x004a0000` is the decompression buffer, limiting the unpacked ELF to `0x50000` bytes for AAP1 and `0x160000` bytes for AAP2 and IOP `[inferred]`.
+`0x004a0000` is the decompression buffer, limiting the unpacked ELF to `0x50000` bytes for AAP1 and `0x160000` bytes for AAP2 and IOP `[inferred]`. Both values come from `boot_cfg` (§3.2) `[static]`: with an expanded AAP1 unpack buffer, AAP1 shares the `0x160000` ceiling and reserved range `[inferred]`.
 
-Each `PT_LOAD` segment with `p_filesz != 0` is copied to `p_vaddr` (`p_filesz` bytes), with the remainder up to `p_memsz` zero-filled. Confirmed on live P212 hardware that stock ILA `02.31` accepts and boots the custom `pm8011-hba` ELF in the `aap1.mem` slot from both flash banks `[verified]`.
+Each `PT_LOAD` segment with `p_filesz != 0` is copied to `p_vaddr` (`p_filesz` bytes), with the remainder up to `p_memsz` zero-filled. Confirmed on live P212 and P410i hardware that stock ILA `02.31` accepts and boots the custom `pm8011-hba` ELF (both in the default 64 KiB slot and swapped into the 256 KiB slot) `[verified]`.
 
 In FFR mode (`mailbox[0] == 0`, `0xbfc01730`), core 2 loads `aap1.mem`, core 4 loads `aap2.mem`, and core 0 loads `firmware.stp`. Core 2 loads its own ELF, releases cores 4 and 0 (`0xbfc01250`), disables interrupts, and executes `jalr` to its entry point. Therefore, a custom image replacing `aap1.mem` must also provide stub/custom ELFs in the other two slots, or the stock IOP and AAP2 images will start alongside it.
 
-These checks are mirrored in `pm8011-fwtool check-elf` and `build-hba-image`.
+These checks are mirrored in `pm8011-fwtool check-elf` and `build-hba-image`. If an AAP1 ELF exceeds `0x50000` bytes, `check-elf` validates it against the `0x160000` expanded buffer and warns that `boot_cfg` expansion will be required.
 
 ### 3.7. Flash Access via BMIC: `0xF6` and `0xF7`
 

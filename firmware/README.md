@@ -8,7 +8,7 @@ Bare-metal `no_std` Rust firmware for the MIPS32r2 little-endian AAP1 core (core
 | --- | --- |
 | `crates/pm8011-pac/` | Typed MMIO peripheral register blocks derived from [`re/registers/`](../re/README.md) |
 | `crates/pm8011-boot/` | Startup assembly, exceptions, caches, UART (`57600 8N1`), timers, read-only TWI/SEEPROM/SPD, DDR2 init, and board profiles |
-| `crates/pm8011-hba/` | Full HBA firmware: [protocol `v1.3`](../docs/protocol.md), PCIe/BDMA/GSM, MSI-X, wide-port & SAS expander stack, autonomous Flash WCS, BAR0 log ring, and universal NOR CFI flash driver |
+| `crates/pm8011-hba/` | Full HBA firmware: [protocol `v1.3`](../docs/protocol.md), PCIe/BDMA/GSM, MSI-X, 6 Gbit/s DFE adaptation (`CAP_DFE`), staggered SAS `NOTIFY (ENABLE SPINUP)`, wide-port & SAS expander stack, autonomous Flash WCS, BAR0 log ring, and universal NOR CFI flash driver |
 | `linker/` | Linker scripts for NOR flash (`ila-boot`) and DDR2 (`ila-payload` / `pm8011-hba`) |
 | `targets/` | Reference target specification (`mipsel-unknown-none` is built into rustc) |
 
@@ -32,4 +32,4 @@ make firmware-hba    # builds firmware/out/pm8011-hba.elf and pm8011-hba.strippe
 make firmware        # builds pm8011-hba, pm8011-boot.bin, and pm8011-payload.elf
 ```
 
-Release builds pass `-Zunstable-options -Cpanic=immediate-abort` so the compressed `aap1.mem` image fits well inside stock ILA's `65,007 B` slot. For memory maps and design details, see [`docs/architecture.md`](../docs/architecture.md).
+Release builds pass `-Zunstable-options -Cpanic=immediate-abort` with `--icf=all` and a single 64-byte-aligned `PT_LOAD` segment (`125,952 B` stripped ELF / `74,101 B` `CPQ_LZH`). `pm8011-fwtool build-hba-image --aap1-slot auto` automatically places containers larger than `65,007 B` into the `256 KiB` (`261,615 B`) or `639 KiB` (`654,575 B`) flash slot. For memory maps and design details, see [`docs/architecture.md`](../docs/architecture.md).

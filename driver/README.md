@@ -37,7 +37,7 @@ Supports Linux kernels **6.1–7.0+** (verified on Linux `6.12` and Proxmox VE `
 | `board`, `fw_version`, `asic_rev` | Board model + subsystem ID, firmware version, PM8011 silicon rev |
 | `state`, `heartbeat`, `last_error`, `capabilities` | Live firmware state (`BAR0+0xB0`), liveness counter, error code, capability mask |
 | `fw_dma_mask_bits`, `missed_irqs`, `aen_events` | Active DMA mask (`40` = `< 1 TiB` or `32`), polled completions (expect `0`), AEN count |
-| `phy_info`, `target_info` | All 8 PHYs (link speed, wide port, error counters) and up to 248 active direct/expander targets |
+| `phy_info`, `target_info` | All 8 PHYs (link speed, wide port, 6G DFE state/CTLE/PI/taps, error counters) and up to 248 active direct/expander targets |
 | `fw_log`, `fw_log_flags` | Firmware GSM log ring output and flags (`1` panic, `2` exception, `4` wrapped) |
 | `echo_test` | Write transfer size in bytes (e.g., `echo 65536 > echo_test`) to run CRC-checked `ECHO_DMA` |
 | `rescan_phys` | Write `1` to rescan drives and clear per-target probe retry counters |
@@ -80,6 +80,6 @@ sudo pm8011-vfio <iommu-group> 0000:01:00.0 <command> --allow-bus-reset
 | `flash-info`, `flash-read <off> <len> <file>` | `drv`, VFIO | Query JEDEC/bank state or dump NOR flash range |
 | `flash-update-inactive <image> [--allow-embedded]` | `drv`, VFIO | Validate, write inactive bank, verify, and switch selector |
 | `flash-switch-bank <1\|2> [--allow-embedded]` | `drv`, VFIO | Switch next-boot flash bank |
-| `emergency-switch-bank <1\|2>` | `drv`, `bar0`, VFIO | Switch bank via BAR0 registers only (no DMA required) |
+| `emergency-switch-bank <1\|2> [--allow-embedded]` | `drv`, `bar0`, VFIO | Switch bank via BAR0 registers only (no DMA required) |
 
 All flash write/switch commands refuse soldered boards (`P410i`, `P711m`, `P712m`) unless `--allow-embedded` is passed.

@@ -29,7 +29,7 @@ Every Rust crate in this repository builds with **zero `crates.io` dependencies*
 | `make tools` | Builds host CLIs: `tools/rust/target/release/pm8011-fwtool` and `driver/vfio/target/release/pm8011-vfio` |
 | `make firmware` | Builds all three MIPS32r2 binaries into `firmware/out/` (`pm8011-hba`, `pm8011-boot`, `pm8011-payload`) |
 | `make firmware-hba` | Builds `firmware/out/pm8011-hba.elf` (debug) and `pm8011-hba.stripped.elf` (for `build-hba-image`) |
-| `make option-rom` | Builds Legacy BIOS + UEFI x64 drivers and combined `dist/pm8011-option-rom.bin` (`48,128 B`) |
+| `make option-rom` | Builds Legacy BIOS + UEFI x64 drivers and combined `dist/pm8011-option-rom.bin` (`52,736 B`) |
 | `make driver` | Compiles `driver/linux/pm8011_hba.ko` (pass `WERROR=1` for `-Werror`) |
 | `make dkms` | Builds `dist/pm8011-hba-dkms_<ver>_all.deb` and `.tar.gz` |
 | `make release VERSION=0.3.0` | Builds a full release bundle + `SHA256SUMS` in `dist/release-0.3.0/` |

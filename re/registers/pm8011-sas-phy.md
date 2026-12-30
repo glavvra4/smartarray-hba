@@ -292,11 +292,11 @@ DFE sampler: `+0x54` and `+0x58[10:0]` sample count, `+0x58[31]` start, `+0x5c/+
 | `… + 0x144` | DFE result read | `0x9c85ea00..10` |
 | `… + 0x150` | `bits[1:0]` = DFE start/stop | `0x9c85d96c`, `f48c..a4`, `f564..7c`, `f7e8..fc` |
 | `… + 0x180` | Bit 4 = SERDES status | `0x803434dc`, `0x80346548`, `0x80346f30` |
-| `0xbf820908` | `\|= 0xc00` | `0x9c85ee44`, `f0f0`, `f4ac`, `f8a0` |
+| `0xbf820908` | `\|= 0xc00` during DFE adaptation; bit 10 cleared while measuring phase via local TX (shared across all PHYs, §5.13) | `0x9c85ee44`, `f0f0`, `f4ac`, `f8a0` |
 | `0xbf821004` | `← 0x000c8000`: IOST base (`SPC 0x640000 >> 3`) | `0x80341dbc` |
 | `0xbf821008` | `← ITCT_base >> 3` | `0x80341dac` |
 | `0xbf821010 + phy*4` | `← 1 << port`: bind PHY to port | `0x80341dd0..e24`, `410c`, `4168`, `4bec`, `9078`, `9294` |
-| `0xbf821034` | `← 1 << (phy + 8)`, poll until clear | `0x803444f4`, `44fc`, `aba4` |
+| `0xbf821034` | `← 1 << (phy + 8)`, poll until clear: PHY transport reset (clears sequencer in-flight state `[inferred]`, §7.7) | `0x803444f4`, `44fc`, `aba4` |
 | `0xbf821040` | `← 0x000d5140`: `SPC 0x6a8a00 >> 3`, ring `0x14` `[inferred]` | `0x80341d90` |
 | `0xbf821048` | `← 0x10000 \| iost`, poll bit 16 clear: invalidate IOST cache | `0x9c85bf4c` |
 
@@ -304,14 +304,14 @@ DFE sampler: `+0x54` and `+0x58[10:0]` sample count, `+0x58[31]` start, `+0x5c/+
 
 | Offset | Function | VMA |
 |---|---|---|
-| `+0x0014`, `+0x0034`, `+0x0054..0x0060` | DFE sampler, eye capture | IOP `0xe00ae38c`; AAP2 `0x9c85e7ec..ed10` |
+| `+0x0014..+0x0068` | DFE taps, calibration, eye sampler (§5.13) | IOP `0xe00ae38c`; AAP2 `0x9c85e7ec..ed10` |
 | `+0x1000` | Bit 9 = hold/restart PHY; `[14:12]` = enabled rates G1/G2/G3; bit 7 | `0x80341d20`, `3234..58`, `383c..4c`, `5c94`, `5eb4..c4`, `7408..10`; diag `0x9c86d734`, `d798` |
 | `+0x1004` | `\|= 0x01000008`; overridable via param `0x1301` | `0x80341d30`, `0x80352e74`, `0x9c851804`, `186c`, `0x9c86d740`, `d7a8` |
 | `+0x1010` | `[2:0]` = link rate (`1`, `2`, `4`); bit 7 = SAS link `[inferred]` | `0x803470dc`, `0x803473f0` |
 | `+0x1014` | `[31:16]` = timer (`0x12c` or `0x14`) | `0x80346fa0..fe0`, `0x9c851fb0`, `2070` |
-| `+0x101c` | `\|= 0x100` | `0x9c85f844..4c` |
+| `+0x101c` | `\|= 0x100` — link layer operating with DFE `[inferred]` | `0x9c85f844..4c` |
 | `+0x1020` | Event mask for `+0x1024` | `0x80345d74`, `621c..28`, `6dc4..cc`, `0x9c85f4d0`, `f554`, `f734`, `f92c` |
-| `+0x1024` | Events (W1C): bit 2 hot-plug timeout, 3 link down, 9 & 30 DFE, 10 signal/OOB, 31 `[unverified]` | `0x8034642c`, `6470`, `52c8`, `6200`, `0x9c851c54`, `eb10`, `f4cc`, `f550`, `f758`, `f8f8` |
+| `+0x1024` | Events (W1C): bit 2 hot-plug timeout, 3 link down, 9 OOB & 30 speed-negotiation step (DFE, §5.13), 10 signal, 31 loss of dword sync `[inferred]` | `0x8034642c`, `6470`, `52c8`, `6200`, `0x9c851c54`, `eb10`, `f4cc`, `f550`, `f758`, `f8f8` |
 | `+0x1028` | Bit 3 = link ready | `0x80346024`, `0x80346dd8` |
 | `+0x1030` | Error counter latch/clear | `0x9c85199c..9c0`, `1a58` |
 | `+0x1034..0x1048` | Six error counters (§5.4) | `0x9c851adc`, `b1c`, `b5c`, `b9c`, `bdc`, `c1c` |
@@ -489,7 +489,7 @@ PHY control `0x80343060`, opcode in `req+0x1a` `[static]` (codes 1, 2, 3 match S
 | 2 | Hard Reset (`0x8034735c`) | SAS (`P+0x1010` bit 7): `P+0x2004 \|= 0x401`, `\|= 0x100`, wait link down, restart PHY |
 | 2 | Hard Reset (SATA) | Toggle bit 9 with bit 7 set (fresh OOB = COMRESET `[inferred]`) |
 | 3 | Disable | Stop PHY |
-| `0x10` | `P+0x2000` bit 26 (`0x80346050`) | Likely `NOTIFY(ENABLE SPINUP)` `[inferred]` |
+| `0x10` | `P+0x2000` bit 26 (`0x80346050`) | `NOTIFY (ENABLE SPINUP)` `[static]` (`pem_ssu.c` `0x80339638..0x80339b48`, `0x80337cf4`, `0x803433cc`, `0x80346050`); `[verified]` on live P410i with 4 direct-attach 6G SAS drives (spins up drives out of `02/04/11`, staggered up to 2 PHYs per 2 s) |
 | `0x11` | Change SAS address | Update `P+0x3008/0x300c` (`0x80345f84`) |
 | `0x12` | Enable | Start PHY (§5.8) |
 
@@ -566,6 +566,49 @@ P212 flash contains keys `1, 2, 6, 7, 0xf0`. SEEPROM records (applied after flas
 | `0x2817dc` | 7 | 8, `0x100` | `0xbf81413c ← 10001211`, `0xbf81405c ← 32b03fbc` |
 | `0x2817f4` | `0xf0` | 1 | `0xbf8000c0 ← 00006e81`, `0xbf8000cc ← 0000ee81` |
 | `0x28180c` | — | — | End sentinel |
+
+### 5.13. 6 Gbit/s Receiver DFE Adaptation (`dfe_fw_assist.c`)
+
+Disassembled from stock HPE `6.64` `aap2.mem` (`0x9c85cc58..0x9c85f92c`) `[static]` and hardware-verified on live P410i with 4 direct-attach 6.0 Gbit/s SAS drives (zero PHY errors) `[verified]`. `P = 0xbf830000 + phy*0x4000`, `A = 0xbf820100 + phy*0x100`.
+
+| Register | Purpose |
+|---|---|
+| `P+0x0014` | DFE tap access: bit 14 busy, bit 13 read, bits `[12:8]` tap index, `[5:0]` value |
+| `P+0x0018`, `P+0x001c` | Calibration clears `0x80808080` and `0xffff8080` `[unverified]` |
+| `P+0x0034` | `[3:0]` loop gain (`5` during adaptation) |
+| `P+0x004c` | Calibration control: `[27:24] = 3`, start bit 31, ready bit 30 |
+| `P+0x0050` | Mode; calibration writes `0x40` to `[15:0]` |
+| `P+0x0064`, `P+0x0068` | Slicer pair samples: start/busy bit 31, data `[19:0]` |
+| `P+0x1000` bit 25 | Reset polarity inversion during phase measurement |
+| `P+0x1004` bit 27, `P+0x1024` bit 1 | Eye-error enable and event |
+| `P+0x1050` bit 20 | Disconnect receiver from line during calibration |
+| `A+0x40` | Bit 16 phase capture, bit 15 step direction, bit 14 step strobe, `[11:8]` phase offset (bit 8 sign, `[11:9]` magnitude) |
+| `A+0x44` | Receiver phase: `[2:0]` quadrant, `[6:3]` interpolator code |
+| `A+0x50[1:0]` | Loop freeze / start |
+| `A+0x80` bit 4 | Signal present on line |
+| `0xbf820908` bit 10 | Measure phase via local TX |
+
+**Stock `aap2.mem` routines `[static]`:**
+
+| Address | Function |
+|---|---|
+| `0x9c85d108..d2a4` | Read and decode DFE taps (`dlev`, `h1..h5`) |
+| `0x9c85cc58..cd88` | Save and restore PHY fields (`A+0x10 & 0x7ff`, `A+0x14 & 0x100017e0`, `A+0x38 & 0xf080`, `A+0x40 & 0x0f00`, `P+0x34 & 0xf`) |
+| `0x9c85cdf4..ce78` | Write phase offset |
+| `0x9c85db34..e9f4` | Calibrate slicers |
+| `0x9c85e9f8..eac8` | Read 32-position circular phase (`quad = raw & 7`, `code = (raw >> 3) & 0xf`; `quad` 0/3 → `15 - code`, `quad` 1/2 → `16 + code`) |
+| `0x9c85ead0..ee0c` | Measure phase center and eye edges |
+| `0x9c85ee10..f1b0` | Measure phase via local TX |
+| `0x9c85f218` | Timer-driven DFE state machine step (MBIC Timer 2 tick ≈ `202–207 µs` on live P410i `[verified]`) |
+| `0x9c85f42c`, `f4ec`, `f700` | PHY event handlers (mask/clear `0x40000600`) |
+| `0x9c8720f0` | `dlev` correction table |
+
+**Speed-negotiation trigger (`P+0x1024` bits 9 and 30):**
+- Bit 9 (OOB) is handled once, then masked.
+- Bit 30 (speed negotiation step) inspects `common = ((P+0x1074 & P+0x1078) >> 8) & 0xff`:
+  - `0x20` or `0x10` (6 Gbit/s): sets `P+0x107c[17:0] ← 0xa4cc` and launches DFE adaptation.
+  - `0x08`/`0x04` (3 Gbit/s) or `0x02`/`0x01` (1.5 Gbit/s): leaves the window at `0x2933`.
+- **CTLE gain sweep:** values `0x0a`, `0x13`, `0x1d`, `0x26`, `0x25` (6 Gbit/s starts at `0x1d`). A tap is saturated when `dlev == 31`, `|h1| >= 31`, `|h2| >= 15`, or `|h3|/|h4|/|h5| >= 7`.
 
 ## 6. I/O Submission: IOP Side
 
@@ -793,6 +836,8 @@ Protocol codes (`req+0x2c`):
 
 16-byte IMQ entry `[static]`: `+0x00` opcode `[4:1]` & PHY `[10:8]`; `+0x04` ITCT; `+0x06` IOST + gen; `+0x08` status (bit 31 = received frame attached); `+0x0c` frame header offset (ring `0x7e`). Frame header: `+0x00[15:0]` length, `+0x04` bit 30 = payload buffer present, `[22:0]` buffer offset (ring `0x7f`). Return both slots after handling.
 
+**SATA FIS stitching `[static]`:** For SATA FISes (`D2H`, `SDB`, etc.), the first 4 bytes reside in `hdr+0x2c` and the remaining bytes in the ring `0x7f` buffer (same split as SMP replies, `0x80348334..0x80348468`). IDENTIFY frames reside in the header starting at `+0x10`; SSP responses reside wholly in the ring `0x7f` buffer.
+
 | Opcode | Handler | Meaning |
 |---|---|---|
 | 0 | `0x80349458` | Command completion or received frame |
@@ -813,7 +858,49 @@ Protocol codes (`req+0x2c`):
 | Bit `8` | Error D2H or SDB (`0xA1`) FIS | `0x80348dd8` | `0x4c0024` (code `0x64` + full FIS) |
 | Other | Unknown | `0x803479dc` | `0x4c0025` |
 
-**NCQ error (`0x80348b9c`):** sets device NCQ-error flag, locates PHY via `P+0x30d8`, releases connection by writing `1` to `P+0x303c`, and sends FIS up so SATL issues `READ LOG EXT` (`0x2F`) `[inferred]`.
+**Opcode 0 status priority (`0x80349458..0x803496d8`) `[static]`:** checked strictly in order; first match wins:
+
+1. `0x200` or `1` — success;
+2. bit 17 — SSP response or TMF reply (error if no frame attached);
+3. bits `4:1` with frame — SSP response or TMF reply;
+4. bit 8 — ATA error (D2H or SDB `0xA1` FIS);
+5. bits `5, 6, 7` — success (for SATA, bit 6 is delivery error `0x51`; on an expander port with bit 6, wait for connections to drain via `P+0x2000` bit 11, `P+0x2008[26:24]` not in `{3, 4, 7}`, and `P+0x30c4[3:0] == 0`, then clear bit 11);
+6. otherwise — do not complete the command; return frame slots only.
+
+**Deferred-error events `[static]`:** Some error opcodes are followed by a final command completion from the sequencer; the IOST must not be freed until that final completion arrives:
+
+| Opcode | Status | Action |
+|---|---|---|
+| 1 | `0x22` (no frame) | Success |
+| 1 | `0x24`, `0x25` | Ignore |
+| 1 | `0x21` | Complete only if non-SATA |
+| 1 | `0x1224`, `0x1322`, `0x1622` | Record deferred error; wait for completion |
+| 2 | `0x25`, `0x3034` | ATA error |
+| 2 | any other with entry word 0 bit 11 set | Record deferred error; wait for completion |
+| 5 | `0x55` | Complete only if SATA |
+| 5 | `0x1352`, `0x1554` | Record deferred error; wait for completion |
+| 1, 2, 5 | all others | Complete command with error |
+
+**Opcode 3 (`0x8034aacc..0x8034af80`) `[static]`:** two exact matches first, then bit checks strictly in priority order ("error" completes the command, or records a deferred error if bit 21 is also set):
+
+| Status / Bit | Meaning |
+|---|---|
+| `0x80010040` | SMP response |
+| `0x80000040` | Unsolicited frame: IDENTIFY, initial D2H FIS, async SDB |
+| Bit 26 | Sequencer dropped PHY commands → transport reset (`0xbf821034`) |
+| Bit 1 | Record deferred error; wait for completion |
+| Bit 5 | Ignore |
+| Bit 9 | Error |
+| Bit 11 | Error during NCQ recovery → clear device NCQ-error flag, handle as error |
+| Bit 10 | Error |
+| Bit 13 | Recovery aborted → clear NCQ-error flag, transport reset (`0xbf821034`) |
+| Bit 14 | Ignore |
+| Bit 15 | Error |
+| Bits 17..19, 22..25 | Ignore |
+| Bit 27 | Async SDB (with bit 21 and non-SDB frame → ATA error) |
+| Bit 21 | ATA error (dropped if no frame and no command, `0x8034af3c`) |
+
+**NCQ error (`0x80348b9c`):** sets device NCQ-error flag, locates the PHY carrying the connection (on a wide port, any lane where `P+0x30d8[15:0]` equals the ITCT tag and `P+0x303c` bit 1 is set), releases the connection by writing `1` to `P+0x303c`, and sends the FIS up so SATL issues `READ LOG EXT` (`0x2F`) `[inferred]`.
 
 Hardware status → delivery code (`msg+0x39`, §6.5, all hex) `[static]`:
 

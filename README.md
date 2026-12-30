@@ -12,8 +12,8 @@ All cards share PCI device ID `103c:323a`; per-board differences live in board p
 
 | Controller | PCI Subsystem ID | Form Factor | Status |
 | --- | --- | --- | --- |
-| **Smart Array P212** | `103c:3241` | PCIe x8 low-profile | **Verified live (`v0.3.0`, full Proxmox VE boot & expander)** |
-| **Smart Array P410i** | `103c:3245` | Embedded on system board | Code ready; live bring-up pending |
+| **Smart Array P212** | `103c:3241` | PCIe x8 low-profile | **Verified live (`v0.3.0`, full Proxmox VE boot & 3G SAS expander)** |
+| **Smart Array P410i** | `103c:3245` | Embedded on system board | **Verified live (`v0.3.0`, full Proxmox VE boot & 4× 6.0 Gbit/s SAS with DFE)** |
 | **Smart Array P410** | `103c:3243` | PCIe x8 | Profile defined; untested on hardware |
 | **Smart Array P411** | `103c:3247` | PCIe x8 (external) | Profile defined; untested on hardware |
 | **Smart Array P812** | `103c:3249` | PCIe x8 (internal + external) | Expander code ready; live bring-up pending |
@@ -22,14 +22,16 @@ All cards share PCI device ID `103c:323a`; per-board differences live in board p
 ## Current Status (`v0.3.0`)
 
 **What works today:**
-- **Dual-bank P212 boot & in-OS flashing:** Boots from both Bank 1 and Bank 2 under stock ILA `02.31`, with autonomous Flash WCS loading, in-OS NOR flashing, and emergency bank switching.
-- **SAS expander & full OS boot:** Live-verified on an **HP ProLiant DL180 G6** with a 12-LFF 3G SAS expander backplane (`x4` wide port, up to 248 targets): Legacy BIOS Option ROM (`48,128 B` combined Legacy+UEFI x64, `[BOOT]` MBR sorting, SAS PCI class `01:07:00`) boots **Proxmox VE** end-to-end from expander-attached SAS drives into `pm8011_hba.ko`, acting as a drop-in replacement for standard HBA cards.
-- **Linux DKMS driver (`pm8011_hba.ko`):** Native SCSI host + SATL (S.M.A.R.T., TRIM/UNMAP, NCQ qd 32, SES enclosures) verified on Linux 6.12 & **Proxmox VE 7.0 (`7.0.14-30-pve`)** with live >4 GiB 40-bit DMA (`0x6_439a_c000`) and `softdep hpsa` coexistence.
+- **Dual-bank P212 & embedded P410i boot + in-OS flashing:** Boots under stock ILA `02.31` (both Bank 1 and Bank 2 on P212; Bank 2 with untouched stock HPE `6.64` in Bank 1 on embedded P410i) with autonomous Flash WCS loading, automatic 3-stage flash slot scaling (`64 -> 256 -> 639 KiB` via `--aap1-slot auto`), in-OS NOR flashing, and DMA-less emergency bank switching.
+- **Full 6.0 Gbit/s DFE & staggered SAS spin-up:** Pure-integer hardware receiver DFE adaptation (`CAP_DFE`, sub-ms MBIC Timer 2 pacing, 3-strike 6G→3G fallback) and staggered direct-attach SAS `NOTIFY (ENABLE SPINUP)` (`P+0x2000` bit 26, matching stock `pem_ssu.c`). Live-verified on an **HP ProLiant DL360 G6** (embedded **P410i**, 4× direct-attach **6.0 Gbit/s SAS** drives, zero PHY errors) booting **Proxmox VE 7.0 (`7.0.14-30-pve`)** on ZFS end-to-end.
+- **SAS expander & full OS boot:** Live-verified on an **HP ProLiant DL180 G6** with a 12-LFF 3G SAS expander backplane (`x4` wide port, up to 248 targets): boots **Proxmox VE** end-to-end from expander-attached SAS/SATA drives into `pm8011_hba.ko`.
+- **Hardened Pre-OS Option ROM (`52,736 B` combined Legacy + UEFI x64):** Legacy BIOS uses **DDIM Runtime Shrink** (`18.5 KiB` POST → **`11.5 KiB` runtime** in shadow RAM), crystal PIT Channel 0 timing, EDD 3.0, 45 s SAS spin-up wait, `[BOOT]` MBR sorting, SAS PCI class `01:07:00`, and safe `INT 13h AH=00h`/`0Dh` controller recovery with `itct_handle` rematching.
+- **Hardened Linux DKMS driver (`pm8011_hba.ko`):** Native SCSI host + SATL (S.M.A.R.T., TRIM/UNMAP, NCQ qd 32, SES enclosures), live DFE telemetry in `phy_info`, hardened TMF/EH/AEN/handoff paths, live >4 GiB 40-bit DMA, and `softdep hpsa` coexistence on Linux 6.12 & **Proxmox VE 7.0**.
 
 **Work in progress:**
-- UEFI x64 OS boot verification and multi-hour disk data-integrity soak tests (`verify-disk.sh`).
-- Live bring-up on soldered **P410i** and onboard-expander **P812** hardware.
-- 6 Gbit/s DFE receiver adaptation.
+- UEFI x64 OS boot verification and multi-hour disk data-integrity soak tests (`verify-disk.sh`) plus fault-injection stress runs.
+- Live bring-up on onboard-expander **P812** and other PM8011 boards (P410, P411, P711m, P712m), plus 6G SATA / 6G expander DFE testing.
+- Hardware verification of the 639 KiB (`--aap1-slot max`) flash slot, expanded `1.375 MiB` unpack buffer, and live `INT 13h AH=00h`/`0Dh` fault recovery.
 
 > **Note:** Active development — do not use on production storage or irreplaceable data yet.
 

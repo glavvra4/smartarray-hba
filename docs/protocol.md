@@ -16,11 +16,11 @@ Wire protocol between the host OS driver and the open-source `pm8011-hba` firmwa
 
 **What's new in `1.2`:** `ASYNC_EVENT` command (§7.15) and `LOG_FLAG_WRAPPED` in the log ring header (§3.5). Firmware also rejects overlapping rings or descriptor arrays (§3.3) and continues to reject NCQ commands whose FIS tag does not match `ncq_tag` (§7.6).
 
-**What's new in `1.3`:** `CAP_EXPANDER` capability (bit 12), wide ports (`port_id` / `port_phy_mask` in `PhyInfoEntry` at offsets `0x34..0x35`), built-in asynchronous SMP expander discovery (including cascaded expanders and hot updates via `EVENT_BROADCAST`), `TARGET_LIST` (`0x0012`, §7.16) and `TARGET_RESET` (`0x0013`, §7.17 — targeted reset of a single device via `SMP PHY CONTROL` without resetting the expander uplink PHY; after `OK` the previous `itct_handle` of an expander-attached disk is invalidated and the host waits for its fresh entry in `TARGET_LIST`), and the corrected hardware `SMP_EXEC` wire format (request and response excluding the 4-byte hardware CRC, inline up to 52 B + indirect DDR up to 1028 B).
+**What's new in `1.3`:** `CAP_EXPANDER` capability (bit 12), `CAP_DFE` capability (bit 13, 6 Gbit/s receiver DFE adaptation with telemetry in `PhyInfoEntry` offsets `0x36..0x3b` and `PHY_FLAG_DFE_ACTIVE`/`PHY_FLAG_DFE_FAILED` flags), wide ports (`port_id` / `port_phy_mask` in `PhyInfoEntry` at offsets `0x34..0x35`), built-in asynchronous SMP expander discovery (including cascaded expanders and hot updates via `EVENT_BROADCAST`), `TARGET_LIST` (`0x0012`, §7.16) and `TARGET_RESET` (`0x0013`, §7.17 — targeted reset of a single device via `SMP PHY CONTROL` without resetting the expander uplink PHY; after `OK` the previous `itct_handle` of an expander-attached disk is invalidated and the host waits for its fresh entry in `TARGET_LIST`), and the corrected hardware `SMP_EXEC` wire format (request and response excluding the 4-byte hardware CRC, inline up to 52 B + indirect DDR up to 1028 B). Firmware also rejects combinations that cannot execute correctly: `RETURN_D2H_ALWAYS` or non-zero `fis[12][2:0]` on NCQ commands (§7.6), `resp_len > 1028` (§7.9), and non-zero `reserved5` in `CfgTable`.
 
 `1.0`, `1.1`, and `1.2` hosts work unmodified with `1.3` firmware.
 
-**Implementation status:** All protocol `1.3` commands are implemented in `pm8011-hba 0.3.0`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. On live P212 hardware (Linux 6.12 and **Proxmox VE 7.0 `7.0.14-30-pve`** on an **HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane**), handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`), live >4 GiB 40-bit DMA (`sq0=0x00000006439ac000`, `< 1 TiB`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS` and autonomous Flash WCS (`PM8011WC`), Bank 1 & Bank 2 `ExpROM` switching (`48,128 B` combined Legacy+UEFI x64 Option ROM), `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm after `controller_reset`), wide-port `x4` SMP expander discovery (`TARGET_LIST`: 3 SAS drives, 2 SATA drives with NCQ qd 32, SES enclosure `HP DL18xG6BP`, native `smartctl`), end-to-end Legacy BIOS boot into Proxmox VE + ZFS (`softdep hpsa` coexistence), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK` have been verified; UEFI x64 OS boot and multi-hour `fio --verify` soak testing remain ongoing (see §11).
+**Implementation status:** All protocol `1.3` commands (including `CAP_DFE`) are implemented in `pm8011-hba 0.3.0`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. Verified on live **P212** (`103c:3241`, HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane) and **embedded P410i** (`103c:3245`, HP ProLiant DL360 G6, 4× direct-attach **6.0 Gbit/s** SAS drives) under Linux 6.12 and **Proxmox VE 7.0 (`7.0.14-30-pve`)**: handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`), live >4 GiB 40-bit DMA (`< 1 TiB`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS` and autonomous Flash WCS (`PM8011WC`), Bank 1 & Bank 2 `ExpROM` switching (`52,736 B` combined Legacy+UEFI x64 Option ROM with DDIM Runtime Shrink to `11.5 KiB` shadow RAM), `PHY_INFO` (including live 6G DFE telemetry with zero PHY errors), `PHY_CONTROL`, staggered direct-attach SAS `NOTIFY (ENABLE SPINUP)`, `OP_ASYNC_EVENT` (`CAP_AEN`, automatic re-arm after `controller_reset`), wide-port `x4` SMP expander discovery (`TARGET_LIST`), end-to-end Legacy BIOS boot into Proxmox VE + ZFS (`softdep hpsa` coexistence), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK`; UEFI x64 OS boot and multi-hour `fio --verify` soak testing remain ongoing (see §11).
 
 This protocol is defined in three synchronized locations: this specification, the Rust crate [`driver/protocol/`](../driver/protocol/), and the C header [`driver/linux/pm8011_proto.h`](../driver/linux/pm8011_proto.h). Any wire-format change must update all three together.
 
@@ -95,6 +95,8 @@ BOOTING ──► READY ──DB_CFG_COMMIT──► RUNNING
               ▲  ◄──DB_SOFT_RESET──────┤
               └────DB_SOFT_RESET──── FAULT
 ```
+
+**BDMA transfer timeout:** Because SAS PHYs share the BDMA engine for disk transfers, firmware does not reset BDMA mid-flight on a timeout: it stops issuing new host transfers (completing affected commands with `DMA_ERROR`), and transitions to `FAULT` if a ring read or CQE write fails. `DB_SOFT_RESET` recovers cleanly by halting PHYs first and then resetting BDMA.
 
 Firmware may enter `FAULT` from any state. If it does not respond to `DB_SOFT_RESET`, only a PCIe bus reset or power cycle can recover it (the PM8011 has no PCIe FLR). `DB_EMERGENCY_SWITCH_BANK` remains usable in `FAULT` (without leaving `FAULT`).
 
@@ -181,6 +183,7 @@ On the MIPS side, queue #9 elements are 8 bytes wide, read via two 32-bit reads 
 | 10 | `CAP_EMERGENCY_BANK_SWITCH` | Supports `DB_EMERGENCY_SWITCH_BANK` (§3.6) |
 | 11 | `CAP_AEN` | Supports `ASYNC_EVENT`: asynchronous PHY event notifications (§7.15) |
 | 12 | `CAP_EXPANDER` | Supports wide ports, built-in SAS expander discovery, `TARGET_LIST`, and `TARGET_RESET` (§7.16–7.17) |
+| 13 | `CAP_DFE` | Supports 6 Gbit/s hardware receiver DFE adaptation and exposes `dfe_*` fields / flags in `PhyInfoEntry` (§7.4) |
 
 Even when `CAP_DMA_64BIT` is set, firmware rejects DMA ranges overlapping the controller's own internal address windows: `0x100_00000000`, `0x140_00000000`, and `0x180_00000000` (16 GiB each), plus the 64 KiB MSI window at `0x1c0_00000000`, as well as any range wrapping past 2⁶⁴. To guarantee host IOVAs stay strictly below those internal AXI/MSI windows, the Linux kernel driver configures `DMA_BIT_MASK(40)` (`< 1 TiB`, reported as `fw_dma_mask_bits = 40`).
 
@@ -437,7 +440,7 @@ Direction `FROM_DEVICE`, `data_len = 512`, direct buffer at `sgl_addr`. Returns 
 | `0x01` | `link_state` | `u8` | `0` = disabled, `1` = link down, `2` = link up |
 | `0x02` | `link_rate` | `u8` | `0` = unknown, `8` = 1.5 Gbit/s, `9` = 3 Gbit/s, `0x0a` = 6 Gbit/s (*SAS* §5.8) |
 | `0x03` | `protocol` | `u8` | `0` = none, `1` = SATA, `2` = SAS, `3` = expander |
-| `0x04` | `flags` | `u16` | Bit 0 `PRESENT`, bit 1 `ENABLED`, bit 2 `NCQ_CAPABLE` |
+| `0x04` | `flags` | `u16` | Bit 0 `PRESENT`, bit 1 `ENABLED`, bit 2 `NCQ_CAPABLE`, bit 3 `DFE_ACTIVE` (adaptation or 6G→3G fallback in progress), bit 4 `DFE_FAILED` (3 consecutive 6G attempts failed; fell back to 3G) |
 | `0x06` | `itct_handle` | `u16` | Controller device handle (`>= 8`); `0xffff` if no device |
 | `0x08` | `attached_sas_addr` | `u64` | Attached SAS address (`0` for SATA) |
 | `0x10` | `invalid_dword_count` | `u32` | Invalid Dword error counter (*SAS* §5.4) |
@@ -447,7 +450,15 @@ Direction `FROM_DEVICE`, `data_len = 512`, direct buffer at `sgl_addr`. Returns 
 | `0x20` | `sata_sig_fis` | `u8[20]` | Initial D2H signature FIS for SATA (zeros for SAS) |
 | `0x34` | `port_id` | `u8` | Hardware port ID (`0..7`) this PHY belongs to, or `0xff` (`NO_PORT`) if unassigned (protocol `1.3`; `0` on `1.0`–`1.2`) |
 | `0x35` | `port_phy_mask` | `u8` | Bitmask of all HBA PHYs sharing `port_id` (wide port, e.g., `0x0f` for an x4 SFF-8087 link; `0` on `1.0`–`1.2`) |
-| `0x36` | `reserved` | `u8[10]` | Reserved |
+| `0x36` | `dfe_state` | `u8` | `0` = idle, `1` = 6 Gbit/s negotiated, `2` = CTLE gain sweep, `3` = retry after tap saturation, `4` = taps converging, `5` = done |
+| `0x37` | `dfe_ctle_gain` | `u8` | Active CTLE gain (`0x0a`, `0x13`, `0x1d`, `0x26`, `0x25`); `0` when not at 6 Gbit/s |
+| `0x38` | `dfe_pi_offset` | `i8` | Phase interpolator offset in 1/32 UI steps |
+| `0x39` | `dfe_dlev` | `u8` | Measured eye amplitude (`0..31`; `0xff` if unmeasured) |
+| `0x3a` | `dfe_h1` | `i8` | First DFE post-cursor tap |
+| `0x3b` | `dfe_h2` | `i8` | Second DFE post-cursor tap |
+| `0x3c` | `reserved` | `u8[4]` | Reserved |
+
+The `dfe_*` fields and `flags` bits 3–4 are meaningful only when `CAP_DFE` is set; otherwise they are zero.
 
 When a drive is hot-swapped on a PHY, `itct_handle` changes so the host detects the replacement.
 
@@ -473,6 +484,8 @@ Direction `NONE`, `target_id` = PHY index (`0..7`). `PhyControlCmd` in `cmd`:
 
 For actions `1`, `2`, `3` (and `ENABLE` with a new non-zero `rate_mask` on an already-enabled PHY), firmware aborts all in-flight commands on that PHY (posting `ABORTED` CQEs and ensuring DMA is quiesced) *before* completing `PHY_CONTROL`. The command does not wait for link re-establishment; the host observes link state via `PHY_INFO`.
 
+If three consecutive 6 Gbit/s link attempts fail to attach a device and `rate_mask` permits a lower rate, firmware automatically masks 6 Gbit/s on that PHY and falls back to 3 Gbit/s (*SAS* §5.13). Any `LINK_RESET`, `HARD_RESET`, or `ENABLE` re-enables 6 Gbit/s.
+
 ### 7.6. `STP_EXEC` (`0x0020`)
 
 SATA drive command. Direction `NONE`, `TO_DEVICE`, or `FROM_DEVICE`; direct buffer or `SGL_INDIRECT`. `StpExecCmd` in `cmd`:
@@ -486,9 +499,9 @@ SATA drive command. Direction `NONE`, `TO_DEVICE`, or `FROM_DEVICE`; direct buff
 | `0x18` | `stp_flags` | `u32` | Bit 0 `RETURN_D2H_ALWAYS`, bit 1 `READ_LOG_EXT_RECOVERY` |
 | `0x1c` | `reserved` | `u8[4]` | Reserved |
 
-- `Sqe.flags & NCQ` must be set iff `protocol == 7`; the FIS tag (byte 12 bits `[7:3]`) must equal `ncq_tag`, otherwise firmware returns `INVALID_PARAM`.
+- `Sqe.flags & NCQ` must be set iff `protocol == 7`; the FIS tag (byte 12 bits `[7:3]`) must equal `ncq_tag` and bits `[2:0]` must be zero, otherwise firmware returns `INVALID_PARAM`.
 - The host manages NCQ tag allocation and must not mix queued (NCQ) and non-queued commands concurrently on the same drive.
-- `RETURN_D2H_ALWAYS`: copy D2H FIS to `aux_addr` on success as well as error (`aux_len >= 20` required).
+- `RETURN_D2H_ALWAYS`: copy D2H FIS to `aux_addr` on success as well as error (`aux_len >= 20` required). Forbidden with `protocol == 7` (returns `INVALID_PARAM`), because NCQ completions arrive via shared Set Device Bits FIS rather than per-command D2H FIS.
 - `READ_LOG_EXT_RECOVERY`: on an NCQ error, firmware issues `READ LOG EXT` page `10h`, completes the faulting command with `DEVICE_ERROR` (writing status/error/LBA into its D2H FIS), and completes all other queued NCQ commands on that drive with `ABORTED`.
 
 `DEVICE_ERROR` is returned whenever ATA status has `ERR` (bit 0) or `DF` (bit 5) set. `Cqe.detail`:
@@ -772,24 +785,25 @@ If a controller command exceeds `cmd_timeout_ms` (or the host watchdog) without 
 
 ## 11. Hardware Verification Matrix
 
-**Verified on live P212 hardware** (release `0.3.0`, protocol `1.3`, with `pm8011_hba.ko` DKMS `0.3.0` on Linux 6.12 and **Proxmox VE 7.0 `7.0.14-30-pve`** across **Bank 1 and Bank 2** and on an **HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane**): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), live >4 GiB 40-bit DMA (`DMA_BIT_MASK(40)`, `sq0=0x00000006439ac000` `< 1 TiB`), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS` and autonomous Flash WCS (`PM8011WC` @ `0x300000` / `0x700000`, CRC-32 `0x9abc28a7`), active-bank `ExpROM` window switching (`AXI 0x1840340000` on Bank 1 and `AXI 0x1840740000` on Bank 2) with the `48,128 B` combined Legacy+UEFI x64 Option ROM, `PHY_INFO` (including wide-port `port_id`/`port_phy_mask`, zero PHY error counters), `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm across `controller_reset`), wide-port `x4` SAS expander discovery (`CAP_EXPANDER`, `SMP_EXEC`, `OP_TARGET_LIST` — 3 SAS drives, 2 SATA drives with NCQ `qd 32`, SES enclosure `HP DL18xG6BP`, native `smartctl`, `IOST` accessed via cached `kseg0`), end-to-end Legacy BIOS boot into Proxmox VE + ZFS (`softdep hpsa` coexistence), runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`.
+**Verified on live P212 (`103c:3241`) and embedded P410i (`103c:3245`) hardware** (release `0.3.0`, protocol `1.3`, with `pm8011_hba.ko` DKMS `0.3.0` on Linux 6.12 and **Proxmox VE 7.0 `7.0.14-30-pve`** across **Bank 1 and Bank 2**, on an **HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane**, and on an **HP ProLiant DL360 G6** with **4× direct-attach 6.0 Gbit/s SAS drives**): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), live >4 GiB 40-bit DMA (`DMA_BIT_MASK(40)`, `< 1 TiB`), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS` and autonomous Flash WCS (`PM8011WC` @ `0x300000` / `0x700000`, CRC-32 `0x9abc28a7`), active-bank `ExpROM` window switching (`AXI 0x1840340000` on Bank 1 and `AXI 0x1840740000` on Bank 2) with the `52,736 B` combined Legacy+UEFI x64 Option ROM (Legacy DDIM Runtime Shrink to `11.5 KiB` shadow RAM + PIT Ch0 + EDD 3.0), `PHY_INFO` (including live 6.0 Gbit/s DFE adaptation `CAP_DFE` with zero PHY error counters and wide-port `port_id`/`port_phy_mask`), `PHY_CONTROL`, staggered direct-attach SAS `NOTIFY (ENABLE SPINUP)`, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm across `controller_reset`), wide-port `x4` SAS expander discovery (`CAP_EXPANDER`, `SMP_EXEC`, `OP_TARGET_LIST` — SAS + SATA NCQ `qd 32` + SES enclosure, native `smartctl`, `IOST` via cached `kseg0`), end-to-end Legacy BIOS boot into Proxmox VE + ZFS (`softdep hpsa` coexistence) on both P212 and P410i, runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`.
 
 | Item | Status / Risk | How to Verify |
 |---|---|---|
-| MSI-X window `0x1c0_00000000` | Verified on P212 (4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
-| `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 (`ECHO_DMA` up to 1 MiB + live Proxmox VE ZFS) | Multi-hour `fio --verify` soak; no bad-tag warnings |
-| Autonomous Flash WCS (`PM8011WC`) & Bank 1 / Bank 2 `ExpROM` (`48,128 B` Option ROM) | Verified on P212 (Bank 1 & Bank 2) | `fw_log` Flash WCS CRC-32 + `/sys/bus/pci/devices/.../rom` readback + `inspect-rom` |
-| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, re-arm across `controller_reset`) | Verified on P212 (8 PHYs, `aen_events` before & after `controller_reset`) | Live drive hot-plug to confirm end-to-end SCSI rescan |
+| MSI-X window `0x1c0_00000000` | Verified on P212 & P410i (4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
+| `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 & P410i (`ECHO_DMA` up to 1 MiB + live Proxmox VE ZFS) | Multi-hour `fio --verify` soak; no bad-tag warnings |
+| Autonomous Flash WCS (`PM8011WC`) & Bank 1 / Bank 2 `ExpROM` (`52,736 B` Option ROM) | Verified on P212 (Bank 1 & Bank 2) and P410i (Bank 2) | `fw_log` Flash WCS CRC-32 + `/sys/bus/pci/devices/.../rom` readback + `inspect-rom` |
+| 6 Gbit/s DFE receiver adaptation (`CAP_DFE`) & staggered SAS `NOTIFY (ENABLE SPINUP)` | **Verified live on P410i** (4× direct-attach 6.0 Gbit/s SAS drives, `0/0/0/0` PHY errors, full Proxmox VE boot) | `phy_info` `6G` + `dfe=done` + zero error counters; test 6G SATA & 6G expanders |
+| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, re-arm across `controller_reset`) | Verified on P212 & P410i (8 PHYs, `aen_events` before & after `controller_reset`) | Live drive hot-plug to confirm end-to-end SCSI rescan |
 | Wide port & SAS expander (`CAP_EXPANDER`, `SMP_EXEC`, `TARGET_LIST`, `IOST` via `kseg0`) | Verified live on DL180 G6 12-LFF 3G expander (`x4` wide port, 3 SAS + 2 SATA NCQ `qd 32` + SES enclosure, zero PHY errors, full Proxmox VE boot) | Cascaded multi-expander soak, `TARGET_RESET` under load, and long `fio --verify` runs |
-| `SasTransport::reset()` & Option ROM → OS handoff | Verified live for Legacy BIOS → Proxmox VE `7.0.14-30-pve` (`pm8011_hba.ko`); UEFI x64 OS boot pending | Boot UEFI x64 Option ROM → OS handoff with attached drive |
-| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (both banks + emergency switch + `controller_reset`) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
-| >4 GiB DMA addresses within 40-bit mask (`CAP_DMA_64BIT`, `DMA_BIT_MASK(40)` `< 1 TiB`) | **Verified live on Proxmox VE `7.0.14-30-pve`** (`sq0=0x00000006439ac000`, ~25 GiB physical address) | `dmesg` `DMA 40-bit (sq0=...)` + sustained `fio --verify` |
+| `SasTransport::reset()` & Option ROM → OS handoff | Verified live for Legacy BIOS (DDIM shrink + PIT Ch0) → Proxmox VE `7.0.14-30-pve` on P212 & P410i; UEFI x64 OS boot pending | Boot UEFI x64 Option ROM → OS handoff with attached drive |
+| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (both banks + emergency switch + `controller_reset`) and P410i (256 KiB slot swap in Bank 2) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
+| >4 GiB DMA addresses within 40-bit mask (`CAP_DMA_64BIT`, `DMA_BIT_MASK(40)` `< 1 TiB`) | **Verified live on Proxmox VE `7.0.14-30-pve`** (P212 & P410i) | `dmesg` `DMA 40-bit (sq0=...)` + sustained `fio --verify` |
 | INTx and `OUTBOUND_INTR_MASK` | Pending hardware test | Boot with `pci=nomsi` or `msi_bus=0` |
-| Boards other than P212 (P410i, P410, P812, etc.) | Pending hardware test | Check `board` and `state` in sysfs, run `ECHO_DMA` & `target-list` |
+| Boards other than P212 / P410i (P410, P411, P812, P711m, P712m) | Pending hardware test | Check `board` and `state` in sysfs, run `ECHO_DMA` & `target-list` |
 | GSM queue #9 max depth | Pending hardware test | Saturate all queues concurrently |
-| Sustained multi-hour disk I/O soak (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `TARGET_RESET`) | Live Proxmox VE OS & ZFS operational on DL180 G6 12-LFF (3 SAS + 2 SATA NCQ `qd 32`); dedicated `verify-disk.sh --mode soak` ongoing | `tools/scripts/verify-disk.sh`, `fio --verify=crc32c` |
+| Sustained multi-hour disk I/O soak (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `TARGET_RESET`) | Live Proxmox VE OS & ZFS operational on P212 (3G expander) & P410i (6G direct SAS); dedicated `verify-disk.sh --mode soak` ongoing | `tools/scripts/verify-disk.sh`, `fio --verify=crc32c` |
 | Abort-before-complete ordering for `PHY_CONTROL` / `TARGET_RESET` / `SSP_TMF` | Pending live stress test | Hot-unplug drive under I/O; zero unknown-tag logs |
 | Firmware NCQ `READ LOG EXT 10h` recovery | Pending live SATA drive test | Media error under queued NCQ reads |
 | `CK_COND` D2H FIS on success (`IOST` bit 21) | Pending live SATA drive test | `smartctl -H /dev/sdX` on SATA drive |
 | Log ring before `CfgTable` publication (`BOOTING`) | Pending | `pm8011-vfio bar0 … read-log` during `BOOTING` |
-| Intel CFI NOR flash (`0x0001`/`0x0003`) | Mock-tested only (P212 uses AMD/Macronix `0x0002`) | `flash-info`, `flash-read`, inactive-bank write on Intel NOR board |
+| Intel CFI NOR flash (`0x0001`/`0x0003`) | Mock-tested only (P212 & P410i use AMD/Macronix `0x0002`) | `flash-info`, `flash-read`, inactive-bank write on Intel NOR board |

@@ -72,7 +72,7 @@ Verified on live P212 hardware. `build-hba-image` leaves HPE's stock ZMR payload
 
 Bricking a soldered controller affects the whole server board. Keep these rules in mind:
 
-- **`--allow-embedded` guard:** `bmic-flash`, `flash-update-inactive`, and `flash-switch-bank` inspect the controller's PCI subsystem ID and refuse to write to embedded boards (`P410i`, `P711m`, `P712m`) unless `--allow-embedded` is passed explicitly.
+- **`--allow-embedded` guard:** `bmic-flash`, `flash-update-inactive`, `flash-switch-bank`, and `emergency-switch-bank` inspect the controller's PCI subsystem ID and refuse to write to embedded boards (`P410i`, `P711m`, `P712m`) unless `--allow-embedded` is passed explicitly.
 - **No ZMR fallback with soldered DDR2:** ProLiant motherboards whose P410i has 256 MiB DDR2 soldered directly onto the board cannot remove the DIMM to trigger ZMR rollback. If both banks fail to boot, an external programmer is the only recovery path.
 - **Never overwrite stock ILA:** Never flash `ila-boot` or modify the first 64 KiB on a soldered controller.
 - **Verify board prerequisites first:** Update stock firmware to HPE `6.64` (`ILA 02.31`), archive two matching 8 MiB dumps of *that specific board* off-host, and confirm NOR erase sectors in `0x010000..0x800000` are `<= 64 KiB`.

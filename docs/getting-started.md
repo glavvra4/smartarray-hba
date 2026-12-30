@@ -87,6 +87,8 @@ cmp -n 65536 bank1-stock.bin pm8011-hba-4mib.bin   # silent = stock ILA untouche
 
 `--with-wcs` embeds your WCS tables directly into the image's unused `+0x300000` sector (`PM8011WC`) so drives initialize before OS boot (required for booting from attached disks). By default it checks WCS hashes against HPE `6.64`; only pass `--allow-unknown-wcs` if you have verified WCS offsets for another stock version.
 
+> **Automatic flash slot scaling:** By default (`--aap1-slot auto`), if the compressed `pm8011-hba` image exceeds the default `64 KiB` `aap1.mem` slot (`65,007 B`), `build-hba-image` automatically swaps `aap1.mem` in `boot_cfg` into the unused `256 KiB` `aap2.mem` slot (or the `639 KiB` `firmware.stp` slot if needed) and expands the unpack buffer if the ELF exceeds `320 KiB`. Stock Bank 1 fallback is unaffected because ILA reads each bank's own `boot_cfg`.
+
 ## 5. Flash to the Inactive Bank
 
 ### First-Time Flash (From Stock HPE Firmware)

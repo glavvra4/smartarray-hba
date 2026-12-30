@@ -20,7 +20,7 @@ sudo apt install ./dist/pm8011-hba-dkms_0.3.0_all.deb
 dkms status -m pm8011-hba
 ```
 
-The `.deb` recommends `linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers`, compiles `pm8011_hba.ko` for every kernel with headers installed, installs the `softdep` rule and `/usr/share/initramfs-tools/hooks/pm8011-hba`, and updates `initramfs`. With UEFI Secure Boot enabled, enroll your DKMS MOK key so the kernel accepts the signed module.
+The `.deb` recommends `linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers | linux-headers`, compiles `pm8011_hba.ko` for every kernel with headers installed, installs the `softdep` rule and `/usr/share/initramfs-tools/hooks/pm8011-hba`, and updates `initramfs`. With UEFI Secure Boot enabled, enroll your DKMS MOK key so the kernel accepts the signed module.
 
 **Distro-independent tarball:**
 ```sh
