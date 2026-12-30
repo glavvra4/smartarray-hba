@@ -24,12 +24,12 @@ All cards share PCI device ID `103c:323a`; per-board differences live in board p
 **What works today:**
 - **Dual-bank P212 boot & in-OS flashing:** Boots from both Bank 1 and Bank 2 under stock ILA `02.31`, with autonomous Flash WCS loading, in-OS NOR flashing, and emergency bank switching.
 - **SAS expander & full OS boot:** Live-verified on an **HP ProLiant DL180 G6** with a 12-LFF 3G SAS expander backplane (`x4` wide port, up to 248 targets): Legacy BIOS Option ROM (`48,128 B` combined Legacy+UEFI x64, `[BOOT]` MBR sorting, SAS PCI class `01:07:00`) boots **Proxmox VE** end-to-end from expander-attached SAS drives into `pm8011_hba.ko`, acting as a drop-in replacement for standard HBA cards.
-- **Linux DKMS driver (`pm8011_hba.ko`):** Native SCSI host + SATL (S.M.A.R.T., TRIM/UNMAP, NCQ) for Linux 6.1–7.0+ using `softdep hpsa` so co-installed stock Smart Array cards keep working under `hpsa`.
+- **Linux DKMS driver (`pm8011_hba.ko`):** Native SCSI host + SATL (S.M.A.R.T., TRIM/UNMAP, NCQ qd 32, SES enclosures) verified on Linux 6.12 & **Proxmox VE 7.0 (`7.0.14-30-pve`)** with live >4 GiB 40-bit DMA (`0x6_439a_c000`) and `softdep hpsa` coexistence.
 
 **Work in progress:**
 - UEFI x64 OS boot verification and multi-hour disk data-integrity soak tests (`verify-disk.sh`).
 - Live bring-up on soldered **P410i** and onboard-expander **P812** hardware.
-- Forced >4 GiB DMA address testing (`iommu.forcedac=1` within the 40-bit DMA mask) and 6 Gbit/s DFE receiver adaptation.
+- 6 Gbit/s DFE receiver adaptation.
 
 > **Note:** Active development — do not use on production storage or irreplaceable data yet.
 
