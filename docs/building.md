@@ -32,7 +32,7 @@ Every Rust crate in this repository builds with **zero `crates.io` dependencies*
 | `make option-rom` | Builds Legacy BIOS + UEFI x64 drivers and combined `dist/pm8011-option-rom.bin` (`52,736 B`) |
 | `make driver` | Compiles `driver/linux/pm8011_hba.ko` (pass `WERROR=1` for `-Werror`) |
 | `make dkms` | Builds `dist/pm8011-hba-dkms_<ver>_all.deb` and `.tar.gz` |
-| `make release VERSION=0.3.0` | Builds a full release bundle + `SHA256SUMS` in `dist/release-0.3.0/` |
+| `make release VERSION=0.3.1` | Builds a full release bundle + `SHA256SUMS` in `dist/release-0.3.1/` |
 | `make test` | Runs all host unit tests (Rust workspaces + C ASan/UBSan tests for driver and Legacy ROM) |
 | `make lint` | Runs `rustfmt --check` and `clippy --all-targets -- -D warnings` across all Rust workspaces |
 | `make fmt` / `make clean` | Formats all Rust code / removes build artifacts |

@@ -115,7 +115,7 @@
 #define PM8011_BIOS_SQE_DIR_FROM_DEV	0x0002u
 
 #ifndef PM8011_ROM_VERSION
-#define PM8011_ROM_VERSION		"0.3.0"
+#define PM8011_ROM_VERSION		"0.3.1"
 #endif
 
 /* CQE status codes (bits 15:1) */

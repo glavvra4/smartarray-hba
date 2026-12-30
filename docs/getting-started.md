@@ -75,10 +75,10 @@ Inject the open-source `pm8011-hba` ELF, your card's WCS microcode (`--with-wcs`
 ```sh
 pm8011-fwtool build-hba-image \
     bank1-stock.bin \
-    pm8011-hba-0.3.0.stripped.elf \
+    pm8011-hba-0.3.1.stripped.elf \
     pm8011-hba-4mib.bin \
     --with-wcs \
-    --option-rom pm8011-option-rom-0.3.0.bin \
+    --option-rom pm8011-option-rom-0.3.1.bin \
     --pci-class sas
 
 pm8011-fwtool verify pm8011-hba-4mib.bin
@@ -132,7 +132,7 @@ sudo pm8011-vfio drv /dev/pm8011_hba0 flash-switch-bank <1|2>
 Install the DKMS package on Debian, Ubuntu, or Proxmox VE (installs `softdep hpsa pre: pm8011_hba` without blacklisting `hpsa`, builds `pm8011_hba.ko`, and bundles any `/lib/firmware/pm8011/wcs_rev*.bin` into `initramfs`):
 
 ```sh
-sudo apt install ./pm8011-hba-dkms_0.3.0_all.deb
+sudo apt install ./pm8011-hba-dkms_0.3.1_all.deb
 ```
 
 For non-Debian distributions, see the tarball instructions in [`packaging/README.md`](../packaging/README.md).

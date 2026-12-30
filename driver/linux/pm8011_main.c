@@ -2338,7 +2338,7 @@ static void __exit pm8011_module_exit(void)
 module_exit(pm8011_module_exit);
 
 MODULE_DESCRIPTION("HPE Smart Array on the PM8011 with the PM8011-HBA firmware");
-MODULE_VERSION("0.3.0");
+MODULE_VERSION("0.3.1");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(PM8011_WCS_REV_B);
 MODULE_FIRMWARE(PM8011_WCS_REV_C);

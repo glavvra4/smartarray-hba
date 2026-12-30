@@ -8,7 +8,7 @@ FW_TARGET      := mipsel-unknown-none
 FW_BUILD_FLAGS := --release --target $(FW_TARGET) -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
 FW_RUSTFLAGS   := -Zunstable-options -Cpanic=immediate-abort
 UEFI_TARGET    := x86_64-unknown-uefi
-VERSION        ?= 0.3.0
+VERSION        ?= 0.3.1
 
 .PHONY: help all tools firmware firmware-hba firmware-boot firmware-payload option-rom option-rom-legacy option-rom-uefi driver dkms release test test-rust test-driver test-option-rom lint fmt clean
 

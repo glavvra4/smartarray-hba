@@ -23,9 +23,9 @@ What `make test` covers:
 3. **One integrity error = immediate fail:** Even if a retry succeeds, stop the run and preserve `dmesg`, `fw_log`, and drive state.
 4. **Commit-scoped results:** Record `git rev-parse HEAD`, flashed image SHA-256, kernel version, and drive models with every soak test.
 
-## 3. Hardware Verification Levels (`v0.3.0` Status)
+## 3. Hardware Verification Levels (`v0.3.1` Status)
 
-| Level | Scope | Current Status (`v0.3.0`) |
+| Level | Scope | Current Status (`v0.3.1`) |
 | --- | --- | --- |
 | **0 — Host & Build** | All Rust/C unit tests, clippy/fmt, MIPS32r2 firmware builds, Legacy+UEFI Option ROM builds, `WERROR=1` kernel module build | **Pass** |
 | **1 — Early Boot & UART** | `ila-boot` / `ila-payload` UART (`57600 8N1`), GPIO POST codes, TWI/SPD/DDR2 bring-up | **Pending** (P212 UART/JTAG pads unpopulated; `pm8011-hba` boots directly via stock ILA `02.31` with BAR0 log ring) |

@@ -2,7 +2,7 @@
 
 Goal: turn HPE Smart Array G6/G7 controllers on **PMC-Sierra PM8011** (`103c:323a`) into reliable open-source IT-mode SAS/SATA HBAs with pre-OS boot support.
 
-## Done (`v0.3.0`)
+## Done (`v0.3.1`)
 
 - [x] **Reverse engineering & image tooling:** Documented HPE `6.64` dual-bank flash layout, MIPS/UART/DDR2, PCIe/BDMA, and SAS/PHY/DFE/SSU register maps (`re/`); built `pm8011-image` and `pm8011-fwtool` (`inspect`, `verify`, `check-elf` with exact ILA `0xaa000016` alignment check, `extract-wcs`, `build-option-rom`, `build-hba-image --with-wcs --option-rom --pci-class sas --aap1-slot auto|keep|wide|max`, and dynamic `boot_cfg` unpack-buffer expansion up to `1.375 MiB`).
 - [x] **Bare-metal Rust bootloader & HBA firmware (`pm8011-boot`, `pm8011-hba`):** Multi-board profiles, single-segment 64 B aligned MIPS32r2 ELF (`125,952 B` stripped / `74,101 B` `CPQ_LZH`), dual-bank boot under stock ILA `02.31` (P212 Bank 1 & 2, embedded P410i Bank 2 with 256 KiB slot swap), PCIe/BDMA/GSM engine, 4 queues (depth 256), 4x MSI-X, 40-bit DMA mask (`< 1 TiB`, live >4 GiB DMA verified on Linux 7.0), BAR0 log ring, `AEN` with automatic re-arm across `controller_reset`, universal NOR CFI flashing (AMD + Intel command sets), `emergency-switch-bank`, and ZMR rollback.

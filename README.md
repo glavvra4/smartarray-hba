@@ -12,14 +12,14 @@ All cards share PCI device ID `103c:323a`; per-board differences live in board p
 
 | Controller | PCI Subsystem ID | Form Factor | Status |
 | --- | --- | --- | --- |
-| **Smart Array P212** | `103c:3241` | PCIe x8 low-profile | **Verified live (`v0.3.0`, full Proxmox VE boot & 3G SAS expander)** |
-| **Smart Array P410i** | `103c:3245` | Embedded on system board | **Verified live (`v0.3.0`, full Proxmox VE boot & 4× 6.0 Gbit/s SAS with DFE)** |
+| **Smart Array P212** | `103c:3241` | PCIe x8 low-profile | **Verified live (`v0.3.1`, full Proxmox VE boot & 3G SAS expander)** |
+| **Smart Array P410i** | `103c:3245` | Embedded on system board | **Verified live (`v0.3.1`, full Proxmox VE boot & 4× 6.0 Gbit/s SAS with DFE)** |
 | **Smart Array P410** | `103c:3243` | PCIe x8 | Profile defined; untested on hardware |
 | **Smart Array P411** | `103c:3247` | PCIe x8 (external) | Profile defined; untested on hardware |
 | **Smart Array P812** | `103c:3249` | PCIe x8 (internal + external) | Expander code ready; live bring-up pending |
 | **Smart Array P712m / P711m** | `103c:324a` / `324b` | Blade mezzanine | Profiles defined; untested on hardware |
 
-## Current Status (`v0.3.0`)
+## Current Status (`v0.3.1`)
 
 **What works today:**
 - **Dual-bank P212 & embedded P410i boot + in-OS flashing:** Boots under stock ILA `02.31` (both Bank 1 and Bank 2 on P212; Bank 2 with untouched stock HPE `6.64` in Bank 1 on embedded P410i) with autonomous Flash WCS loading, automatic 3-stage flash slot scaling (`64 -> 256 -> 639 KiB` via `--aap1-slot auto`), in-OS NOR flashing, and DMA-less emergency bank switching.

@@ -6,7 +6,7 @@ CC		?= gcc
 OBJCOPY		?= objcopy
 NM		?= nm
 PYTHON		?= python3
-VERSION		?= 0.3.0
+VERSION		?= 0.3.1
 
 GCC_INC		:= $(shell $(CC) -print-file-name=include)
 
