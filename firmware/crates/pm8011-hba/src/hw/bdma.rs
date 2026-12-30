@@ -199,7 +199,6 @@ impl Bdma {
     /// Gives a descriptor to the engine and waits for its completion.
     fn run(&mut self, queue: QueueId, descriptor: &BdmaDescriptor) -> Result<(), DmaError> {
         if self.stalled {
-            // The engine has not stopped once already. `quiesce` tries again, after the PHYs have stopped.
             return Err(DmaError::Timeout);
         }
         let slot = self.next_descriptor;
@@ -215,10 +214,10 @@ impl Bdma {
         match wait_for(queue, index) {
             Some(completion) => completion.result.map_err(DmaError::Engine),
             None => {
-                // One lost transfer must not end all later ones. The transfers of the disks in the same engine are
-                // lost with it, and their commands end by the timeout or the reset of the host. When the engine does
-                // not stop, it stays stalled until `quiesce` succeeds.
-                let _ = self.reset();
+                // The PHYs move the data of the disks through the same engine, so a reset under them would lose their
+                // transfers or send them to a wrong place. The engine takes nothing more until `quiesce`, which comes
+                // after the PHYs have stopped.
+                self.stalled = true;
                 Err(DmaError::Timeout)
             }
         }
@@ -257,7 +256,7 @@ impl DmaEngine for Bdma {
     }
 
     fn quiesce(&mut self) -> Result<(), DmaError> {
-        // Every transfer is waited for or ended by a reset, so only one whose reset has failed can run.
+        // Every transfer is waited for, so only one whose time was over can still run.
         if self.stalled { self.reset() } else { Ok(()) }
     }
 }

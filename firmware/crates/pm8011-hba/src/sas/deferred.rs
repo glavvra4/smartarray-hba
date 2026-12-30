@@ -60,6 +60,7 @@ impl<S: SasSetup> Transport for DeferredTransport<S> {
         }
     }
 
+    #[inline(never)]
     fn load_wcs(&mut self, wcs: &WcsImage) -> Result<(), LoadError> {
         self.check_load()?;
         if let Self::Waiting(setup) = self {

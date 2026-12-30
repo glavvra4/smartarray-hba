@@ -18,7 +18,10 @@ const CAPACITY_WORD: usize = offset_of!(LogRingHeader, capacity) / 4;
 const WRITE_POS: usize = offset_of!(LogRingHeader, write_pos) / 4;
 const FLAGS: usize = offset_of!(LogRingHeader, flags) / 4;
 
-// A position that wraps around at 2^32 stays aligned with the words.
+/// The position that starts again from 0: a multiple of the capacity, so the place of the next byte does not jump.
+const WRAP: u32 = (u32::MAX / CAPACITY) * CAPACITY;
+
+// The text goes in by whole words, so the position comes to WRAP exactly.
 const _: () = assert!(CAPACITY.is_multiple_of(4));
 
 /// The [`RING_WORDS`] words of the ring, which the host reads at any time.
@@ -46,10 +49,11 @@ pub fn format(memory: &impl RingMemory) {
 
 /// Writes the text at a position, shows the new position to the host and returns it.
 ///
-/// The text that fills the ring for the first time sets [`LOG_FLAG_WRAPPED`]: the position alone tells that only until
-/// it starts again after 2^32 bytes.
+/// `position` is 0 or what the last call returned. The text that fills the ring for the first time sets
+/// [`LOG_FLAG_WRAPPED`]: the position alone tells that only until it starts again from 0.
 pub fn append(memory: &impl RingMemory, mut position: u32, mut text: &[u8]) -> u32 {
     let was_filled = position >= CAPACITY;
+    let mut starts_again = false;
     while !text.is_empty() {
         let place = (position % CAPACITY) as usize;
         let (index, start) = (HEADER_WORDS + place / 4, place % 4);
@@ -61,12 +65,16 @@ pub fn append(memory: &impl RingMemory, mut position: u32, mut text: &[u8]) -> u
         }
         memory.write(index, u32::from_le_bytes(word));
         position = position.wrapping_add(bytes.len() as u32);
+        if position >= WRAP {
+            position -= WRAP;
+            starts_again = true;
+        }
         text = rest;
     }
     memory.sync();
     memory.write(WRITE_POS, position);
     memory.sync();
-    if !was_filled && position >= CAPACITY {
+    if starts_again || (!was_filled && position >= CAPACITY) {
         set_flags(memory, LOG_FLAG_WRAPPED);
     }
     position
@@ -89,7 +97,7 @@ mod tests {
 
     use pm8011_proto::log::{LOG_FLAG_WRAPPED, LOG_MAGIC, LogRingHeader, extract_log};
 
-    use super::{CAPACITY, RING_WORDS, RingMemory, append, format, set_flags};
+    use super::{CAPACITY, RING_WORDS, RingMemory, WRAP, append, format, set_flags};
 
     /// The words of the ring and the indices of the writes between two calls of `sync`.
     struct MockMemory {
@@ -164,12 +172,14 @@ mod tests {
         assert_eq!(memory.header().flags, 0);
         append(&memory, position, b".");
         assert_eq!(memory.header().flags, LOG_FLAG_WRAPPED);
-        // The position passes 2^32 after the first byte.
-        let position = append(&memory, u32::MAX, &[b'x'; 41]);
+        // The position starts again after the first byte.
+        let position = append(&memory, WRAP - 1, &[b'x'; 41]);
         assert_eq!((position, memory.header().write_pos), (40, 40));
+        assert_eq!(memory.header().flags, LOG_FLAG_WRAPPED);
         let text = memory.text();
         assert_eq!(text.len(), CAPACITY as usize);
-        assert!(text.ends_with(&"x".repeat(40)), "{text}");
+        assert!(text.ends_with(&"x".repeat(41)), "{text}");
+        assert_eq!(text.matches('x').count(), 41);
     }
 
     #[test]
@@ -198,10 +208,10 @@ mod tests {
     #[test]
     fn the_position_is_shown_after_the_text_and_wraps_around() {
         let memory = MockMemory::formatted();
-        assert_eq!(append(&memory, u32::MAX - 1, b"abcd"), 2);
+        assert_eq!(append(&memory, 0xffff_ffde, b"abcd"), 2);
         let writes = memory.writes.borrow();
-        assert!(!writes[0].contains(&2) && writes[0].len() == 2, "{writes:?}");
-        assert_eq!(writes[1..], [vec![2_usize], vec![]]);
+        // The last word of the text, the first one, the position, the flags.
+        assert_eq!(*writes, [vec![2047_usize, 4], vec![2], vec![3], vec![]]);
     }
 
     #[test]

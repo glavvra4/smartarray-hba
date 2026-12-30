@@ -17,14 +17,15 @@ use pm8011_proto::crc32::crc32;
 use pm8011_proto::queue::{Cqe, Direction, SglEntry, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::regs::FwState;
 use pm8011_proto::sas::{
-    LinkRate, NO_HANDLE, PhyProtocol, SmpExecCmd, SspExecCmd, SspTmfCmd, StpExecCmd, TargetEntry, TargetListDetail,
-    TargetListHeader, TargetResetAction, TargetResetCmd, WCS_SIZE,
+    DfeState, LinkRate, NO_HANDLE, PhyProtocol, SmpExecCmd, SspExecCmd, SspTmfCmd, StpExecCmd, TargetEntry,
+    TargetListDetail, TargetListHeader, TargetResetAction, TargetResetCmd, WCS_SIZE,
 };
 
 use super::{DESTINATION, Event, READY, Rig, SOURCE, async_event, cq_addr, echo, identify, identity, nop};
 use crate::bus::TableWord;
 use crate::identity::Identity;
 use crate::sas::deferred::{DeferredTransport, SasSetup};
+use crate::sas::dfe::DfeStatus;
 use crate::sas::frame::{
     FrameHeader, FramePayload, IMQ_SMP_RESPONSE_STATUS, NCQ_LOG_SIZE, ReceivedFrame, RxFrameKind, Slot,
 };
@@ -68,7 +69,7 @@ enum Transfers {
     Diagnose { port: u8, phy: Option<u8>, itct: u16, iost: u16 },
 }
 
-/// A step of the start of a device.
+/// A step of the start and of the end of a device, and what is done to a PHY in between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkOp {
     /// The entry of the device was written.
@@ -77,8 +78,62 @@ enum LinkOp {
     Bind(u8),
     /// `PHY_RESET` has ended.
     Accept(u8),
-    /// The events of an expander were enabled.
-    ExpanderEvents(u8),
+    /// The events of a SAS device or an expander were enabled.
+    SasEvents(u8),
+    /// The transport of the PHY was reset.
+    ResetTransport(u8),
+    /// The open connections of the PHY have ended.
+    Drain(u8),
+    /// The connection of the PHY with a device was ended.
+    Release { phy: u8, target: u16 },
+    /// The PHY has lost its port.
+    Unbind(u8),
+}
+
+/// A received frame as it lies in the memory of the hardware.
+struct RxSlot {
+    /// The first two words of the slot of the header.
+    head: [u32; 2],
+    /// The bytes at `hdr+0x2c`.
+    prefix: [u8; 4],
+    /// The bytes at `hdr+0x10`.
+    inline: Vec<u8>,
+    /// The buffer of the slot.
+    buffer: Vec<u8>,
+}
+
+impl RxSlot {
+    /// Both bits of the second word that say that the buffer holds a part of the frame.
+    const HAS_BUFFER: u32 = 0xc000_0000;
+
+    fn identify(frame: &[u8]) -> Self {
+        let head = [(1 << 16) | frame.len() as u32, 0];
+        Self { head, prefix: [0xee; 4], inline: frame.to_vec(), buffer: Vec::new() }
+    }
+
+    /// Returns the response of a SAS device, which is all in the buffer.
+    fn ssp(response: &[u8]) -> Self {
+        let head = [(1 << 16) | response.len() as u32, Self::HAS_BUFFER];
+        Self { head, prefix: [0xee; 4], inline: Vec::new(), buffer: response.to_vec() }
+    }
+
+    /// Returns a FIS: its first four bytes are in the slot of the header, and there is no buffer without the others.
+    fn sata(fis: &[u8]) -> Self {
+        let (prefix, rest) = fis.split_first_chunk().unwrap();
+        let head = [rest.len() as u32, if rest.is_empty() { 0 } else { Self::HAS_BUFFER }];
+        Self { head, prefix: *prefix, inline: vec![0xee; 28], buffer: rest.to_vec() }
+    }
+
+    /// Returns an SMP response, which is split as a FIS is.
+    fn smp(response: &[u8]) -> Self {
+        let slot = Self::sata(response);
+        Self { head: [slot.head[0] | (1 << 16), slot.head[1]], ..slot }
+    }
+
+    /// Returns the answer to a command: a FIS by its first byte, or the response of a SAS device.
+    fn answer(frame: &[u8]) -> Self {
+        if matches!(frame.first(), Some(0x34 | 0xa1)) { Self::sata(frame) } else { Self::ssp(frame) }
+    }
 }
 
 /// Phase ordering trace for reset verification.
@@ -97,16 +152,23 @@ struct Chip {
     links: [Option<LinkRate>; 8],
     lost: [bool; 8],
     signal: [bool; 8],
+    tries_6g: [bool; 8],
     broadcast: [bool; 8],
+    receivers: [DfeStatus; 8],
+    /// How many times the receivers were given the time for a step.
+    receiver_polls: usize,
+    /// The PHYs whose receivers were calibrated again, each with the number of all starts before that.
+    recalibrations: Vec<(u8, usize)>,
     bdma_busy: [bool; 8],
     /// The starts of the PHYs with their rates.
     starts: Vec<(u8, u8)>,
     /// Lightweight OOB restarts (without `PHY_RESET`) triggered by `EVENT_SIGNAL`.
     oob_restarts: Vec<(u8, u8)>,
-    /// What was done to the devices that have named themselves, in order.
+    /// What was done to the devices that have named themselves and to their PHYs, in order.
     link_ops: Vec<LinkOp>,
     hard_resets: Vec<u8>,
-    released: Vec<u8>,
+    /// The PHYs that have sent NOTIFY (ENABLE SPINUP), in order.
+    notifies: Vec<u8>,
     reset_ops: Vec<ResetOp>,
     stop_result: Result<(), SasHwError>,
     /// How many times a PHY was stopped with a wait.
@@ -138,9 +200,8 @@ struct Chip {
     lists: BTreeMap<u16, Vec<u32>>,
     sent: Vec<(u8, Vec<u32>)>,
     events: VecDeque<[u32; 4]>,
-    frames: BTreeMap<u32, (bool, Vec<u8>)>,
-    /// Simulated `0x7e` header+0x2c word and `0x7f` body buffer for SMP responses.
-    smp_frames: BTreeMap<u32, ([u8; 4], Vec<u8>)>,
+    /// The received frames by the elements of their headers.
+    frames: BTreeMap<u32, RxSlot>,
     log: [u8; NCQ_LOG_SIZE],
 }
 
@@ -152,13 +213,17 @@ impl Chip {
             links: [None; 8],
             lost: [false; 8],
             signal: [false; 8],
+            tries_6g: [false; 8],
             broadcast: [false; 8],
+            receivers: [DfeStatus::IDLE; 8],
+            receiver_polls: 0,
+            recalibrations: Vec::new(),
             bdma_busy: [false; 8],
             starts: Vec::new(),
             oob_restarts: Vec::new(),
             link_ops: Vec::new(),
             hard_resets: Vec::new(),
-            released: Vec::new(),
+            notifies: Vec::new(),
             reset_ops: Vec::new(),
             stop_result: Ok(()),
             stops: 0,
@@ -180,7 +245,6 @@ impl Chip {
             sent: Vec::new(),
             events: VecDeque::new(),
             frames: BTreeMap::new(),
-            smp_frames: BTreeMap::new(),
             log: [0; NCQ_LOG_SIZE],
         }
     }
@@ -216,12 +280,21 @@ impl SasHw for MockSasHw {
         self.chip().stop_result
     }
 
-    fn poll_stop_phy(&mut self, _phy: PhyId) -> bool {
-        self.chip().stop_result.is_ok()
+    fn is_bdma_idle(&mut self, phy: PhyId) -> bool {
+        let chip = self.chip();
+        // A PHY without a link is one that was stopped, and its transfers go on as long as the stop fails.
+        let is_stuck = chip.stop_result.is_err() && chip.links[index(phy)].is_none();
+        !chip.bdma_busy[index(phy)] && !is_stuck
     }
 
-    fn is_bdma_idle(&mut self, phy: PhyId) -> bool {
-        !self.chip().bdma_busy[index(phy)]
+    fn reset_phy_transport(&mut self, phy: PhyId) -> Result<(), SasHwError> {
+        self.chip().link_ops.push(LinkOp::ResetTransport(phy.number()));
+        Ok(())
+    }
+
+    fn drain_expander_phy(&mut self, phy: PhyId) -> Result<(), SasHwError> {
+        self.chip().link_ops.push(LinkOp::Drain(phy.number()));
+        Ok(())
     }
 
     fn pause_phy_bdma(&mut self, phy: PhyId) -> bool {
@@ -237,13 +310,32 @@ impl SasHw for MockSasHw {
         self.chip().hard_resets.push(phy.number());
     }
 
+    fn send_notify_enable_spinup(&mut self, phy: PhyId) {
+        self.chip().notifies.push(phy.number());
+    }
+
     fn take_link_events(&mut self, phy: PhyId) -> LinkEvents {
         let mut chip = self.chip();
         LinkEvents {
             is_lost: core::mem::take(&mut chip.lost[index(phy)]),
             has_signal: core::mem::take(&mut chip.signal[index(phy)]),
+            tries_6g: core::mem::take(&mut chip.tries_6g[index(phy)]),
             has_broadcast: core::mem::take(&mut chip.broadcast[index(phy)]),
         }
+    }
+
+    fn poll_receivers(&mut self) {
+        self.chip().receiver_polls += 1;
+    }
+
+    fn receiver_status(&self, phy: PhyId) -> DfeStatus {
+        self.chip().receivers[index(phy)]
+    }
+
+    fn recalibrate_receiver(&mut self, phy: PhyId) {
+        let mut chip = self.chip();
+        let starts = chip.starts.len();
+        chip.recalibrations.push((phy.number(), starts));
     }
 
     fn poll_link_rate(&mut self, phy: PhyId) -> Option<LinkRate> {
@@ -254,8 +346,8 @@ impl SasHw for MockSasHw {
         self.chip().link_ops.push(LinkOp::Accept(phy.number()));
     }
 
-    fn enable_expander_events(&mut self, phy: PhyId) {
-        self.chip().link_ops.push(LinkOp::ExpanderEvents(phy.number()));
+    fn enable_sas_events(&mut self, phy: PhyId) {
+        self.chip().link_ops.push(LinkOp::SasEvents(phy.number()));
     }
 
     fn counters(&mut self, _phy: PhyId) -> Result<PhyCounters, SasHwError> {
@@ -281,8 +373,8 @@ impl SasHw for MockSasHw {
     }
 
     fn unbind_phy_port(&mut self, phy: PhyId) {
-        self.release_connection(phy);
         let mut chip = self.chip();
+        chip.link_ops.push(LinkOp::Unbind(phy.number()));
         chip.phy_ports[index(phy)] = 0;
         chip.sata_itct[index(phy)] = 0;
     }
@@ -294,8 +386,8 @@ impl SasHw for MockSasHw {
         self.chip().transfers.push(Transfers::SetRecovery(is_on));
     }
 
-    fn release_connection(&mut self, phy: PhyId) {
-        self.chip().released.push(phy.number());
+    fn release_target_connection(&mut self, phy: PhyId, target: ItctTag) {
+        self.chip().link_ops.push(LinkOp::Release { phy: phy.number(), target: target.index() });
     }
 
     fn write_iost(&mut self, index: u16, entry: &IostEntry) -> Result<(), SasHwError> {
@@ -333,16 +425,15 @@ impl SasHw for MockSasHw {
     }
 
     fn take_frame(&mut self, header: u32, kind: RxFrameKind, frame: &mut ReceivedFrame) -> bool {
-        if kind == RxFrameKind::SmpResponse
-            && let Some((hdr_word, body)) = self.chip().smp_frames.remove(&header)
-        {
-            let dst = frame.start_smp(hdr_word, body.len());
-            dst.copy_from_slice(&body[..dst.len()]);
-            return true;
-        }
-        let Some((is_identify, bytes)) = self.chip().frames.remove(&header) else { return false };
-        let header = FrameHeader { length: bytes.len(), is_identify, buffer: None, payload: FramePayload::Inline };
-        frame.start(&header).copy_from_slice(&bytes);
+        let Some(slot) = self.chip().frames.remove(&header) else { return false };
+        let header = FrameHeader::parse(slot.head, kind);
+        let source: &[u8] = match header.payload {
+            FramePayload::None => &[],
+            FramePayload::Inline => &slot.inline,
+            FramePayload::Buffer => &slot.buffer,
+        };
+        let payload = frame.start(&header, slot.prefix);
+        payload.copy_from_slice(&source[..payload.len()]);
         true
     }
 
@@ -438,8 +529,19 @@ impl Disks {
     /// Brings a link up and lets the device send its first frame.
     fn connect(&mut self, phy: u8, rate: LinkRate, is_identify: bool, frame: &[u8]) {
         self.chip.borrow_mut().links[usize::from(phy)] = Some(rate);
-        self.chip.borrow_mut().frames.insert(0x47_8000, (is_identify, frame.to_vec()));
+        let slot = if is_identify { RxSlot::identify(frame) } else { RxSlot::sata(frame) };
+        self.chip.borrow_mut().frames.insert(0x47_8000, slot);
         self.event([(3 << 1) | (u32::from(phy) << 8), 0xffff_ffff, 0x8000_0040, 0x47_8000]);
+    }
+
+    /// Attaches a SAS disk with an address of its own to a PHY, without a step of the clock.
+    fn attach_sas_now(&mut self, phy: u8) {
+        let frame = identify_frame_with_addr(0x10, 0x5000_c500_0000_0000 + u64::from(phy));
+        self.chip.borrow_mut().links[usize::from(phy)] = Some(LinkRate::Gen3);
+        self.chip.borrow_mut().frames.insert(0x47_8000, RxSlot::identify(&frame));
+        let event = [(3 << 1) | (u32::from(phy) << 8), 0xffff_ffff, 0x8000_0040, 0x47_8000];
+        self.chip.borrow_mut().events.push_back(event);
+        self.pass(0);
     }
 
     /// Lets the engine handle an event a millisecond later.
@@ -451,20 +553,20 @@ impl Disks {
     /// Lets the engine see the result of a command: the opcode 0, the PHY, the number of the command and the frame.
     fn answer(&mut self, phy: u32, iost: u32, status: u32, frame: &[u8]) {
         let has_frame = if frame.is_empty() { 0 } else { 1 << 31 };
-        self.chip.borrow_mut().frames.insert(0x47_8060, (false, frame.to_vec()));
+        self.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::answer(frame));
         self.event([phy << 8, iost << 16, status | has_frame, 0x47_8060]);
     }
 
     /// Delivers an SMP response via hardware `hdr+0x2c` (first 4 bytes) + `0x7f` buffer (remaining bytes) with IMQ
     /// `opcode == 3` and `status == 0x8001_0040`.
     fn smp_answer(&mut self, phy: u32, itct: u32, iost: u32, response: &[u8]) {
-        let hdr_word: [u8; 4] = response[..4].try_into().unwrap();
-        self.chip.borrow_mut().smp_frames.insert(0x47_8060, (hdr_word, response[4..].to_vec()));
+        self.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::smp(response));
         self.event([(3 << 1) | (phy << 8), (iost << 16) | itct, IMQ_SMP_RESPONSE_STATUS, 0x47_8060]);
     }
+
     /// Lets the disk on the PHY 0 send Set Device Bits that no command has asked for.
     fn set_device_bits(&mut self, fis: [u8; 8]) {
-        self.chip.borrow_mut().frames.insert(0x47_8000, (false, fis.to_vec()));
+        self.chip.borrow_mut().frames.insert(0x47_8000, RxSlot::sata(&fis));
         self.event([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
     }
 
@@ -610,7 +712,7 @@ fn the_stack_adds_its_capabilities_and_enables_the_phys() {
     assert_eq!(disks.rig.bus().table_word(0x18), 0x13fe);
     assert_eq!(disks.status(&identify()), StatusCode::Ok);
     assert_eq!(disks.rig.bus().bytes(DESTINATION + 0x20, 8), [0xff, 0, 0, 0, 0xff, 0, 0, 0]);
-    let starts: Vec<(u8, u8)> = (0..8).map(|phy| (phy, 3)).collect();
+    let starts: Vec<(u8, u8)> = (0..8).map(|phy| (phy, 7)).collect();
     assert_eq!(disks.chip.borrow().starts, starts);
 }
 
@@ -623,7 +725,7 @@ fn a_sata_disk_works_from_the_link_to_the_reset() {
         0, 2, 0x0a, 1, 7, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 6 Gbit/s, SATA, the handle 8
         1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, // the counters
         0x34, 0, 0x50, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, // the first FIS
-        0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // port_id=0, port_phy_mask=0x01
+        0, 1, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, // port_id=0, port_phy_mask=0x01, the receiver is not adapted
     ];
     assert_eq!(disks.phy_info(0), expected);
     assert_eq!(disks.chip.borrow().devices[&8][..2], [0xaa00_ffff, 0x0000_0014]);
@@ -723,9 +825,17 @@ fn an_aborted_task_whose_data_does_not_stop_restarts_the_phy() {
     assert_eq!(disks.result(), (1, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (2, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x22, StatusCode::Ok, 0, 0));
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(1, 3)));
-    // A PHY that starts again must not be paused.
-    assert_eq!(disks.chip.borrow().transfers.last(), Some(&Transfers::Resume(1)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(1, 7)));
+    // A PHY that starts again must not be paused, and the hardware has given all the entries back.
+    let expected = [
+        Transfers::Take(3),
+        Transfers::Pause(1),
+        Transfers::Resume(1),
+        Transfers::Take(1),
+        Transfers::Take(2),
+        Transfers::Take(3),
+    ];
+    assert_eq!(disks.chip.borrow().transfers, expected);
 }
 
 #[test]
@@ -884,7 +994,7 @@ fn a_recovery_whose_data_does_not_stop_is_logged_as_failed() {
     disks.answer(0, 3, 0x200, &[]);
     let expected =
         ["IMQ: AtaError phy=0 detail=0x100", "NCQ recovery phy=0 start", "NCQ recovery phy=0 fail", "PHY 0: reset"];
-    assert_eq!(disks.chip.borrow().lines[4..], expected);
+    assert_eq!(disks.chip.borrow().lines[5..], expected);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
     // set_recovery(false) is NOT called when pause_phy_bdma failed and restarted the PHY.
@@ -902,7 +1012,7 @@ fn a_broken_log_restarts_the_link_and_fails_the_first_command() {
     disks.answer(0, 3, 0x200, &[]);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
 }
 
 #[test]
@@ -920,7 +1030,7 @@ fn an_error_that_names_no_command_goes_only_to_the_one_in_the_log() {
     assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0x1000, 0x0014_4041));
     assert_eq!(disks.rig.bus().bytes(innocent, 20), [0; 20]);
     let expected = ["IMQ: AtaError phy=0 detail=0x100", "NCQ recovery phy=0 start", "NCQ recovery phy=0 ok"];
-    assert_eq!(disks.chip.borrow().lines[4..], expected);
+    assert_eq!(disks.chip.borrow().lines[5..], expected);
 }
 
 #[test]
@@ -938,7 +1048,7 @@ fn the_disk_may_report_an_error_of_its_queue_by_itself() {
     assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0, 0x0000_4041));
     assert_eq!(disks.rig.bus().bytes(ANSWER, 20), [0; 20]);
     let expected = ["IMQ: SetDeviceBits phy=0 detail=0x50", "IMQ: AtaError phy=0 detail=0x4041"];
-    assert_eq!(disks.chip.borrow().lines[4..], expected);
+    assert_eq!(disks.chip.borrow().lines[5..], expected);
 }
 
 #[test]
@@ -997,8 +1107,8 @@ fn a_stuck_slot_goes_to_the_queue_of_its_memory_and_its_command_fails() {
     disks.event([6 << 1, SLOT, 1, 0]);
     assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x6000_0001));
     assert_eq!(disks.chip.borrow().freed, [(SLOT, 1)]);
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
-    assert_eq!(disks.chip.borrow().lines[4..], ["IMQ: StuckSlot phy=0 detail=0x60000001", "PHY 0: reset"]);
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
+    assert_eq!(disks.chip.borrow().lines[5..], ["IMQ: StuckSlot phy=0 detail=0x60000001", "PHY 0: reset"]);
 }
 
 #[test]
@@ -1047,12 +1157,12 @@ fn new_rates_of_a_phy_that_works_end_its_commands_and_restart_it() {
     let mut disks = Disks::attached();
     disks.submit(&identify_device());
     let mut enable = phy_control(0, 0x12);
-    enable.cmd[1] = 7;
+    enable.cmd[1] = 3;
     disks.submit(&enable);
     disks.pass(0);
     assert_eq!(disks.result(), (0x20, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x11, StatusCode::Ok, 0, 0));
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
     // The same rates change nothing.
     let starts = disks.chip.borrow().starts.len();
     assert_eq!(disks.status(&enable), StatusCode::Ok);
@@ -1073,6 +1183,7 @@ fn the_log_tells_what_happens_to_the_links() {
         "PHY 0: attached SATA P0 h=8",
         "PHY 1: up 3G",
         "PHY 1: attached SAS P1 h=9 5000c50012345678",
+        "PHY 1: SSU",
         "IMQ: TransferError phy=0 detail=0x10001124",
         "IO err h=8 sc=3/0x10001124",
         "PHY 0: reset",
@@ -1095,10 +1206,10 @@ fn a_command_without_an_answer_ends_when_its_time_is_over() {
     assert!(disks.rig.bus().log.is_empty());
     disks.pass(1);
     assert_eq!(disks.result(), (0x20, StatusCode::Timeout, 0, 0));
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
     assert_eq!(disks.chip.borrow().lines[2..], ["IO tmo h=8 ign=0x0 n=0 fl=0", "PHY 0: reset"]);
     let diagnosis = Transfers::Diagnose { port: 0, phy: Some(0), itct: 8, iost: 1 };
-    assert_eq!(disks.chip.borrow().transfers, [diagnosis]);
+    assert_eq!(disks.chip.borrow().transfers, [diagnosis, Transfers::Take(1)]);
 }
 
 #[test]
@@ -1134,10 +1245,11 @@ fn a_link_is_accepted_only_after_its_device_has_an_entry_and_a_port() {
         LinkOp::Install(9),
         LinkOp::Bind(1),
         LinkOp::Accept(1),
+        LinkOp::SasEvents(1),
         LinkOp::Install(10),
         LinkOp::Bind(2),
         LinkOp::Accept(2),
-        LinkOp::ExpanderEvents(2),
+        LinkOp::SasEvents(2),
     ];
     assert_eq!(disks.chip.borrow().link_ops, expected);
 }
@@ -1160,7 +1272,7 @@ fn every_lane_of_a_wide_port_is_accepted_after_it_has_joined() {
     let mut expected = vec![LinkOp::Install(8)];
     for phy in 0..4 {
         disks.connect(phy, LinkRate::Gen2, true, &identify_frame(0x20));
-        expected.extend([LinkOp::Bind(phy), LinkOp::Accept(phy), LinkOp::ExpanderEvents(phy)]);
+        expected.extend([LinkOp::Bind(phy), LinkOp::Accept(phy), LinkOp::SasEvents(phy)]);
         assert_eq!(disks.chip.borrow().link_ops, expected, "the lane {phy}");
     }
 }
@@ -1194,7 +1306,7 @@ fn a_lost_link_ends_the_commands_of_its_disk() {
     disks.pass(1999);
     assert!(disks.chip.borrow().starts[starts..].iter().all(|(phy, _)| *phy != 0));
     disks.pass(1);
-    assert!(disks.chip.borrow().starts[starts..].contains(&(0, 3)));
+    assert!(disks.chip.borrow().starts[starts..].contains(&(0, 7)));
 }
 
 #[test]
@@ -1203,7 +1315,144 @@ fn a_failed_transfer_restarts_the_phy_with_the_code_of_the_hardware() {
     disks.submit(&identify_device());
     disks.event([1 << 1, 1 << 16, 0x1124, 0]);
     assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x1000_1124));
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
+}
+
+#[test]
+fn an_error_before_the_last_event_is_the_result_of_the_command() {
+    for (head, status, detail) in [
+        (1 << 1, 0x1224, 0x1000_1224),
+        ((2 << 1) | 0x800, 0x22, 0x2000_0022),
+        (3 << 1, 0x0020_0200, 0x3020_0200),
+        (5 << 1, 0x1352, 0x5000_1352),
+    ] {
+        let mut disks = Disks::attached();
+        let starts = disks.chip.borrow().starts.len();
+        disks.submit(&identify_device());
+        disks.event([head, 1 << 16, status, 0]);
+        // Only the first error says what has happened.
+        disks.event([3 << 1, 1 << 16, 0x2, 0]);
+        disks.answer(0, 1, 0x200, &[]);
+        assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, detail), "{detail:#x}");
+        // The sequencer has ended the command by itself, so the link stays.
+        assert_eq!(disks.chip.borrow().starts.len(), starts, "{detail:#x}");
+    }
+}
+
+#[test]
+fn an_error_of_the_device_outweighs_the_one_before_it() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.event([3 << 1, 1 << 16, 0x2, 0]);
+    disks.answer(0, 1, 0x100, &[0x34, 0, 0x51, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(disks.result(), (0x20, StatusCode::DeviceError, 512, 0x0000_0451));
+}
+
+#[test]
+fn a_code_of_the_other_kind_of_devices_does_not_end_a_command() {
+    let (ata_tags, sas_tags) = (1 << 16, 2 << 16);
+    let attached = || {
+        let mut disks = Disks::attached();
+        disks.submit(&identify_device());
+        disks.submit(&inquiry(1));
+        disks
+    };
+    let mut disks = attached();
+    disks.event([1 << 1, ata_tags, 0x21, 0]);
+    disks.event([(5 << 1) | (1 << 8), sas_tags, 0x55, 0]);
+    disks.answer(0, 1, 0x200, &[]);
+    assert_eq!(disks.result(), (0x20, StatusCode::Ok, 512, 0));
+    disks.answer(1, 2, 1, &[]);
+    assert_eq!(disks.result(), (1, StatusCode::Ok, 96, 0));
+
+    let mut disks = attached();
+    disks.event([5 << 1, ata_tags, 0x55, 0]);
+    assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x5000_0055));
+    disks.event([(1 << 1) | (1 << 8), sas_tags, 0x21, 0]);
+    assert_eq!(disks.result(), (1, StatusCode::DmaError, 0, 0x1000_0021));
+}
+
+#[test]
+fn an_abort_of_the_sequencer_resets_the_transport_and_leaves_the_command() {
+    // Bit 26 is about the PHY, bit 13 about the recovery.
+    for status in [1 << 26, 1 << 13] {
+        let mut disks = Disks::attached();
+        disks.submit(&identify_device());
+        disks.chip.borrow_mut().link_ops.clear();
+        disks.event([3 << 1, (1 << 16) | 8, status, 0]);
+        assert_eq!(disks.chip.borrow().link_ops, [LinkOp::ResetTransport(0)], "{status:#x}");
+        disks.answer(0, 1, 0x200, &[]);
+        assert_eq!(disks.result(), (0x20, StatusCode::Ok, 512, 0), "{status:#x}");
+        assert!(disks.chip.borrow().recovery.is_empty(), "{status:#x}");
+    }
+}
+
+#[test]
+fn a_failed_read_of_the_log_ends_the_recovery_at_once() {
+    let mut disks = recovering();
+    disks.event([3 << 1, (3 << 16) | 8, 0x0020_0800, 0]);
+    assert_eq!(disks.chip.borrow().recovery, [true, false]);
+    assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
+    assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
+}
+
+#[test]
+fn set_device_bits_with_an_error_reset_the_transport_before_the_queue_ends() {
+    let mut disks = Disks::attached();
+    disks.submit(&read_queued(3, 0));
+    disks.chip.borrow_mut().link_ops.clear();
+    let mut send = |fis: [u8; 8]| {
+        disks.chip.borrow_mut().frames.insert(0x47_8000, RxSlot::sata(&fis));
+        disks.event([3 << 1, 0xffff_ffff, 0x8800_0000, 0x47_8000]);
+        disks.chip.borrow().link_ops.clone()
+    };
+    assert!(send([0xa1, 0, 0x50, 0, 8, 0, 0, 0]).is_empty());
+    assert_eq!(send(DEVICE_BITS), [LinkOp::ResetTransport(0), LinkOp::Release { phy: 0, target: 8 }]);
+    assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0, 0x0000_4041));
+}
+
+#[test]
+fn a_fis_that_the_host_asks_for_comes_whole() {
+    let mut disks = Disks::attached();
+    let mut sqe = Sqe { aux_addr: ANSWER, ..ata(4, 0x40) };
+    (sqe.cmd[0x16], sqe.cmd[0x18]) = (20, 1);
+    disks.submit(&sqe);
+    disks.answer(0, 1, 0x200, &SIGNATURE);
+    assert_eq!(disks.result(), (0x40, StatusCode::Ok, 0, 0x0014_0150));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 20), SIGNATURE);
+}
+
+#[test]
+fn a_phy_that_stops_late_loses_its_port_after_its_transport_is_reset() {
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().stop_result = Err(STUCK);
+    disks.chip.borrow_mut().link_ops.clear();
+    disks.event([1 << 1, 1 << 16, 0x1124, 0]);
+    disks.pass(1);
+    // The transfers still run: nothing may be taken from under them.
+    assert!(disks.chip.borrow().link_ops.is_empty() && disks.chip.borrow().transfers.is_empty());
+
+    disks.chip.borrow_mut().stop_result = Ok(());
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().link_ops, [LinkOp::ResetTransport(0), LinkOp::Unbind(0)]);
+    assert_eq!(disks.chip.borrow().transfers, [Transfers::Take(1)]);
+    assert_eq!(disks.result(), (0x20, StatusCode::DmaError, 0, 0x1000_1124));
+}
+
+#[test]
+fn an_error_of_a_queue_ends_the_connections_of_its_disk_on_every_lane() {
+    let mut disks = setup_wide_port_expander();
+    // The handle 12 is the first SATA disk behind the expander.
+    disks.submit(&Sqe { target_id: 12, ..read_queued(3, 0) });
+    let tags = disks.last_sent().1[1];
+    disks.chip.borrow_mut().link_ops.clear();
+    disks.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::sata(&DEVICE_BITS));
+    disks.event([2 << 8, tags, 0x8000_0100, 0x47_8060]);
+    assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0x1000, 0x0014_4041));
+    let expected = [0, 1, 2, 3].map(|phy| LinkOp::Release { phy, target: 12 });
+    assert_eq!(disks.chip.borrow().link_ops, expected);
 }
 
 #[test]
@@ -1290,7 +1539,7 @@ fn a_reset_drops_ncq_error_phys_and_preserves_clean_idle_disks() {
     let starts = disks.chip.borrow().starts.len();
     {
         let mut chip = disks.chip.borrow_mut();
-        chip.frames.insert(0x47_8000, (false, DEVICE_BITS.to_vec()));
+        chip.frames.insert(0x47_8000, RxSlot::sata(&DEVICE_BITS));
         chip.events.push_back([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
         chip.slots.insert(SLOT, StuckSlot { space: 2, iost: IostTag::from_raw(1) });
         chip.events.push_back([6 << 1, SLOT, 1, 0]);
@@ -1302,7 +1551,7 @@ fn a_reset_drops_ncq_error_phys_and_preserves_clean_idle_disks() {
         assert!(chip.events.is_empty() && chip.frames.is_empty());
         // PHY 1's ITCT (handle 9) is preserved; PHY 0 (handle 8) was detached and restarted.
         assert_eq!(chip.devices.keys().copied().collect::<Vec<_>>(), [9]);
-        assert_eq!((&chip.starts[starts..], &chip.freed[..]), (&[(0, 3)][..], &[(SLOT, 2)][..]));
+        assert_eq!((&chip.starts[starts..], &chip.freed[..]), (&[(0, 7)][..], &[(SLOT, 2)][..]));
         // Strict 2-phase ordering: Stop(0) -> DrainEvent(s) -> Start(0).
         assert_eq!(chip.reset_ops, [ResetOp::Stop(0), ResetOp::DrainEvent, ResetOp::DrainEvent, ResetOp::Start(0)]);
     }
@@ -1327,7 +1576,7 @@ fn a_reset_restarts_busy_bdma_up_and_disabled_present_phys_after_draining_imq() 
     // PHY 2: Up (no IDENTIFY yet) -> must stop and restart.
     disks.chip.borrow_mut().links[2] = Some(LinkRate::Gen2);
     disks.pass(1);
-    // PHY 3: Disabled with custom rate_mask -> must be re-enabled with DEFAULT_RATES (3).
+    // PHY 3: Disabled -> must be re-enabled with DEFAULT_RATES (7).
     assert_eq!(disks.status_after_poll(&phy_control(3, 3)), StatusCode::Ok);
     // Queue a stale event to verify drain happens strictly between stops and starts.
     disks.chip.borrow_mut().events.push_back([0, 0, 1, 0]);
@@ -1338,7 +1587,7 @@ fn a_reset_restarts_busy_bdma_up_and_disabled_present_phys_after_draining_imq() 
     let chip = disks.chip.borrow();
     // PHY 0 ITCT (handle 8) preserved; PHY 1 ITCT (handle 9) detached.
     assert_eq!(chip.devices.keys().copied().collect::<Vec<_>>(), [8]);
-    assert_eq!(chip.starts[starts..], [(1, 3), (2, 3), (3, 3)]);
+    assert_eq!(chip.starts[starts..], [(1, 7), (2, 7), (3, 7)]);
     assert_eq!(
         chip.reset_ops,
         [
@@ -1356,10 +1605,10 @@ fn a_reset_restarts_busy_bdma_up_and_disabled_present_phys_after_draining_imq() 
 fn a_reset_asks_again_for_a_first_frame_that_it_drops() {
     let mut disks = Disks::with_limit(0);
     disks.chip.borrow_mut().links[0] = Some(LinkRate::Gen2);
-    disks.chip.borrow_mut().frames.insert(0x47_8000, (false, SIGNATURE.to_vec()));
+    disks.chip.borrow_mut().frames.insert(0x47_8000, RxSlot::sata(&SIGNATURE));
     disks.chip.borrow_mut().events.push_back([3 << 1, 0xffff_ffff, 0x8000_0040, 0x47_8000]);
     disks.rig.soft_reset();
-    assert_eq!(disks.chip.borrow().starts[8..], [(0, 3)]);
+    assert_eq!(disks.chip.borrow().starts[8..], [(0, 7)]);
 }
 
 #[test]
@@ -1585,20 +1834,24 @@ fn device_reset_and_srst_deassert_abort_other_commands_and_clear_ncq_state() {
         ]
     );
 
-    // Trigger NCQ error (host recovery path -> ncq_error_pending = true), then issue SrstDeassert.
+    // Trigger NCQ error (host recovery path -> ncq_error_pending = true), then issue both steps of SRST.
     disks.submit(&read_queued(3, 0));
     disks.answer(0, 4, 0x100, &DEVICE_BITS);
     assert_eq!(disks.result().1, StatusCode::DeviceError);
 
+    // Slot word 0 of both must have bit 0x800 set because ncq_error_pending is true.
+    disks.submit(&ata(1, 0x52)); // StpProtocol::SrstAssert
+    assert_eq!(disks.last_sent().1[0], 0xb08a_0a00);
+    disks.answer(0, 5, 0x200, &[]);
+    assert_eq!(disks.result(), (0x52, StatusCode::Ok, 0, 0));
     disks.submit(&ata(2, 0x51)); // StpProtocol::SrstDeassert
-    // Slot word 0 must have bit 0x800 set (0xb00a_0a00) because ncq_error_pending is true.
     assert_eq!(disks.last_sent().1[0], 0xb00a_0a00);
     disks.chip.borrow_mut().transfers.clear();
-    disks.answer(0, 5, 0x200, &[]);
+    disks.answer(0, 6, 0x200, &[]);
     assert_eq!(disks.result(), (0x51, StatusCode::Ok, 0, 0));
     assert_eq!(
         disks.chip.borrow().transfers,
-        [Transfers::Take(5), Transfers::Pause(0), Transfers::Resume(0), Transfers::SetRecovery(false)]
+        [Transfers::Take(6), Transfers::Pause(0), Transfers::Resume(0), Transfers::SetRecovery(false)]
     );
 
     // ncq_error_pending was cleared, so a subsequent READ LOG EXT does not carry NCQ_RECOVERY.
@@ -1646,7 +1899,7 @@ fn short_read_log_transfer_gives_up_recovery() {
     disks.answer(0, 3, 0x200, &[]);
     assert_eq!(disks.result(), (0x103, StatusCode::Aborted, 0, 0));
     assert_eq!(disks.result(), (0x105, StatusCode::DeviceError, 0xd00, 0x0014_4041));
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
 }
 
 #[test]
@@ -1684,17 +1937,17 @@ fn phy_control_preserves_rates_on_clear_disable_or_rejected_reset_and_hard_reset
     let mut link_reset = phy_control(0, 1);
     link_reset.cmd[1] = 1;
     assert_eq!(disks.status(&link_reset), StatusCode::LinkDown);
-    // Re-enable with rate_mask = 0 uses original DEFAULT_RATES (3).
+    // Re-enable with rate_mask = 0 uses original DEFAULT_RATES (7).
     assert_eq!(disks.status(&phy_control(0, 0x12)), StatusCode::Ok);
-    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 3)));
+    assert_eq!(disks.chip.borrow().starts.last(), Some(&(0, 7)));
 
     // HardReset on a PHY in PhyState::Up (no IDENTIFY yet) sends HARD_RESET primitive.
     disks.chip.borrow_mut().links[2] = Some(LinkRate::Gen2);
     disks.pass(1);
     assert_eq!(disks.status_after_poll(&phy_control(2, 2)), StatusCode::Ok);
     assert_eq!(disks.chip.borrow().hard_resets, [2]);
-    // Detach called release_connection on PHY 0 when it was disabled above.
-    assert!(disks.chip.borrow().released.contains(&0));
+    // PHY 0 has lost its port when it was disabled above.
+    assert!(disks.chip.borrow().link_ops.contains(&LinkOp::Unbind(0)));
 }
 
 fn identify_frame_with_addr(first: u8, sas_addr: u64) -> [u8; 28] {
@@ -2013,7 +2266,7 @@ fn target_reset_aborts_only_target_drive_via_smp_phy_control() {
     disks.connect(4, LinkRate::Gen3, false, &SIGNATURE);
     let starts_before = disks.chip.borrow().starts.len();
     assert_eq!(disks.status_after_poll(&target_reset_sqe(4, TargetResetAction::LinkReset, 0x9a)), StatusCode::Ok);
-    assert_eq!(disks.chip.borrow().starts[starts_before..], [(4, 3)]);
+    assert_eq!(disks.chip.borrow().starts[starts_before..], [(4, 7)]);
 
     // Validation: invalid action / non-zero reserved / unknown handle.
     assert_eq!(
@@ -2181,7 +2434,7 @@ fn event_signal_restarts_oob_without_full_phy_reset() {
     disks.chip.borrow_mut().signal[2] = true;
     disks.pass(100);
     // Signal triggers lightweight restart_oob, NOT a full start_phy.
-    assert_eq!(disks.chip.borrow().oob_restarts, [(2, 3)]);
+    assert_eq!(disks.chip.borrow().oob_restarts, [(2, 7)]);
     assert_eq!(disks.chip.borrow().starts.len(), starts_before);
     // A second signal before the 2s retry window does not re-trigger restart_oob.
     disks.chip.borrow_mut().signal[2] = true;
@@ -2191,7 +2444,439 @@ fn event_signal_restarts_oob_without_full_phy_reset() {
     disks.pass(1899);
     assert!(disks.chip.borrow().starts[starts_before..].iter().all(|(phy, _)| *phy != 2));
     disks.pass(1);
-    assert!(disks.chip.borrow().starts[starts_before..].contains(&(2, 3)));
+    assert!(disks.chip.borrow().starts[starts_before..].contains(&(2, 7)));
+}
+
+#[test]
+fn the_host_sees_how_far_a_receiver_is() {
+    let mut disks = Disks::with_limit(0);
+    // The flags have the bits `PRESENT`, `ENABLED` and one of the adaptation.
+    for (state, flags) in [
+        (DfeState::Idle, 0x03),
+        (DfeState::Armed6g, 0x0b),
+        (DfeState::CtlePhase, 0x0b),
+        (DfeState::SatRecovery, 0x0b),
+        (DfeState::NormalSettle, 0x0b),
+        (DfeState::Done, 0x13),
+    ] {
+        let status = DfeStatus { state, ctle_gain: 0x26, pi_offset: -1, dlev: 17, h1: 9, h2: -3 };
+        disks.chip.borrow_mut().receivers[2] = status;
+        let entry = disks.phy_info(2);
+        assert_eq!(entry[4], flags, "{state:?}");
+        assert_eq!(entry[0x36..0x3c], [state as u8, 0x26, 0xff, 17, 9, 0xfd], "{state:?}");
+    }
+}
+
+#[test]
+fn a_receiver_that_adapts_gets_its_steps_and_twice_the_time_for_a_link() {
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    let (polls, starts) = (disks.chip.borrow().receiver_polls, disks.chip.borrow().starts.len());
+    disks.chip.borrow_mut().receivers[2].state = DfeState::CtlePhase;
+    let started = |disks: &Disks| disks.chip.borrow().starts[starts..].iter().any(|(phy, _)| *phy == 2);
+    disks.pass(2000);
+    assert_eq!(disks.chip.borrow().receiver_polls, polls + 1);
+    // The other PHYs have started again.
+    assert_eq!((started(&disks), disks.chip.borrow().starts.len()), (false, starts + 7));
+    disks.pass(1999);
+    assert!(!started(&disks));
+    disks.pass(1);
+    assert!(started(&disks));
+}
+
+#[test]
+fn a_receiver_is_calibrated_between_the_stop_and_the_start_of_its_phy() {
+    let mut disks = Disks::attached();
+    let starts = disks.chip.borrow().starts.len();
+    disks.chip.borrow_mut().lost[0] = true;
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().recalibrations, [(0, starts)]);
+    assert_eq!(disks.chip.borrow().starts[starts..], [(0, 7)]);
+    // The next start of a PHY that has no link does not need it.
+    disks.pass(2000);
+    assert_eq!(disks.chip.borrow().recalibrations.len(), 1);
+}
+
+/// Returns a controller whose PHY 2 may use the rates of the mask and has no device.
+fn with_rates(rate_mask: u8) -> Disks {
+    let mut disks = Disks::with_limit(0);
+    let mut enable = phy_control(2, 0x12);
+    enable.cmd[1] = rate_mask;
+    assert_eq!(disks.status_after_poll(&enable), StatusCode::Ok);
+    assert_eq!(last_rates(&disks), rate_mask);
+    // The time for a link starts with the first look at the clock.
+    disks.pass(1);
+    disks
+}
+
+/// Returns the rates of the last start of the PHY 2.
+fn last_rates(disks: &Disks) -> u8 {
+    disks.chip.borrow().starts.iter().rev().find(|(phy, _)| *phy == 2).unwrap().1
+}
+
+/// Lets the PHY 2 try 6 Gbit/s for the whole time for a link, and returns the rates of the start after it.
+fn fail_6g(disks: &mut Disks) -> u8 {
+    disks.chip.borrow_mut().tries_6g[2] = true;
+    disks.pass(2000);
+    last_rates(disks)
+}
+
+#[test]
+fn a_phy_leaves_6g_out_after_three_failed_tries_in_a_row() {
+    let mut disks = with_rates(7);
+    assert_eq!([fail_6g(&mut disks), fail_6g(&mut disks)], [7, 7]);
+    assert_eq!(count_lines(&disks, "PHY 2: 6G off, 3 failed tries"), 0);
+    assert_eq!(fail_6g(&mut disks), 3);
+    assert_eq!(count_lines(&disks, "PHY 2: 6G off, 3 failed tries"), 1);
+    // A device that answers keeps the lower rates, for the restart of the OOB as well.
+    disks.chip.borrow_mut().signal[2] = true;
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().oob_restarts, [(2, 3)]);
+    disks.pass(2000);
+    assert_eq!(last_rates(&disks), 3);
+    // A whole time without a signal: nothing is connected.
+    disks.pass(2000);
+    assert_eq!(last_rates(&disks), 7);
+}
+
+#[test]
+fn a_link_at_6g_that_goes_before_its_device_is_known_is_a_failed_try() {
+    let mut disks = with_rates(7);
+    let rates = [(); 3].map(|()| {
+        disks.chip.borrow_mut().links[2] = Some(LinkRate::Gen3);
+        disks.pass(1);
+        disks.chip.borrow_mut().links[2] = None;
+        disks.pass(1);
+        last_rates(&disks)
+    });
+    assert_eq!(rates, [7, 7, 3]);
+}
+
+#[test]
+fn a_removed_disk_or_the_host_gives_6g_back_to_a_phy() {
+    let mut disks = with_rates(7);
+    assert_eq!([(); 3].map(|()| fail_6g(&mut disks)), [7, 7, 3]);
+    disks.connect(2, LinkRate::Gen2, true, &identify_frame(0x10));
+    disks.chip.borrow_mut().lost[2] = true;
+    disks.pass(1);
+    assert_eq!(last_rates(&disks), 7);
+    for action in [1, 2, 0x12] {
+        assert_eq!([(); 3].map(|()| fail_6g(&mut disks)), [7, 7, 3]);
+        assert_eq!(disks.status_after_poll(&phy_control(2, action)), StatusCode::Ok);
+        // `Enable` does not start a PHY that runs already, so the next restart tells the rates of all three.
+        disks.chip.borrow_mut().signal[2] = true;
+        disks.pass(1);
+        assert_eq!(disks.chip.borrow().oob_restarts.last(), Some(&(2, 7)), "action {action:#x}");
+    }
+}
+
+#[test]
+fn a_restart_after_an_error_does_not_bring_6g_back() {
+    let mut disks = with_rates(7);
+    assert_eq!([(); 3].map(|()| fail_6g(&mut disks)), [7, 7, 3]);
+    disks.connect(2, LinkRate::Gen2, true, &identify_frame(0x10));
+    let starts = disks.chip.borrow().starts.len();
+    disks.event([(4 << 1) | (2 << 8), 0, 7, 0]);
+    assert_eq!(disks.chip.borrow().starts[starts..], [(2, 3)]);
+}
+
+#[test]
+fn a_phy_that_may_use_only_6g_keeps_it() {
+    let mut disks = with_rates(4);
+    assert_eq!([(); 4].map(|()| fail_6g(&mut disks)), [4; 4]);
+    assert_eq!(count_lines(&disks, "PHY 2: 6G off, 3 failed tries"), 0);
+}
+
+#[test]
+fn the_links_and_the_receivers_do_not_wait_for_the_next_millisecond() {
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    let polls = disks.chip.borrow().receiver_polls;
+    disks.chip.borrow_mut().tries_6g[2] = true;
+    disks.pass(0);
+    assert!(!disks.chip.borrow().tries_6g[2], "the event was not taken");
+    disks.chip.borrow_mut().links[3] = Some(LinkRate::Gen3);
+    disks.pass(0);
+    disks.pass(0);
+    assert_eq!(disks.chip.borrow().receiver_polls, polls + 3);
+    assert_eq!(count_lines(&disks, "PHY 3: up 6G"), 1);
+}
+
+#[test]
+fn a_signal_does_not_break_off_a_negotiation_that_has_come_to_6g() {
+    // The signal comes in one reading with the step of the negotiation.
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    disks.chip.borrow_mut().signal[2] = true;
+    disks.chip.borrow_mut().tries_6g[2] = true;
+    disks.pass(0);
+    assert!(disks.chip.borrow().oob_restarts.is_empty());
+
+    // It comes after the receiver has adapted.
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    disks.chip.borrow_mut().tries_6g[2] = true;
+    disks.pass(0);
+    disks.chip.borrow_mut().receivers[2].state = DfeState::Done;
+    disks.chip.borrow_mut().signal[2] = true;
+    disks.pass(0);
+    assert!(disks.chip.borrow().oob_restarts.is_empty());
+}
+
+#[test]
+fn the_host_waits_for_6g_and_for_the_first_try_at_a_lower_rate() {
+    const WAITS: u8 = 0x0b;
+    const IDLE: u8 = 0x03;
+    let mut disks = with_rates(7);
+    assert_eq!(disks.phy_info(2)[4], IDLE, "nothing is connected");
+    for rates in [7, 7, 3] {
+        disks.chip.borrow_mut().tries_6g[2] = true;
+        disks.pass(1);
+        assert_eq!(disks.phy_info(2)[4], WAITS);
+        disks.pass(1999);
+        assert_eq!((last_rates(&disks), disks.phy_info(2)[4]), (rates, WAITS));
+    }
+    disks.chip.borrow_mut().signal[2] = true;
+    disks.pass(1);
+    disks.pass(1999);
+    assert_eq!(disks.phy_info(2)[4], WAITS, "the first try at 3 Gbit/s still runs");
+    disks.pass(1);
+    assert_eq!((last_rates(&disks), disks.phy_info(2)[4]), (3, IDLE));
+
+    // A link at 3 Gbit/s that goes before its device is known is such a try as well.
+    let mut disks = with_rates(7);
+    assert_eq!([(); 3].map(|()| fail_6g(&mut disks)), [7, 7, 3]);
+    disks.chip.borrow_mut().links[2] = Some(LinkRate::Gen2);
+    disks.pass(1);
+    disks.chip.borrow_mut().links[2] = None;
+    disks.pass(1);
+    assert_eq!((last_rates(&disks), disks.phy_info(2)[4]), (3, IDLE));
+
+    // A device that never comes to 6 Gbit/s.
+    let mut disks = with_rates(7);
+    disks.chip.borrow_mut().signal[2] = true;
+    disks.pass(1);
+    assert_eq!(disks.phy_info(2)[4], IDLE);
+    disks.pass(2000);
+    assert_eq!(disks.phy_info(2)[4], IDLE);
+}
+
+/// Returns a controller whose PHY 0 has lost its disk while the receiver of the PHY 2 adapts, and the number of all
+/// starts so far.
+fn held() -> (Disks, usize) {
+    let mut disks = Disks::attached();
+    let starts = disks.chip.borrow().starts.len();
+    disks.chip.borrow_mut().receivers[2].state = DfeState::CtlePhase;
+    disks.chip.borrow_mut().lost[0] = true;
+    disks.pass(1);
+    assert!(disks.chip.borrow().recalibrations.is_empty());
+    assert_eq!(disks.chip.borrow().starts.len(), starts);
+    (disks, starts)
+}
+
+/// Lets the receiver of the PHY 2 finish, and checks that the PHY 0 was calibrated once and then started with these
+/// rates, or not at all.
+fn assert_released(mut disks: Disks, starts: usize, expected: &[(u8, u8)]) {
+    assert!(disks.chip.borrow().recalibrations.is_empty());
+    disks.chip.borrow_mut().receivers[2].state = DfeState::Done;
+    disks.pass(0);
+    disks.pass(0);
+    assert_eq!(disks.chip.borrow().recalibrations, [(0, starts)]);
+    assert_eq!(disks.chip.borrow().starts[starts..], *expected);
+}
+
+#[test]
+fn a_calibration_waits_for_the_receivers_of_the_other_phys() {
+    let (mut disks, starts) = held();
+    // For the host the PHY is on and has no link yet.
+    let entry = disks.phy_info(0);
+    assert_eq!((entry[1], entry[4]), (1, 0x0b));
+    assert_eq!(disks.status(&identify()), StatusCode::Ok);
+    assert_eq!(disks.rig.bus().bytes(DESTINATION + 0x24, 1), [0xff]);
+    assert_released(disks, starts, &[(0, 7)]);
+
+    // But not for ever.
+    let (mut disks, starts) = held();
+    disks.pass(19);
+    assert_eq!(disks.chip.borrow().starts.len(), starts);
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().recalibrations, [(0, starts)]);
+    assert_eq!(disks.chip.borrow().starts[starts..], [(0, 7)]);
+}
+
+#[test]
+fn the_host_controls_a_phy_that_waits_for_its_calibration() {
+    let with_mask = |action: u8, rate_mask: u8| {
+        let mut sqe = phy_control(0, action);
+        sqe.cmd[1] = rate_mask;
+        sqe
+    };
+    let (mut disks, starts) = held();
+    assert_eq!(disks.status(&with_mask(0x12, 1)), StatusCode::Ok);
+    assert_released(disks, starts, &[(0, 1)]);
+
+    for action in [1, 2] {
+        let (mut disks, starts) = held();
+        assert_eq!(disks.status_after_poll(&with_mask(action, 3)), StatusCode::Ok, "action {action}");
+        assert!(disks.chip.borrow().hard_resets.is_empty());
+        assert_released(disks, starts, &[(0, 3)]);
+    }
+
+    let (mut disks, starts) = held();
+    assert_eq!(disks.status_after_poll(&phy_control(0, 3)), StatusCode::Ok);
+    assert_eq!(disks.phy_info(0)[1], 0);
+    assert_eq!(disks.status(&phy_control(0, 1)), StatusCode::LinkDown);
+    assert_released(disks, starts, &[]);
+
+    // The host changes its mind before the calibration.
+    let (mut disks, starts) = held();
+    assert_eq!(disks.status_after_poll(&phy_control(0, 3)), StatusCode::Ok);
+    assert_eq!(disks.status(&phy_control(0, 0x12)), StatusCode::Ok);
+    assert_released(disks, starts, &[(0, 7)]);
+}
+
+#[test]
+fn a_reset_calibrates_a_receiver_that_waits_before_its_phy_starts() {
+    let (mut disks, starts) = held();
+    disks.rig.soft_reset();
+    assert_eq!(disks.chip.borrow().recalibrations, [(0, starts)]);
+    assert_eq!(disks.chip.borrow().starts[starts..], [(0, 7)]);
+
+    // The reset itself stops the PHY.
+    let mut disks = Disks::attached();
+    disks.submit(&identify_device());
+    disks.chip.borrow_mut().receivers[2].state = DfeState::CtlePhase;
+    let starts = disks.chip.borrow().starts.len();
+    disks.rig.soft_reset();
+    assert_eq!(disks.chip.borrow().recalibrations, [(0, starts)]);
+    assert_eq!(disks.chip.borrow().starts[starts..], [(0, 7)]);
+}
+
+#[test]
+fn sas_disks_spin_up_two_at_a_time() {
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    disks.attach_sas_now(0);
+    disks.attach_sas_now(1);
+    assert_eq!(disks.chip.borrow().notifies, [0, 1]);
+    disks.pass(1999);
+    disks.attach_sas_now(2);
+    disks.attach_sas_now(3);
+    assert_eq!(disks.chip.borrow().notifies, [0, 1]);
+    // The first two get it again, the others for the first time.
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().notifies[2..], [0, 1, 2, 3]);
+    disks.pass(1999);
+    assert_eq!(disks.chip.borrow().notifies.len(), 6);
+    disks.pass(1);
+    assert_eq!(disks.chip.borrow().notifies[6..], [0, 1, 2, 3]);
+    for phy in 0..4 {
+        assert_eq!(count_lines(&disks, &std::format!("PHY {phy}: SSU")), 1, "PHY {phy}");
+    }
+}
+
+#[test]
+fn a_spin_up_window_starts_with_its_first_disk() {
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    disks.attach_sas_now(0);
+    // The repeats for the first disk are at 2000 and 4000 ms, and the window of the others is not theirs.
+    disks.pass(2000);
+    disks.pass(1999);
+    for phy in 1..4 {
+        disks.attach_sas_now(phy);
+    }
+    let has_started = |disks: &Disks, phy: u8| disks.chip.borrow().notifies.contains(&phy);
+    assert_eq!([1, 2, 3].map(|phy| has_started(&disks, phy)), [true, true, false]);
+    disks.pass(1);
+    disks.pass(1998);
+    assert!(!has_started(&disks, 3));
+    disks.pass(1);
+    assert!(has_started(&disks, 3));
+}
+
+#[test]
+fn a_lost_disk_gets_no_notify_and_a_new_one_starts_anew() {
+    let mut disks = Disks::with_limit(0);
+    disks.pass(1);
+    for phy in 0..3 {
+        disks.attach_sas_now(phy);
+    }
+    // The first disk has started, the third one still waits.
+    disks.chip.borrow_mut().lost[0] = true;
+    disks.chip.borrow_mut().lost[2] = true;
+    disks.pass(1);
+    disks.chip.borrow_mut().notifies.clear();
+    disks.pass(1999);
+    assert_eq!(disks.chip.borrow().notifies, [1]);
+    disks.attach_sas_now(0);
+    assert_eq!(disks.chip.borrow().notifies, [1, 0]);
+    assert_eq!(count_lines(&disks, "PHY 0: SSU"), 2);
+}
+
+#[test]
+fn only_sas_disks_attached_directly_get_notify() {
+    let mut disks = Disks::with_limit(0);
+    disks.attach_sata();
+    disks.connect(2, LinkRate::Gen2, true, &identify_frame(0x20));
+    disks.pass(2000);
+    assert!(disks.chip.borrow().notifies.is_empty());
+}
+
+#[test]
+fn a_reset_that_keeps_a_port_keeps_the_spin_up_of_every_lane() {
+    let mut disks = Disks::with_limit(0);
+    // Both lanes lead to one port of a disk.
+    disks.connect(0, LinkRate::Gen3, true, &identify_frame(0x10));
+    disks.connect(1, LinkRate::Gen3, true, &identify_frame(0x10));
+    assert_eq!(disks.chip.borrow().notifies, [0, 1]);
+    disks.rig.soft_reset();
+    disks.pass(2000);
+    assert_eq!(disks.chip.borrow().notifies, [0, 1, 0, 1]);
+    assert_eq!(count_lines(&disks, "PHY 0: SSU"), 1);
+}
+
+/// Lets INQUIRY to the disk on the PHY 1 end with CHECK CONDITION and this sense data.
+fn fail_with_sense(disks: &mut Disks, sense: &[u8]) {
+    let mut frame = vec![0; 0x18];
+    (frame[0x0a], frame[0x0b], frame[0x13]) = (2, 2, sense.len() as u8);
+    frame.extend_from_slice(sense);
+    disks.submit(&inquiry(1));
+    let iost = disks.last_sent().1[1] >> 16;
+    disks.answer(1, iost, 2, &frame);
+    assert_eq!(disks.result().1, StatusCode::DeviceError);
+}
+
+#[test]
+fn an_error_that_repeats_goes_to_the_log_once_in_32_times() {
+    let mut fixed = [0; 20];
+    (fixed[0], fixed[2], fixed[12], fixed[13]) = (0x70, 2, 0x04, 0x11);
+    let mut disks = Disks::attached();
+    disks.chip.borrow_mut().lines.clear();
+    let mut expected = vec!["IO err h=9 sc=6/0x21402 sk=02/04/11"];
+    fail_with_sense(&mut disks, &fixed);
+    assert_eq!(disks.chip.borrow().lines, expected);
+    for _ in 0..40 {
+        fail_with_sense(&mut disks, &fixed);
+    }
+    expected.push("IO err h=9 sc=6/0x21402 sk=02/04/11 x32");
+    assert_eq!(disks.chip.borrow().lines, expected);
+
+    // Another error is news, here in the descriptor format.
+    let descriptor = [0x72, 2, 0x04, 0x02, 0, 0, 0, 0];
+    fail_with_sense(&mut disks, &descriptor);
+    fail_with_sense(&mut disks, &descriptor);
+    expected.push("IO err h=9 sc=6/0x20802 sk=02/04/02");
+    assert_eq!(disks.chip.borrow().lines, expected);
+
+    // So is the same one after a success.
+    disks.submit(&inquiry(1));
+    let iost = disks.last_sent().1[1] >> 16;
+    disks.answer(1, iost, 1, &[]);
+    assert_eq!(disks.result().1, StatusCode::Ok);
+    fail_with_sense(&mut disks, &descriptor);
+    expected.push("IO err h=9 sc=6/0x20802 sk=02/04/02");
+    assert_eq!(disks.chip.borrow().lines, expected);
 }
 
 #[test]
@@ -2327,7 +3012,7 @@ fn non_terminal_opcode0_events_are_ignored_until_final_ssp_completion() {
     let log_before2 = disks.rig.bus().log.len();
     disks.chip.borrow_mut().lines.clear();
     disks.event([0x100, sent2[1], 0x0000_8000, 0]);
-    disks.chip.borrow_mut().frames.insert(0x47_8000, (false, vec![0; 28]));
+    disks.chip.borrow_mut().frames.insert(0x47_8000, RxSlot::ssp(&[0; 28]));
     disks.event([0, sent2[1], 0x8000_8000, 0x47_8000]);
     assert_eq!(disks.rig.bus().log.len(), log_before2);
     disks.pass(500);
@@ -2335,12 +3020,14 @@ fn non_terminal_opcode0_events_are_ignored_until_final_ssp_completion() {
     let ignored = std::format!("IMQ ign h=9 w=100/{:x}/8000/0 fl=0", sent2[1]);
     assert_eq!(disks.chip.borrow().lines, [ignored.as_str(), "IO tmo h=9 ign=0x80008000 n=2 fl=28"]);
 
-    // 4. Opcode-0 bit 6 (`0x40`) is GOOD on SSP (`aap2.mem` `0x80349668`).
+    // 4. Opcode-0 bit 6 (`0x40`) is GOOD on SSP (`aap2.mem` `0x80349668`), after the connections have ended.
     tur.tag = 0x303;
     disks.submit(&tur);
     let (_, sent3) = disks.last_sent();
+    disks.chip.borrow_mut().link_ops.clear();
     disks.event([0, sent3[1], 0x0000_0040, 0]);
     assert_eq!(disks.result(), (0x303, StatusCode::Ok, 0, 0));
+    assert_eq!(disks.chip.borrow().link_ops.first(), Some(&LinkOp::Drain(0)));
 }
 
 /// Sends INQUIRY to the disk with the handle 9 and returns the tag word of its frame and the number of its entry.

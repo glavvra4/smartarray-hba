@@ -13,9 +13,9 @@ fn main() -> Result<(), VarError> {
         println!("cargo::rustc-link-search={linker}");
         println!("cargo::rustc-link-arg-bins=-T{script}");
         if is_payload {
-            // The default page of lld for MIPS is 64 KiB. It becomes the p_align of the segments, and link-payload.x
-            // aligns them to 4 KiB.
-            println!("cargo::rustc-link-arg-bins=-zmax-page-size=4096");
+            // The default page of lld for MIPS is 64 KiB. It becomes the p_align of the only segment, which
+            // link-payload.x starts at a multiple of 64 bytes.
+            println!("cargo::rustc-link-arg-bins=-zmax-page-size=64");
         }
     }
     Ok(())

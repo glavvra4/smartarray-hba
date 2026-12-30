@@ -35,7 +35,7 @@ macro_rules! wire_int {
     };
 }
 
-wire_int!(u8, u16, u32, u64);
+wire_int!(u8, i8, u16, u32, u64);
 
 impl<const N: usize> Wire for [u8; N] {
     const ZERO: Self = [0; N];

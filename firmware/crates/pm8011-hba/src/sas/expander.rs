@@ -6,6 +6,7 @@
 use core::ops::Range;
 
 use pm8011_pac::sas::PortId;
+use pm8011_proto::queue::StatusCode;
 use pm8011_proto::sas::{LinkRate, MAX_PHYS, MAX_TARGETS, PhyProtocol, TargetResetAction};
 
 use super::iost::IostTag;
@@ -180,6 +181,26 @@ pub fn parse_discover(resp: &[u8], local_sas_addr: u64, parent_sas_addr: u64) ->
     })
 }
 
+/// The last failed command of a target, so that the same error again does not fill the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastIoError {
+    /// Status of the completion.
+    pub status: StatusCode,
+    /// Detail of the completion.
+    pub detail: u32,
+    /// `SK/ASC/ASCQ` of the sense data, if the device has sent any.
+    pub sense: Option<[u8; 3]>,
+    /// Number of times the error has come again since it was last logged.
+    pub suppressed: u16,
+}
+
+impl LastIoError {
+    /// Returns whether both are the same error, however many times each has come.
+    pub fn is_same(&self, other: &Self) -> bool {
+        (self.status, self.detail, self.sense) == (other.status, other.detail, other.sense)
+    }
+}
+
 /// One target in the unified target registry (direct-attach or behind an expander).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetRecord {
@@ -207,6 +228,8 @@ pub struct TargetRecord {
     pub sas_addr: u64,
     /// 64-bit SAS address of the parent expander (0 for direct-attach).
     pub parent_sas_addr: u64,
+    /// Error of the last command, `None` after one that has succeeded.
+    pub last_error: Option<LastIoError>,
 }
 
 /// A slot of [`TargetTable`] whose empty state is all zero bytes so it lives in `.bss`.
@@ -777,6 +800,7 @@ mod tests {
             parent_handle: 8,
             sas_addr: 0x5000_c500_0000_0001,
             parent_sas_addr: 0x5001_4380_aaaa_0000,
+            last_error: None,
         };
         table.insert(rec);
         assert_eq!(table.get(8), Some(&rec));

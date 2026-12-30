@@ -57,6 +57,7 @@ const ALL_PHYS: u32 = 0xff;
 /// Brings the host interface up and runs the controller. The DDR2 works, the console and the exceptions are set up.
 ///
 /// A failure is printed and does not stop the start: the host then sees the state or the error of its first commit.
+#[inline(never)]
 pub fn run(console: &mut Console) -> ! {
     // The ILA has left its data in the GSM, and the setup of the queues may reset it: everything is read before.
     let handoff = Handoff::read().ok();
@@ -246,7 +247,7 @@ impl SasSetup for SasParts {
 
     fn into_transport(self) -> Self::Transport {
         SasTransport::new(
-            Pm8011SasHw::new(self.plan, self.buffers, self.asic_rev),
+            Pm8011SasHw::new(self.plan, self.buffers, self.asic_rev, self.phys),
             self.commands,
             self.phys,
             self.address,
@@ -309,6 +310,7 @@ fn identity(handoff: Option<&Handoff>, sas_wwn: Option<u64>) -> Identity {
             .union(Capabilities::ECHO_DMA)
             .union(Capabilities::LOG_RING)
             .union(Capabilities::FLASH_OPS)
-            .union(Capabilities::EMERGENCY_BANK_SWITCH),
+            .union(Capabilities::EMERGENCY_BANK_SWITCH)
+            .union(Capabilities::DFE),
     }
 }

@@ -1029,6 +1029,7 @@ fn a_queue_that_cannot_be_served_is_a_fault_until_a_reset() {
     for (break_bus, code) in cases {
         let mut rig = Rig::running();
         break_bus(rig.bus());
+        let quiesces = rig.bus().quiesces;
         let word = rig.push(0, &nop(1));
         rig.bus().words.push_back(word);
         rig.engine.poll();
@@ -1039,8 +1040,11 @@ fn a_queue_that_cannot_be_served_is_a_fault_until_a_reset() {
         (bus.read_fault, bus.write_fault, bus.irq_result) = (None, None, Ok(()));
         rig.commit(|_| {});
         assert_eq!((rig.engine.state(), rig.bus().doorbell), (FwState::Fault(code as u8), 0), "a commit is no reset");
+        // The disks share the DMA engine, so nobody touches it before the reset has stopped them.
+        assert_eq!(rig.bus().quiesces, quiesces);
 
         rig.soft_reset();
+        assert_eq!(rig.bus().quiesces, quiesces + 1);
         assert_eq!(rig.bus().states(), (Some(READY), READY, 0));
         rig.configure();
         assert_eq!(rig.execute(&nop(2)).tag, 2);

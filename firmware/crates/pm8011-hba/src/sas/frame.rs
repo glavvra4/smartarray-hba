@@ -36,6 +36,11 @@ const SMP_INLINE_WORD0: u32 = 0xb000_0000;
 const SMP_INDIRECT_WORD0: u32 = 0xd800_0000;
 /// IMQ opcode 3 status word that identifies an SMP response frame (`aap2.mem` `0x80348334`).
 pub const IMQ_SMP_RESPONSE_STATUS: u32 = 0x8001_0040;
+/// IMQ opcode 3 status word of a frame that no command has asked for (`aap2.mem` `0x8034aacc`).
+const IMQ_UNSOLICITED_STATUS: u32 = 0x8000_0040;
+/// The bit of the first word of an event of the opcode 2: the sequencer keeps the entry of the command and delivers its
+/// last event later.
+const SEQUENCER_KEEPS_IOST: u32 = 1 << 11;
 /// The offset of the payload in a slot.
 const PAYLOAD: usize = 0x10;
 /// The offset of the function in the slot of a task management function.
@@ -94,8 +99,8 @@ impl Slot {
         slot
     }
 
-    /// Returns a command to a SATA device; `ncq_recovery` marks `READ LOG EXT` or `SRST` deassert after an error of
-    /// NCQ (`re/registers/pm8011-sas-phy.md`, 7.5).
+    /// Returns a command to a SATA device; `ncq_recovery` marks `READ LOG EXT` or a step of `SRST` after an error of NCQ
+    /// (`re/registers/pm8011-sas-phy.md`, 7.5).
     pub fn stp_command(
         tags: Tags,
         fis: &[u8; FIS_SIZE],
@@ -197,10 +202,33 @@ pub enum EventKind {
     Response,
     /// The SATA device reported an error in a FIS.
     AtaError,
-    /// A frame came that starts something: IDENTIFY, the first FIS of a SATA device or the answer of an expander.
+    /// A frame came that no command has asked for: IDENTIFY or a FIS of a SATA device.
     Received,
-    /// The connection or the transfer failed.
+    /// An expander sent the response to a request.
+    SmpResponse,
+    /// The connection or the transfer failed, and the command has ended.
     TransferError,
+    /// The connection or the transfer failed, but the sequencer still delivers the last event of the command.
+    Deferred,
+    /// An error that ends the commands of one kind of devices and says nothing about those of the other.
+    ProtocolError {
+        /// Whether these are the commands of SATA devices.
+        is_ata: bool,
+    },
+    /// The sequencer has given up the commands of a PHY: its transport has to be reset, the commands go on.
+    PhyAborted,
+    /// The device has left the recovery from an error of NCQ: its mark and the transport of the PHY have to be reset.
+    RecoveryAborted,
+    /// A command of a device under the mark of the recovery has failed.
+    RecoveryFailed {
+        /// Whether the sequencer still delivers the last event of the command.
+        continues: bool,
+    },
+    /// A SATA device sent Set Device Bits.
+    DeviceBits {
+        /// Whether a frame of another kind is the error of a command.
+        is_error: bool,
+    },
     /// The sequencer of the PHY has stopped.
     SequencerFault,
     /// A slot of a data descriptor is stuck.
@@ -210,8 +238,8 @@ pub enum EventKind {
         /// What has happened: the stock firmware knows only 1.
         status: u32,
     },
-    /// A non-terminal or informational IMQ event (`opcode == 0` without any terminal status bit, such as `0x8000`,
-    /// or `opcode == 0xb`). Stock `aap2.mem` (`0x803496c0`, `0x8034b9a4`) and `aap2_zmr.mem` (`0x9c868530`) free any
+    /// A non-terminal or informational IMQ event, such as `opcode == 0` without any terminal status bit (`0x8000`) or
+    /// `opcode == 0xb`. Stock `aap2.mem` (`0x803496c0`, `0x8034b9a4`) and `aap2_zmr.mem` (`0x9c868530`) free any
     /// attached `0x7e`/`0x7f` buffers and leave the `IOST` active to await its final completion.
     Ignored,
     /// An unrecognized IMQ opcode that the stock firmware does not dispatch either.
@@ -219,12 +247,23 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    /// Returns the name of an error for the log, `None` for an event of the normal work.
+    /// Returns the name of an error for the log, `None` for an event of the normal work and for one whose meaning
+    /// depends on its command.
     pub const fn error_name(self) -> Option<&'static str> {
         match self {
-            Self::Good | Self::Response | Self::Received | Self::Ignored => None,
+            Self::Good
+            | Self::Response
+            | Self::Received
+            | Self::SmpResponse
+            | Self::Ignored
+            | Self::ProtocolError { .. }
+            | Self::RecoveryFailed { .. }
+            | Self::DeviceBits { .. } => None,
             Self::AtaError => Some("AtaError"),
             Self::TransferError => Some("TransferError"),
+            Self::Deferred => Some("Deferred"),
+            Self::PhyAborted => Some("PhyAborted"),
+            Self::RecoveryAborted => Some("RecoveryAborted"),
             Self::SequencerFault => Some("SequencerFault"),
             Self::StuckSlot { .. } => Some("StuckSlot"),
             Self::Unknown => Some("Unknown"),
@@ -246,9 +285,6 @@ pub struct Event {
     pub iost: Option<IostTag>,
     /// The address of the header of the received frame.
     pub header: Option<u32>,
-    /// Whether this event is an SMP response (`opcode == 3`, `status == 0x8001_0040`), whose first 4 bytes lie at
-    /// `hdr+0x2c` in the `0x7e` header slot.
-    pub is_smp_response: bool,
     /// Full raw 32-bit `words[2]` status word from the IMQ slot.
     pub raw_status: u32,
     /// The opcode in bits 31:28 and the status below: the field `detail` of a command that failed.
@@ -289,9 +325,18 @@ impl Event {
             // stock `aap2.mem` (`0x803496c0`, `0x8034b9a4`) frees any attached `0x7e`/`0x7f` slots and does not
             // complete or abort the active IOST.
             (0 | 0xb, _) => EventKind::Ignored,
+            // Opcode 1 (`0x80349af0..0x80349ffc`): the connection to the device.
+            (1, 0x24 | 0x25) => EventKind::Ignored,
+            (1, 0x21) => EventKind::ProtocolError { is_ata: false },
+            (1, 0x1224 | 0x1322 | 0x1622) => EventKind::Deferred,
+            // Opcode 2 (`0x80349ffc..0x8034a950`): the frame of the command.
             (2, 0x25 | 0x3034) => EventKind::AtaError,
+            (2, _) if head & SEQUENCER_KEEPS_IOST != 0 => EventKind::Deferred,
+            // Opcode 5 (`0x8034afa8..0x8034b248`): the data of the command.
+            (5, 0x55) => EventKind::ProtocolError { is_ata: true },
+            (5, 0x1352 | 0x1554) => EventKind::Deferred,
             (1 | 2 | 5, _) => EventKind::TransferError,
-            (3, _) => EventKind::Received,
+            (3, _) => received_kind(status),
             (4, _) => EventKind::SequencerFault,
             // The second word is no pair of tags here (`aap2.mem` `0x8034b250`).
             (6, _) => EventKind::StuckSlot { element: tags, status },
@@ -304,65 +349,130 @@ impl Event {
             itct: if is_slot { None } else { Some(ItctTag::from_raw(tags as u16)) },
             iost: if is_slot { None } else { Some(IostTag::from_raw((tags >> 16) as u16)) },
             header: if has_frame && !is_slot { Some(header) } else { None },
-            is_smp_response: opcode == 3 && status == IMQ_SMP_RESPONSE_STATUS,
             raw_status: status,
             detail: (opcode << 28) | (status & 0x0fff_ffff),
         }
     }
 
+    /// Returns the opcode of the event.
+    pub const fn opcode(&self) -> u32 {
+        self.detail >> 28
+    }
+
     /// Returns whether this `opcode == 0` event carries status bit 6 (`0x40`), which stock `aap2.mem` (`0x803495ec`..
     /// `0x8034967c`) treats as delivery error `0x51` for SATA commands while accepting it as GOOD for SAS commands.
-    pub const fn is_sata_bit6_error(&self) -> bool {
-        (self.detail >> 28) == 0 && (self.raw_status & 0x40) != 0 && (self.raw_status & 0x7fff_ffff) != 0x200
+    pub const fn has_status_bit6(&self) -> bool {
+        self.opcode() == 0 && (self.raw_status & 0x40) != 0
     }
 
     /// Classifies how the `0x7e` header and optional `0x7f` buffer of this event must be parsed.
     pub const fn rx_frame_kind(&self) -> RxFrameKind {
-        if self.is_smp_response {
-            RxFrameKind::SmpResponse
-        } else if matches!(self.kind, EventKind::Received) {
-            RxFrameKind::Unsolicited
-        } else {
-            RxFrameKind::CommandResponse
+        match self.kind {
+            EventKind::SmpResponse => RxFrameKind::SmpResponse,
+            EventKind::Received => RxFrameKind::Unsolicited,
+            EventKind::Good
+            | EventKind::Response
+            | EventKind::AtaError
+            | EventKind::TransferError
+            | EventKind::Deferred
+            | EventKind::ProtocolError { .. }
+            | EventKind::PhyAborted
+            | EventKind::RecoveryAborted
+            | EventKind::RecoveryFailed { .. }
+            | EventKind::DeviceBits { .. }
+            | EventKind::SequencerFault
+            | EventKind::StuckSlot { .. }
+            | EventKind::Ignored
+            | EventKind::Unknown => RxFrameKind::CommandResponse,
         }
+    }
+}
+
+/// Returns what an event of the opcode 3 says. The stock firmware tests the bits of the status in this order
+/// (`aap2.mem` `0x8034aacc..0x8034af80`), and the first one that is set decides.
+const fn received_kind(status: u32) -> EventKind {
+    const fn has(status: u32, bit: u32) -> bool {
+        status & (1 << bit) != 0
+    }
+    // Bits 17 to 19 and 22 to 25 (`0x8034adf8..0x8034ae60`).
+    const NEWS: u32 = 0x03ce_0000;
+    // Bit 21 with an error: the sequencer still delivers the last event of the command.
+    let continues = has(status, 21);
+    let error = if continues { EventKind::Deferred } else { EventKind::TransferError };
+
+    if status == IMQ_SMP_RESPONSE_STATUS {
+        EventKind::SmpResponse
+    } else if status == IMQ_UNSOLICITED_STATUS {
+        EventKind::Received
+    } else if has(status, 26) {
+        EventKind::PhyAborted
+    } else if has(status, 1) {
+        EventKind::Deferred
+    } else if has(status, 5) {
+        EventKind::Ignored
+    } else if has(status, 9) {
+        error
+    } else if has(status, 11) {
+        EventKind::RecoveryFailed { continues }
+    } else if has(status, 10) {
+        error
+    } else if has(status, 13) {
+        EventKind::RecoveryAborted
+    } else if has(status, 14) {
+        EventKind::Ignored
+    } else if has(status, 15) {
+        error
+    } else if status & NEWS != 0 {
+        EventKind::Ignored
+    } else if has(status, 27) {
+        EventKind::DeviceBits { is_error: continues }
+    } else if continues {
+        // Bit 21 alone is the error itself.
+        EventKind::AtaError
+    } else {
+        EventKind::Ignored
     }
 }
 
 /// How an incoming `0x7e` frame header + optional `0x7f` buffer must be interpreted (`aap2.mem` `0x8034aa64..0x8034ab64`,
 /// `0x80348334`, `0x80347f80`, `0x803485a4`).
 ///
-/// Hardware sets bit 16 of `hdr[0]` on **all** SAS frames (IDENTIFY, SMP responses, and SSP responses), not only
-/// IDENTIFY; `aap2.mem` only treats bit 16 as IDENTIFY inside the unsolicited-frame handler (`opcode == 3`,
+/// Hardware sets bit 16 of `hdr[0]` on **all** SAS frames (IDENTIFY, SMP responses, and SSP responses) and on no FIS;
+/// `aap2.mem` only treats bit 16 as IDENTIFY inside the unsolicited-frame handler (`opcode == 3`,
 /// `status == 0x8000_0040`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxFrameKind {
-    /// Unsolicited frame (`opcode == 3`, `status != 0x8001_0040`): bit 16 of `hdr[0]` selects inline IDENTIFY vs FIS.
+    /// Unsolicited frame (`opcode == 3`, `status == 0x8000_0040`): bit 16 of `hdr[0]` selects inline IDENTIFY vs FIS.
     Unsolicited,
-    /// SMP response (`opcode == 3`, `status == 0x8001_0040`): 4 B header at `hdr+0x2c`, body in `0x7f` buffer.
+    /// SMP response (`opcode == 3`, `status == 0x8001_0040`).
     SmpResponse,
-    /// Command response (SSP Response IU / Sense / TMF or SATA FIS): never IDENTIFY; payload in `0x7f` or inline.
+    /// Command response (SSP Response IU / Sense / TMF or SATA FIS): never IDENTIFY.
     CommandResponse,
 }
 
 /// Where the payload bytes of a received frame live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePayload {
-    /// No payload bytes to read (for example `hdr[1]` has bit 31 set without bit 30 on a non-IDENTIFY frame).
+    /// There are none: `hdr[1]` does not have both bits 31 and 30.
     None,
-    /// Inline inside the `0x7e` header slot at `hdr + 0x10` (always used for IDENTIFY frames, and when no `0x7f`
-    /// buffer is attached).
+    /// Inline inside the `0x7e` header slot at `hdr + 0x10`: only IDENTIFY.
     Inline,
     /// In the attached `0x7f` buffer slot (`hdr[1]` bits 31 and 30 both set on a non-IDENTIFY frame).
     Buffer,
 }
 
 /// The header of a received frame.
+///
+/// The first four bytes of a FIS and of an SMP response lie in the header itself, at [`FrameHeader::PREFIX`], and only
+/// the rest is the payload. The information unit of SSP is all payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     /// The number of bytes of payload to copy.
     pub length: usize,
     /// The frame is IDENTIFY and not a FIS; it tells SAS from SATA.
     pub is_identify: bool,
+    /// Whether the frame starts with the four bytes at [`FrameHeader::PREFIX`], which `length` does not count.
+    pub has_prefix: bool,
     /// Attached `0x7f` buffer slot (`hdr[1]` bit 31 set); must always be freed back to queue `0x7f`.
     pub buffer: Option<u32>,
     /// Where the payload bytes live.
@@ -370,41 +480,33 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// The offset of the bytes of a frame without a buffer (and always for IDENTIFY frames).
+    /// The offset of the bytes of an IDENTIFY frame.
     pub const INLINE: u32 = 0x10;
-    /// The most bytes of a frame without a buffer.
-    pub const INLINE_SIZE: usize = 0x50;
     /// Size of an incoming IDENTIFY frame inline at `hdr+0x10..0x2c` (28 bytes, `aap2.mem` `0x80348edc`).
     pub const IDENTIFY_FRAME_SIZE: usize = 0x1c;
-    /// Byte offset inside a `0x7e` header slot where hardware places the first 4 bytes of an SMP response
-    /// (`[0x41, func, result, resp_len]`, word index 11, `aap2.mem` `0x80348334..0x80348468`).
-    pub const SMP_HEADER_OFFSET: u32 = 0x2c;
+    /// The offset of the first four bytes of a FIS (`aap2.mem` `0x803491f8`, `0x80348d54`, `0x80347c7c`) and of an SMP
+    /// response (`0x80348334..0x80348468`): the word 11 of the header.
+    pub const PREFIX: u32 = 0x2c;
+    /// The size of what lies at [`FrameHeader::PREFIX`].
+    pub const PREFIX_SIZE: usize = 4;
 
     /// Splits the first two words of a header (`aap2.mem` `0x8034b7d4..0x8034b804`, `0x8034b9c0`, `0x8034ab0c..0x8034ab34`,
     /// `0x80348334`, `0x80347f80`, `0x803485a4`).
     pub fn parse(words: [u32; 2], kind: RxFrameKind) -> Self {
-        let is_identify = kind == RxFrameKind::Unsolicited && (words[0] & (1 << 16) != 0);
-        let has_buffer = words[1] & (1 << 31) != 0;
-        let buffer = has_buffer.then_some(words[1] & 0x007f_ffff);
+        let is_sas = words[0] & (1 << 16) != 0;
         let raw_len = (words[0] & 0xffff) as usize;
-        if is_identify {
+        let buffer = (words[1] & (1 << 31) != 0).then_some(words[1] & 0x007f_ffff);
+        if kind == RxFrameKind::Unsolicited && is_sas {
             // IDENTIFY is always read inline from `hdr+0x10..0x2c` (28 bytes), even if a `0x7f` buffer is attached.
             let length = if raw_len == 0 { Self::IDENTIFY_FRAME_SIZE } else { raw_len.min(Self::IDENTIFY_FRAME_SIZE) };
-            return Self { length, is_identify: true, buffer, payload: FramePayload::Inline };
+            return Self { length, is_identify: true, has_prefix: false, buffer, payload: FramePayload::Inline };
         }
-        if has_buffer && (words[1] & (1 << 30) != 0) {
-            Self { length: FRAME_SIZE.min(raw_len), is_identify: false, buffer, payload: FramePayload::Buffer }
-        } else if has_buffer || kind == RxFrameKind::SmpResponse {
-            // Bit 31 set without bit 30 (or SMP response without 0x7f buffer): no payload in buffer; free 0x7f if set.
-            Self { length: 0, is_identify: false, buffer, payload: FramePayload::None }
-        } else {
-            Self {
-                length: Self::INLINE_SIZE.min(raw_len),
-                is_identify: false,
-                buffer: None,
-                payload: FramePayload::Inline,
-            }
-        }
+        let is_smp = kind == RxFrameKind::SmpResponse;
+        // The stock firmware takes no more of a FIS than its longest kind has (`0x80347c5c..0x80347cb0`).
+        let limit = if is_smp || is_sas { FRAME_SIZE } else { FIS_SIZE - Self::PREFIX_SIZE };
+        let (length, payload) =
+            if words[1] >> 30 == 0b11 { (limit.min(raw_len), FramePayload::Buffer) } else { (0, FramePayload::None) };
+        Self { length, is_identify: false, has_prefix: is_smp || !is_sas, buffer, payload }
     }
 }
 
@@ -422,21 +524,14 @@ impl ReceivedFrame {
         Self { is_identify: false, length: 0, bytes: [0; SMP_MAX_RESPONSE_LEN] }
     }
 
-    /// Takes the length and the kind of a header and returns the place for the bytes.
-    pub fn start(&mut self, header: &FrameHeader) -> &mut [u8] {
+    /// Takes the length and the kind of a header and returns the place for the payload. `prefix` is what lies at
+    /// [`FrameHeader::PREFIX`]; it is used only for a frame that starts there.
+    pub fn start(&mut self, header: &FrameHeader, prefix: [u8; FrameHeader::PREFIX_SIZE]) -> &mut [u8] {
         self.is_identify = header.is_identify;
-        self.length = header.length.min(FRAME_SIZE);
-        &mut self.bytes[..self.length]
-    }
-
-    /// Prepends the 4-byte SMP response header from `hdr+0x2c` and returns the slice for the remaining `body_len`
-    /// bytes from the `0x7f` buffer (capped cleanly so total length never exceeds [`SMP_MAX_RESPONSE_LEN`]).
-    pub fn start_smp(&mut self, smp_header: [u8; 4], body_len: usize) -> &mut [u8] {
-        let body_len = body_len.min(FRAME_SIZE);
-        self.is_identify = false;
-        self.bytes[..4].copy_from_slice(&smp_header);
-        self.length = 4 + body_len;
-        &mut self.bytes[4..4 + body_len]
+        let start = if header.has_prefix { prefix.len() } else { 0 };
+        self.bytes[..start].copy_from_slice(&prefix[..start]);
+        self.length = start + header.length.min(FRAME_SIZE);
+        &mut self.bytes[start..self.length]
     }
 
     /// Returns whether the frame is IDENTIFY.
@@ -519,6 +614,21 @@ impl<'a> SspResponse<'a> {
     /// Returns the code of the answer to a task management function.
     pub fn task_code(&self) -> Option<u8> {
         if self.data_present == DataPresent::Response { self.data.get(3).copied() } else { None }
+    }
+
+    /// Returns the sense key, the ASC and the ASCQ of the sense data in the fixed or the descriptor format; `None` for
+    /// other data. The fields behind the end of short data are 0, as SPC-4 has them.
+    pub fn sense_code(&self) -> Option<[u8; 3]> {
+        if self.data_present != DataPresent::Sense {
+            return None;
+        }
+        let byte = |at: usize| self.data.get(at).copied().unwrap_or(0);
+        // Bit 7 is VALID, which says something about another field.
+        match self.data.first()? & 0x7f {
+            0x70 | 0x71 => Some([byte(2) & 0x0f, byte(12), byte(13)]),
+            0x72 | 0x73 => Some([byte(1) & 0x0f, byte(2), byte(3)]),
+            _ => None,
+        }
     }
 }
 
@@ -616,9 +726,10 @@ mod tests {
             assert_eq!(words(&slot)[..4], [kind, 0x4003_0008, length, 0x0008], "{protocol:?}");
             assert_eq!((&slot.bytes()[0x10..0x24], &slot.bytes()[0x24..]), (&fis[..], &[0; 28][..]), "{protocol:?}");
         }
-        // SRST deassert during NCQ error recovery sets bit 0x800 in word 0.
-        let srst_ncq = Slot::stp_command(tags(), &fis, StpProtocol::SrstDeassert, 0, true);
-        assert_eq!(words(&srst_ncq)[0], 0xb00a_0a00);
+        // Both steps of SRST during NCQ error recovery set bit 0x800 in word 0.
+        for (protocol, kind) in [(StpProtocol::SrstAssert, 0xb08a_0a00), (StpProtocol::SrstDeassert, 0xb00a_0a00)] {
+            assert_eq!(words(&Slot::stp_command(tags(), &fis, protocol, 0, true))[0], kind, "{protocol:?}");
+        }
     }
 
     #[test]
@@ -692,13 +803,21 @@ mod tests {
             (0, 0x8001_0001, EventKind::Ignored),
             (1, 0x8000_0022, EventKind::TransferError),
             (1, 0x22, EventKind::Good),
-            (1, 0x21, EventKind::TransferError),
+            (1, 0x21, EventKind::ProtocolError { is_ata: false }),
+            (1, 0x24, EventKind::Ignored),
+            (1, 0x25, EventKind::Ignored),
+            (1, 0x1224, EventKind::Deferred),
+            (1, 0x1322, EventKind::Deferred),
+            (1, 0x1622, EventKind::Deferred),
+            (1, 0x1124, EventKind::TransferError),
             (2, 0x22, EventKind::TransferError),
             (2, 0x8000_0025, EventKind::AtaError),
             (2, 0x8000_3034, EventKind::AtaError),
-            (3, 0x8000_0040, EventKind::Received),
             (4, 0, EventKind::SequencerFault),
-            (5, 0x55, EventKind::TransferError),
+            (5, 0x55, EventKind::ProtocolError { is_ata: true }),
+            (5, 0x1352, EventKind::Deferred),
+            (5, 0x1554, EventKind::Deferred),
+            (5, 0x1153, EventKind::TransferError),
             (6, 1, EventKind::StuckSlot { element: 0, status: 1 }),
             (7, 0, EventKind::Unknown),
         ] {
@@ -706,9 +825,47 @@ mod tests {
             assert_eq!(event.kind, kind, "opcode {opcode}, status {status:#x}");
             assert_eq!(event.raw_status, status);
         }
-        assert!(Event::parse([0, 0, 0x40, 0]).is_sata_bit6_error());
-        assert!(!Event::parse([0, 0, 0x200, 0]).is_sata_bit6_error());
-        assert!(!Event::parse([0, 0, 0x1, 0]).is_sata_bit6_error());
+        assert!(Event::parse([0, 0, 0x40, 0]).has_status_bit6());
+        assert!(!Event::parse([0, 0, 0x200, 0]).has_status_bit6());
+        assert!(!Event::parse([3 << 1, 0, 0x8000_0040, 0]).has_status_bit6());
+    }
+
+    #[test]
+    fn the_first_set_bit_in_the_order_of_the_stock_firmware_decides_about_the_opcode_3() {
+        for (status, kind) in [
+            (0x8001_0040, EventKind::SmpResponse),
+            (0x8000_0040, EventKind::Received),
+            (0x0c20_2e22, EventKind::PhyAborted),
+            (0x0820_2e22, EventKind::Deferred),
+            (0x0000_0002, EventKind::Deferred),
+            (0x0820_2e20, EventKind::Ignored),
+            (0x0000_0e00, EventKind::TransferError),
+            (0x0020_0e00, EventKind::Deferred),
+            (0x0000_0c00, EventKind::RecoveryFailed { continues: false }),
+            (0x0020_0c00, EventKind::RecoveryFailed { continues: true }),
+            (0x0000_2400, EventKind::TransferError),
+            (0x0020_2400, EventKind::Deferred),
+            (0x0820_e000, EventKind::RecoveryAborted),
+            (0x0820_c000, EventKind::Ignored),
+            (0x0002_8000, EventKind::TransferError),
+            (0x0022_8000, EventKind::Deferred),
+            (0x0822_0000, EventKind::Ignored),
+            (0x0a20_0000, EventKind::Ignored),
+            (0x8800_0000, EventKind::DeviceBits { is_error: false }),
+            (0x8820_0000, EventKind::DeviceBits { is_error: true }),
+            (0x8020_0000, EventKind::AtaError),
+            (0x0010_0000, EventKind::Ignored),
+            (0x0000_0000, EventKind::Ignored),
+        ] {
+            assert_eq!(Event::parse([3 << 1, 0, status, 0]).kind, kind, "{status:#x}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_the_sequencer_keeps_does_not_end_with_the_opcode_2() {
+        let kept = |status| Event::parse([(2 << 1) | 0x800, 0, status, 0]).kind;
+        assert_eq!(kept(0x22), EventKind::Deferred);
+        assert_eq!((kept(0x8000_0025), kept(0x8000_3034)), (EventKind::AtaError, EventKind::AtaError));
     }
 
     #[test]
@@ -719,14 +876,13 @@ mod tests {
             itct: Some(ItctTag::from_raw(0x8009)),
             iost: Some(IostTag::from_raw(0x4003)),
             header: Some(0x0047_8000),
-            is_smp_response: false,
             raw_status: 0x8000_1153,
             detail: 0x5000_1153,
         };
         assert_eq!(Event::parse([0x050a, 0x4003_8009, 0x8000_1153, 0x0047_8000]), expected);
         assert_eq!(Event::parse([0, 0, 1, 0x0047_8000]).header, None);
         let smp = Event::parse([(3 << 1) | (2 << 8), 0x0001_0008, 0x8001_0040, 0x47_8060]);
-        assert_eq!((smp.kind, smp.is_smp_response, smp.itct), (EventKind::Received, true, Some(ItctTag::from_raw(8))));
+        assert_eq!((smp.kind, smp.itct), (EventKind::SmpResponse, Some(ItctTag::from_raw(8))));
     }
 
     #[test]
@@ -737,7 +893,6 @@ mod tests {
             itct: None,
             iost: None,
             header: None,
-            is_smp_response: false,
             raw_status: 0x8000_0002,
             detail: 0x6000_0002,
         };
@@ -756,66 +911,62 @@ mod tests {
 
     #[test]
     fn a_header_tells_sas_from_sata_and_where_the_bytes_are() {
-        let header = |length, is_identify, buffer, payload| FrameHeader { length, is_identify, buffer, payload };
-        assert_eq!(
-            FrameHeader::parse([0x0001_001c, 0], RxFrameKind::Unsolicited),
-            header(0x1c, true, None, FramePayload::Inline)
-        );
-        // Both bit 31 and bit 30 set on a non-IDENTIFY frame: read payload from 0x7f buffer and free it.
-        assert_eq!(
-            FrameHeader::parse([0x0000_0014, 0xc049_a400], RxFrameKind::CommandResponse),
-            header(0x14, false, Some(0x0049_a400), FramePayload::Buffer)
-        );
-        // Bit 16 set on an SMP response or SSP response is NOT IDENTIFY: must read body from 0x7f buffer!
-        assert_eq!(
-            FrameHeader::parse([0x0001_0030, 0xc049_a400], RxFrameKind::SmpResponse),
-            header(0x30, false, Some(0x0049_a400), FramePayload::Buffer)
-        );
-        assert_eq!(
-            FrameHeader::parse([0x0001_002a, 0xc049_a400], RxFrameKind::CommandResponse),
-            header(0x2a, false, Some(0x0049_a400), FramePayload::Buffer)
-        );
-        // SMP response with no 0x7f buffer attached yields empty body (4 B header only at hdr+0x2c).
-        assert_eq!(
-            FrameHeader::parse([0x0001_0030, 0], RxFrameKind::SmpResponse),
-            header(0, false, None, FramePayload::None)
-        );
-        // Bit 31 set without bit 30: buffer must be freed to 0x7f, but no data is read.
-        assert_eq!(
-            FrameHeader::parse([0x0000_0038, 0x8049_a400], RxFrameKind::CommandResponse),
-            header(0, false, Some(0x0049_a400), FramePayload::None)
-        );
-        // Bit 30 without bit 31: no 0x7f buffer is attached; read inline.
-        assert_eq!(
-            FrameHeader::parse([0x0000_0014, 0x4049_a400], RxFrameKind::CommandResponse),
-            header(0x14, false, None, FramePayload::Inline)
-        );
-        // Unsolicited IDENTIFY with bit 31 (or bits 31+30) set: ALWAYS read 28-byte inline AND free 0x7f.
-        assert_eq!(
-            FrameHeader::parse([0x0001_0000, 0x8049_a400], RxFrameKind::Unsolicited),
-            header(0x1c, true, Some(0x0049_a400), FramePayload::Inline)
-        );
-        assert_eq!(
-            FrameHeader::parse([0x0001_001c, 0xc049_a400], RxFrameKind::Unsolicited),
-            header(0x1c, true, Some(0x0049_a400), FramePayload::Inline)
-        );
-        assert_eq!(FrameHeader::parse([0xffff, 0], RxFrameKind::CommandResponse).length, 0x50);
-        assert_eq!(FrameHeader::parse([0xffff, 0xc000_0000], RxFrameKind::CommandResponse).length, 0x400);
+        use FramePayload::{Buffer, Inline, None as Nothing};
+        use RxFrameKind::{CommandResponse, SmpResponse, Unsolicited};
+
+        let slot = Some(0x0049_a400);
+        for (words, kind, length, is_identify, has_prefix, buffer, payload) in [
+            // IDENTIFY lies in the header, and a buffer that came with it only goes back.
+            ([0x0001_001c, 0], Unsolicited, 0x1c, true, false, None, Inline),
+            ([0x0001_0000, 0x8049_a400], Unsolicited, 0x1c, true, false, slot, Inline),
+            ([0x0001_001c, 0xc049_a400], Unsolicited, 0x1c, true, false, slot, Inline),
+            // The information unit of SSP is all in the buffer.
+            ([0x0001_002a, 0xc049_a400], CommandResponse, 0x2a, false, false, slot, Buffer),
+            ([0x0001_ffff, 0xc049_a400], CommandResponse, 0x400, false, false, slot, Buffer),
+            ([0x0001_002a, 0], CommandResponse, 0, false, false, None, Nothing),
+            // An SMP response and a FIS start in the header.
+            ([0x0001_0030, 0xc049_a400], SmpResponse, 0x30, false, true, slot, Buffer),
+            ([0x0001_0030, 0], SmpResponse, 0, false, true, None, Nothing),
+            ([0x0000_0010, 0xc049_a400], Unsolicited, 0x10, false, true, slot, Buffer),
+            ([0x0000_0010, 0xc049_a400], CommandResponse, 0x10, false, true, slot, Buffer),
+            ([0x0000_0004, 0xc049_a400], CommandResponse, 4, false, true, slot, Buffer),
+            ([0x0000_ffff, 0xc049_a400], CommandResponse, 0x10, false, true, slot, Buffer),
+            // A FIS without the bits 31 and 30 has nothing but its start.
+            ([0x0000_0000, 0], CommandResponse, 0, false, true, None, Nothing),
+            ([0x0000_0010, 0x8049_a400], CommandResponse, 0, false, true, slot, Nothing),
+            ([0x0000_0010, 0x4049_a400], CommandResponse, 0, false, true, None, Nothing),
+        ] {
+            let expected = FrameHeader { length, is_identify, has_prefix, buffer, payload };
+            assert_eq!(FrameHeader::parse(words, kind), expected, "{words:x?}, {kind:?}");
+        }
     }
 
     #[test]
-    fn a_frame_has_only_the_bytes_that_came() {
+    fn a_frame_starts_with_the_bytes_of_its_header() {
         let mut frame = ReceivedFrame::new();
-        frame.start(&FrameHeader::parse([20, 0], RxFrameKind::CommandResponse)).fill(0x34);
-        assert_eq!((frame.is_identify(), frame.fis()), (false, Some(&[0x34; 20])));
-        frame.start(&FrameHeader::parse([0x1_0013, 0], RxFrameKind::Unsolicited)).fill(1);
-        assert_eq!((frame.is_identify(), frame.bytes(), frame.fis()), (true, &[1; 19][..], None));
-        frame.start_smp([0x41, 0x10, 0x00, 0x1c], 4).copy_from_slice(&[1, 2, 3, 4]);
-        assert_eq!((frame.is_identify(), frame.bytes()), (false, &[0x41, 0x10, 0x00, 0x1c, 1, 2, 3, 4][..]));
-        // Oversized SMP body is capped to 1024 so total never exceeds 1028.
-        let body = frame.start_smp([0x41, 0, 0, 0], 2000);
-        assert_eq!(body.len(), 1024);
-        assert_eq!(frame.bytes().len(), 1028);
+        let mut take = |words, kind, prefix, payload: &[u8]| {
+            frame.start(&FrameHeader::parse(words, kind), prefix).copy_from_slice(payload);
+            frame.clone()
+        };
+        let rest = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let first = take([0x10, 0xc000_0000], RxFrameKind::Unsolicited, [0x34, 0, 0x50, 0], &rest);
+        let fis = [0x34, 0, 0x50, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        assert_eq!((first.is_identify(), first.fis()), (false, Some(&fis)));
+
+        let bits = take([4, 0xc000_0000], RxFrameKind::CommandResponse, [0xa1, 0, 0x41, 0x40], &[0x20, 0, 0, 0]);
+        assert_eq!(bits.bytes(), [0xa1, 0, 0x41, 0x40, 0x20, 0, 0, 0]);
+        let cut = take([0, 0], RxFrameKind::CommandResponse, [0xa1, 0, 0x41, 0x40], &[]);
+        assert_eq!(cut.bytes(), [0xa1, 0, 0x41, 0x40]);
+
+        let response = take([0x1_0004, 0xc000_0000], RxFrameKind::CommandResponse, [0xee; 4], &[1, 2, 3, 4]);
+        assert_eq!(response.bytes(), [1, 2, 3, 4]);
+        let identify = take([0x1_0013, 0], RxFrameKind::Unsolicited, [0xee; 4], &[1; 19]);
+        assert_eq!((identify.is_identify(), identify.bytes(), identify.fis()), (true, &[1; 19][..], None));
+        let smp = take([0x1_0004, 0xc000_0000], RxFrameKind::SmpResponse, [0x41, 0x10, 0, 0x1c], &[1, 2, 3, 4]);
+        assert_eq!((smp.is_identify(), smp.bytes()), (false, &[0x41, 0x10, 0, 0x1c, 1, 2, 3, 4][..]));
+        // The longest response has 1028 bytes.
+        let longest = take([0x1_ffff, 0xc000_0000], RxFrameKind::SmpResponse, [0x41, 0, 0, 0], &[7; 1024]);
+        assert_eq!(longest.bytes().len(), 1028);
     }
 
     #[test]
@@ -855,6 +1006,27 @@ mod tests {
         assert_eq!((bare.status, bare.data.len(), bare.task_code()), (2, 0, None));
         frame[0x0a] = 3;
         assert_eq!((SspResponse::parse(&frame), SspResponse::parse(&frame[..0x17])), (None, None));
+    }
+
+    #[test]
+    fn sense_data_of_both_formats_has_the_key_and_the_code() {
+        type SenseCase<'a> = (DataPresent, &'a [u8], Option<[u8; 3]>);
+        let mut fixed = [0; 18];
+        (fixed[0], fixed[2], fixed[12], fixed[13]) = (0xf0, 0x62, 0x04, 0x11);
+        let cases: [SenseCase<'_>; 8] = [
+            (DataPresent::Sense, &fixed, Some([0x02, 0x04, 0x11])),
+            (DataPresent::Sense, &[0x71, 0, 0x05], Some([0x05, 0, 0])),
+            (DataPresent::Sense, &[0x72, 0xf2, 0x04, 0x11, 0, 0, 0, 0], Some([0x02, 0x04, 0x11])),
+            (DataPresent::Sense, &[0x73, 0x06, 0x29], Some([0x06, 0x29, 0])),
+            (DataPresent::Sense, &[0x7f, 2, 4, 0x11], None),
+            (DataPresent::Sense, &[], None),
+            (DataPresent::Response, &fixed, None),
+            (DataPresent::None, &[], None),
+        ];
+        for (number, (data_present, data, expected)) in cases.into_iter().enumerate() {
+            let response = SspResponse { status: 2, data_present, data };
+            assert_eq!(response.sense_code(), expected, "case {number}");
+        }
     }
 
     #[test]

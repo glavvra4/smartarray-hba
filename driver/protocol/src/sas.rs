@@ -14,6 +14,8 @@ pub const MAX_TARGETS: usize = 248;
 pub const NO_PORT: u8 = 0xff;
 /// [`PhyInfoEntry::itct_handle`] of a PHY without a device.
 pub const NO_HANDLE: u16 = 0xffff;
+/// [`PhyInfoEntry::dfe_dlev`] of a PHY whose amplitude is not measured.
+pub const NO_DLEV: u8 = 0xff;
 /// Minimum SMP request payload length (excluding the 4-byte hardware CRC).
 pub const SMP_MIN_REQUEST_LEN: usize = 4;
 /// Maximum inline SMP request length (excluding the 4-byte hardware CRC).
@@ -89,6 +91,24 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// How far the adaptation of the receiver is, [`PhyInfoEntry::dfe_state`].
+    pub enum DfeState {
+        /// The receiver is not adapted: the link is down or slower than 6 Gbit/s.
+        Idle = 0,
+        /// The speed negotiation has come to 6 Gbit/s.
+        Armed6g = 1,
+        /// The gain of the CTLE is being chosen.
+        CtlePhase = 2,
+        /// A tap is at its limit or there is no amplitude, and the loops start again.
+        SatRecovery = 3,
+        /// The taps settle with the gain that was chosen.
+        NormalSettle = 4,
+        /// The receiver is adapted.
+        Done = 5,
+    }
+}
+
 wire_struct! {
     /// The state of a PHY and of the device on it.
     #[repr(C)]
@@ -101,7 +121,8 @@ wire_struct! {
         0x02 => link_rate: u8,
         /// The value of [`PhyProtocol`].
         0x03 => protocol: u8,
-        /// [`PhyInfoEntry::PRESENT`], [`PhyInfoEntry::ENABLED`] and [`PhyInfoEntry::NCQ_CAPABLE`].
+        /// [`PhyInfoEntry::PRESENT`], [`PhyInfoEntry::ENABLED`], [`PhyInfoEntry::NCQ_CAPABLE`],
+        /// [`PhyInfoEntry::DFE_ACTIVE`] and [`PhyInfoEntry::DFE_ADAPTED`].
         0x04 => flags: u16,
         /// The number of the device in the controller, [`NO_HANDLE`] without a device. Another device has another one.
         0x06 => itct_handle: u16,
@@ -121,8 +142,20 @@ wire_struct! {
         0x34 => port_id: u8,
         /// Bitmask of all HBA PHYs sharing `port_id` (wide port; e.g. `0x0f` for 4-lane SFF-8087; 0 on 1.0–1.2).
         0x35 => port_phy_mask: u8,
+        /// The value of [`DfeState`]. This field and the next ones need [`crate::cfg::Capabilities::DFE`].
+        0x36 => dfe_state: u8,
+        /// The gain of the CTLE: `0x0a`, `0x13`, `0x1d`, `0x26` or `0x25`; 0 when the link is not at 6 Gbit/s.
+        0x37 => dfe_ctle_gain: u8,
+        /// The offset of the phase interpolator in 1/32 of the unit interval.
+        0x38 => dfe_pi_offset: i8,
+        /// The amplitude of the received signal, 0 to 31; [`NO_DLEV`] when it is not measured.
+        0x39 => dfe_dlev: u8,
+        /// The first tap of the DFE.
+        0x3a => dfe_h1: i8,
+        /// The second tap of the DFE.
+        0x3b => dfe_h2: i8,
         /// Reserved, 0.
-        0x36 => reserved: [u8; 10],
+        0x3c => reserved: [u8; 4],
     }
 }
 
@@ -133,6 +166,12 @@ impl PhyInfoEntry {
     pub const ENABLED: u16 = 1 << 1;
     /// The flag of a SATA device that the controller can send queued commands to.
     pub const NCQ_CAPABLE: u16 = 1 << 2;
+    /// The flag of a PHY whose link may still come up, so that the host should wait: its receiver is being adapted, it
+    /// has stopped and waits for the calibration of the receiver, or it has no link and tries 6 Gbit/s, up to the end
+    /// of the first try at a lower rate after three failed ones.
+    pub const DFE_ACTIVE: u16 = 1 << 3;
+    /// The flag of a PHY whose receiver has been adapted: [`DfeState::Done`].
+    pub const DFE_ADAPTED: u16 = 1 << 4;
 }
 
 impl Wire for [PhyInfoEntry; MAX_PHYS] {
@@ -253,20 +292,22 @@ impl StpExecCmd {
     pub const READ_LOG_EXT_RECOVERY: u32 = 1 << 1;
 
     /// Returns whether every field has a value of the protocol. The device takes the tag of a queued command from the
-    /// bits 7:3 of the sector count, so the FIS must have the tag of [`StpExecCmd::ncq_tag`] there.
+    /// bits 7:3 of the sector count, so the FIS must have the tag of [`StpExecCmd::ncq_tag`] there and zeros below it.
+    /// A queued command that succeeds has no D2H FIS of its own, so it cannot ask for one.
     pub fn is_valid(&self) -> bool {
         let Some(protocol) = StpProtocol::from_raw(self.protocol) else {
             return false;
         };
-        let has_tag = if protocol == StpProtocol::Ncq {
-            self.ncq_tag < MAX_NCQ_TAGS && self.fis[12] >> 3 == self.ncq_tag
+        let returns_fis = self.stp_flags & Self::RETURN_D2H_ALWAYS != 0;
+        let is_queue_valid = if protocol == StpProtocol::Ncq {
+            self.ncq_tag < MAX_NCQ_TAGS && self.fis[12] == self.ncq_tag << 3 && !returns_fis
         } else {
             self.ncq_tag == 0
         };
         let has_buffer = usize::from(self.aux_len) >= FIS_SIZE;
         self.fis[0] == FIS_REG_H2D
-            && has_tag
-            && (has_buffer || (self.aux_len == 0 && self.stp_flags & Self::RETURN_D2H_ALWAYS == 0))
+            && is_queue_valid
+            && (has_buffer || (self.aux_len == 0 && !returns_fis))
             && self.stp_flags & !(Self::RETURN_D2H_ALWAYS | Self::READ_LOG_EXT_RECOVERY) == 0
             && self.reserved == [0; 4]
     }
@@ -466,7 +507,7 @@ wire_struct! {
 impl SmpExecCmd {
     /// Returns whether every field has a value of the protocol.
     pub fn is_valid(&self) -> bool {
-        self.resp_len != 0 && self.reserved == [0; 28]
+        (1..=SMP_MAX_RESPONSE_LEN as u32).contains(&self.resp_len) && self.reserved == [0; 28]
     }
 }
 
@@ -582,17 +623,17 @@ impl TargetResetCmd {
 #[cfg(test)]
 mod tests {
     use super::{
-        DataPresent, FIS_REG_H2D, LinkRate, LinkState, NO_HANDLE, PhyAction, PhyControlCmd, PhyInfoEntry, PhyInfoTable,
-        PhyProtocol, SmpExecCmd, SspDetail, SspExecCmd, SspTmfCmd, StpDetail, StpExecCmd, StpProtocol, TargetEntry,
-        TargetListDetail, TargetListHeader, TargetResetAction, TargetResetCmd, TaskAttribute, TmfFunction, TmfResponse,
-        WcsRefusal,
+        DataPresent, DfeState, FIS_REG_H2D, LinkRate, LinkState, NO_HANDLE, PhyAction, PhyControlCmd, PhyInfoEntry,
+        PhyInfoTable, PhyProtocol, SmpExecCmd, SspDetail, SspExecCmd, SspTmfCmd, StpDetail, StpExecCmd, StpProtocol,
+        TargetEntry, TargetListDetail, TargetListHeader, TargetResetAction, TargetResetCmd, TaskAttribute, TmfFunction,
+        TmfResponse, WcsRefusal,
     };
     use crate::wire::image;
 
     fn read_fpdma() -> StpExecCmd {
         let mut fis = [0; 20];
         (fis[0], fis[12]) = (FIS_REG_H2D, 31 << 3);
-        StpExecCmd { fis, protocol: StpProtocol::Ncq as u8, ncq_tag: 31, aux_len: 20, stp_flags: 3, reserved: [0; 4] }
+        StpExecCmd { fis, protocol: StpProtocol::Ncq as u8, ncq_tag: 31, aux_len: 20, stp_flags: 2, reserved: [0; 4] }
     }
 
     fn inquiry() -> SspExecCmd {
@@ -614,6 +655,14 @@ mod tests {
             running_disparity_count: 0x2526_2728,
             loss_of_sync_count: 0x292a_2b2c,
             phy_reset_failed_count: 0x2d2e_2f30,
+            port_id: 1,
+            port_phy_mask: 0x0f,
+            dfe_state: DfeState::Done as u8,
+            dfe_ctle_gain: 0x1d,
+            dfe_pi_offset: -1,
+            dfe_dlev: 31,
+            dfe_h1: -32,
+            dfe_h2: 15,
             ..PhyInfoEntry::zeroed()
         };
         entry.sata_sig_fis[0] = 0x34;
@@ -624,7 +673,7 @@ mod tests {
             (0x10, &[0x24, 0x23, 0x22, 0x21, 0x28, 0x27, 0x26, 0x25]),
             (0x18, &[0x2c, 0x2b, 0x2a, 0x29, 0x30, 0x2f, 0x2e, 0x2d]),
             (0x20, &[0x34]),
-            (0x33, &[0x5a]),
+            (0x33, &[0x5a, 0x01, 0x0f, 0x05, 0x1d, 0xff, 0x1f, 0xe0, 0x0f]),
         ]);
         assert_eq!((entry.to_bytes(), PhyInfoEntry::from_bytes(&raw)), (raw, entry));
     }
@@ -754,6 +803,7 @@ mod tests {
         assert!(known(|raw| LinkState::from_raw(raw).is_some()).eq([0, 1, 2]));
         assert!(known(|raw| LinkRate::from_raw(raw).is_some()).eq([0, 8, 9, 10]));
         assert!(known(|raw| PhyProtocol::from_raw(raw).is_some()).eq([0, 1, 2, 3]));
+        assert!(known(|raw| DfeState::from_raw(raw).is_some()).eq([0, 1, 2, 3, 4, 5]));
         assert!(known(|raw| PhyAction::from_raw(raw).is_some()).eq([1, 2, 3, 0x12, 0x20]));
         assert!(known(|raw| StpProtocol::from_raw(raw).is_some()).eq([1, 2, 4, 5, 6, 7, 8]));
         assert!(known(|raw| TaskAttribute::from_raw(raw).is_some()).eq([0, 1, 2, 4]));
@@ -778,19 +828,30 @@ mod tests {
 
     #[test]
     fn stp_exec_accepts_a_tag_of_a_queued_command_only() {
-        let non_data = StpExecCmd { protocol: StpProtocol::NonData as u8, ncq_tag: 0, ..read_fpdma() };
-        let without_answer = StpExecCmd { aux_len: 0, stp_flags: StpExecCmd::READ_LOG_EXT_RECOVERY, ..read_fpdma() };
-        for right in [read_fpdma(), non_data.clone(), without_answer.clone()] {
+        let non_data = StpExecCmd {
+            protocol: StpProtocol::NonData as u8,
+            ncq_tag: 0,
+            stp_flags: StpExecCmd::RETURN_D2H_ALWAYS,
+            ..read_fpdma()
+        };
+        let long_buffer = StpExecCmd { aux_len: u16::MAX, ..read_fpdma() };
+        let without_answer = StpExecCmd { aux_len: 0, ..read_fpdma() };
+        for right in [read_fpdma(), non_data.clone(), long_buffer, without_answer] {
             assert!(right.is_valid(), "{right:?}");
         }
+        // The bits 2:0 of the sector count are reserved.
+        let mut low_bits = read_fpdma();
+        low_bits.fis[12] |= 1;
         for wrong in [
+            low_bits,
+            StpExecCmd { stp_flags: StpExecCmd::RETURN_D2H_ALWAYS, ..read_fpdma() },
+            StpExecCmd { aux_len: 0, ..non_data.clone() },
             StpExecCmd { ncq_tag: 32, ..read_fpdma() },
             // The device would answer with the tag 31 of the FIS.
             StpExecCmd { ncq_tag: 30, ..read_fpdma() },
             StpExecCmd { ncq_tag: 1, ..non_data },
             StpExecCmd { protocol: 3, ..read_fpdma() },
             StpExecCmd { aux_len: 19, stp_flags: 0, ..read_fpdma() },
-            StpExecCmd { stp_flags: StpExecCmd::RETURN_D2H_ALWAYS, ..without_answer },
             StpExecCmd { stp_flags: 4, ..read_fpdma() },
             StpExecCmd { reserved: [0, 0, 0, 1], ..read_fpdma() },
             StpExecCmd { fis: [0; 20], ..read_fpdma() },
@@ -836,6 +897,8 @@ mod tests {
     #[test]
     fn smp_exec_needs_room_for_the_response() {
         assert!(SmpExecCmd { resp_len: 8, reserved: [0; 28] }.is_valid());
+        assert!(SmpExecCmd { resp_len: 1028, reserved: [0; 28] }.is_valid());
+        assert!(!SmpExecCmd { resp_len: 1029, reserved: [0; 28] }.is_valid());
         assert!(!SmpExecCmd { resp_len: 0, reserved: [0; 28] }.is_valid());
         assert!(!SmpExecCmd { resp_len: 8, reserved: [1; 28] }.is_valid());
     }

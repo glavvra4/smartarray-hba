@@ -1,9 +1,9 @@
 //! The configuration: what the firmware offers, what the host chooses and how the firmware checks the choice.
 
+use crate::MAX_QUEUES;
 use crate::flash::{EMERGENCY_SWITCH_MAGIC, EmergencySwitchError, FlashBank};
 use crate::queue::{Cqe, QueueDepth, Sqe};
 use crate::wire::wire_struct;
-use crate::{MAX_QUEUES, PROTO_MAJOR};
 
 /// The signature of a [`CfgTable`] of this protocol. The stock firmware has `CISS` there.
 pub const SIGNATURE: [u8; 8] = *b"PM8011H\0";
@@ -45,6 +45,8 @@ impl Capabilities {
     pub const AEN: Self = Self(1 << 11);
     /// Wide ports, built-in SAS expander discovery, `TARGET_LIST`, and `TARGET_RESET`.
     pub const EXPANDER: Self = Self(1 << 12);
+    /// The adaptation of the receiver (DFE) for links of 6 Gbit/s, and its state in [`crate::sas::PhyInfoEntry`].
+    pub const DFE: Self = Self(1 << 13);
 
     /// Returns the capabilities of the field.
     pub const fn from_raw(raw: u64) -> Self {
@@ -130,7 +132,7 @@ wire_struct! {
     pub struct CfgTable [256] {
         /// [`SIGNATURE`].
         0x00 => signature: [u8; 8],
-        /// [`PROTO_MAJOR`].
+        /// [`crate::PROTO_MAJOR`].
         0x08 => proto_major: u16,
         /// [`crate::PROTO_MINOR`].
         0x0a => proto_minor: u16,
@@ -306,10 +308,10 @@ impl CfgTable {
     ///
     /// The [`ConfigError`] of the first field that is wrong.
     pub fn host_config(&self) -> Result<HostConfig, ConfigError> {
-        if self.host_proto_major != PROTO_MAJOR || self.host_proto_minor > self.proto_minor {
+        if self.host_proto_major != self.proto_major || self.host_proto_minor > self.proto_minor {
             return Err(ConfigError::ProtoVersion);
         }
-        if self.reserved2 != 0 || self.reserved3 != 0 || self.reserved4 != [0; 72] {
+        if self.reserved2 != 0 || self.reserved3 != 0 || self.reserved4 != [0; 72] || self.reserved5 != [0; 8] {
             return Err(ConfigError::Features);
         }
         let notification = Notification::from_features(self.host_features).ok_or(ConfigError::Features)?;
@@ -599,6 +601,7 @@ mod tests {
             (CfgTable { queue_desc_addr: u64::MAX - 0x3f, num_queues: 3, ..table() }, ConfigError::QueueDesc),
             (CfgTable { reserved2: 1, ..table() }, ConfigError::Features),
             (CfgTable { reserved3: 1, ..table() }, ConfigError::Features),
+            (CfgTable { reserved5: [0, 0, 0, 0, 0, 0, 0, 1], ..table() }, ConfigError::Features),
             (
                 CfgTable {
                     reserved4: {

@@ -125,6 +125,7 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
     /// Executes a command of the controller to its end or starts one of the transport; `timeout_ms` is its limit of
     /// time, 0 for none. Returns `None` for a command that the transport will report and for an `ASYNC_EVENT` that
     /// waits, which has no limit of time.
+    #[inline(never)]
     pub(crate) fn execute(&mut self, queue: u8, sqe: &Sqe, timeout_ms: u32) -> Option<TransportOutcome> {
         let Some(opcode) = Opcode::from_raw(sqe.opcode) else {
             return Some(TransportOutcome::from_status(StatusCode::InvalidOpcode));
@@ -202,6 +203,7 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
     /// Starts the transport with the microcode of the host and returns its CRC-32.
     ///
     /// The host sees the new capabilities before the completion of the command.
+    #[inline(never)]
     fn load_wcs(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
         self.check_direct(sqe, Direction::ToDevice, sqe.data_len, [0; 32])?;
         if sqe.data_len != WCS_SIZE as u32 {
@@ -257,6 +259,7 @@ impl<'a, H: HostBus, T: Transport, F: NorBus> Controller<'a, H, T, F> {
     }
 
     /// Writes a sector of the flash; [`BankedFlash`] refuses the ones that must stay.
+    #[inline(never)]
     fn flash_write_sector(&mut self, sqe: &Sqe) -> Result<u32, TransportOutcome> {
         let offset = FlashRwParams::from_bytes(&sqe.cmd).offset;
         self.check_direct(sqe, Direction::ToDevice, STAGING_SIZE as u32, rw_params(offset))?;

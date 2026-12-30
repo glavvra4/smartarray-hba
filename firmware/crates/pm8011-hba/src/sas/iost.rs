@@ -231,6 +231,9 @@ pub struct ActiveCommand {
     pub list: Option<u16>,
     /// When the time of the command is over, `None` without a limit.
     pub deadline_ms: Option<u64>,
+    /// The `detail` of the first error whose command the sequencer has not ended yet (`EventKind::Deferred`): the last
+    /// event of the command must not pass for a success.
+    pub deferred_error: Option<u32>,
     /// The first word of the last event that did not end the command (`EventKind::Ignored`), 0 if none.
     pub last_ignored_head: u32,
     /// The status of that event, 0 if none.
@@ -253,6 +256,7 @@ impl ActiveCommand {
             answer: AnswerBuffer { address: 0, length: 0 },
             list: None,
             deadline_ms: None,
+            deferred_error: None,
             last_ignored_head: 0,
             last_ignored_status: 0,
             last_ignored_frame_len: 0,
@@ -268,6 +272,11 @@ impl ActiveCommand {
     /// Returns whether this command expects an SMP response frame.
     pub const fn is_smp(&self) -> bool {
         matches!(self.kind, CommandKind::Smp { .. } | CommandKind::DiscoverySmp | CommandKind::ResetSmp { .. })
+    }
+
+    /// Returns whether this is a command to a SATA device.
+    pub const fn is_ata(&self) -> bool {
+        matches!(self.kind, CommandKind::Stp { .. } | CommandKind::ReadLog)
     }
 
     /// Returns the tag of a queued command.

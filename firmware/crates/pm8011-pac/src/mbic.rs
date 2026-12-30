@@ -70,9 +70,15 @@ pub struct RegisterBlock {
     _gap12c: [u32; gap(0x12c, 0x140)],
     /// The divider of the timers: 250 makes 1 MHz.
     pub timer_divider: ReadWrite<u32>,
-    /// The modes of the three timers, three bits each.
+    /// The modes of the three timers, three bits each, see [`TIMER2_MODE_SHIFT`].
     pub timer_mode: ReadWrite<u32>,
-    _gap148: [u32; gap(0x148, 0x180)],
+    /// The timers that have expired, see [`TIMER2_BIT`]; writing ones clears them.
+    pub timer_status: ReadWrite<u32>,
+    /// The timers that raise an interrupt, by the bits of `timer_status`.
+    pub timer_irq_mask: ReadWrite<u32>,
+    /// The reload values of the timers 2, 1 and 0, in this order; see [`TIMER_RELOAD_START`].
+    pub timer_reload: [ReadWrite<u32>; 3],
+    _gap15c: [u32; gap(0x15c, 0x180)],
     /// DMAXOR: the length in bytes, 20 bits.
     pub dma_length: ReadWrite<u32>,
     /// DMAXOR: an address; the meaning is not established.
@@ -120,6 +126,18 @@ pub const CORE_START: u32 = 1;
 pub const CORE_CONTROL_BIT1: u32 = 1 << 1;
 /// The bit of `window_control` that puts the windows into effect.
 pub const WINDOWS_ENABLE: u32 = 1;
+/// The value of `timer_divider` for a clock of 1 MHz.
+pub const TIMER_DIVIDER_1MHZ: u32 = 250;
+/// The bit of timer 2 in `timer_status` and `timer_irq_mask`.
+pub const TIMER2_BIT: u32 = 1 << 2;
+/// The lowest bit of the mode of timer 2 in `timer_mode`.
+pub const TIMER2_MODE_SHIFT: u32 = 6;
+/// The mask of the mode of timer 2 in `timer_mode`.
+pub const TIMER2_MODE_MASK: u32 = 0x7 << TIMER2_MODE_SHIFT;
+/// The mode the stock firmware gives timer 2 for the adaptation of the receivers.
+pub const TIMER2_MODE_DFE: u32 = 4;
+/// The bit of `timer_reload` that starts the timer.
+pub const TIMER_RELOAD_START: u32 = 1 << 31;
 /// The bit of `dma_command` that is set while the engine works.
 pub const DMA_BUSY: u32 = 1 << 1;
 /// The operation of `dma_command` that fills the destination with the pattern.
@@ -208,7 +226,8 @@ mod tests {
             setup_0a8: 0x0a8, setup_0ac: 0x0ac, setup_0b0: 0x0b0, msi_window_hi: 0x0b4, msi_window_lo: 0x0b8,
             setup_0c0: 0x0c0, setup_0c8: 0x0c8, window_control: 0x104, nmi_vector: 0x118, error_state: 0x11c,
             error_mask: 0x120, error_status: 0x124, error_mask_128: 0x128, timer_divider: 0x140, timer_mode: 0x144,
-            dma_length: 0x180, dma_address_184: 0x184, dma_source: 0x188, dma_destination_hi: 0x18c,
+            timer_status: 0x148, timer_irq_mask: 0x14c, timer_reload: 0x150, dma_length: 0x180,
+            dma_address_184: 0x184, dma_source: 0x188, dma_destination_hi: 0x18c,
             dma_destination_lo: 0x190, dma_command: 0x194, error_state_198: 0x198, error_state_19c: 0x19c,
             irq_state: 0x400, irq_state_410: 0x410, ipi_request: 0x418, ipi_request_41c: 0x41c, irq_level: 0x420,
             irq_setup_430: 0x430, irq_setup_434: 0x434, irq_group_level: 0x438, irq_enable: 0x458,

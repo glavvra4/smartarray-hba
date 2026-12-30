@@ -10,9 +10,12 @@ fn main() -> Result<(), VarError> {
     if env::var("CARGO_CFG_TARGET_ARCH")? == "mips" {
         println!("cargo::rustc-link-search={linker}");
         println!("cargo::rustc-link-arg-bins=-Tlink-payload.x");
-        // The default page of lld for MIPS is 64 KiB. It becomes the p_align of the segments, and link-payload.x aligns
-        // them to 4 KiB.
-        println!("cargo::rustc-link-arg-bins=-zmax-page-size=4096");
+        // The default page of lld for MIPS is 64 KiB. It becomes the p_align of the only segment, which link-payload.x
+        // starts at a multiple of 64 bytes.
+        println!("cargo::rustc-link-arg-bins=-zmax-page-size=64");
+        // Functions with the same code share one copy. The firmware compares no addresses of functions, so `all`, which
+        // folds those whose address is taken too, changes nothing it can see.
+        println!("cargo::rustc-link-arg-bins=--icf=all");
     }
     Ok(())
 }

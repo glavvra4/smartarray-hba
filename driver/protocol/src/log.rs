@@ -12,7 +12,7 @@ pub const LOG_FLAG_PANIC: u32 = 1 << 0;
 /// The bit of [`LogRingHeader::flags`]: the firmware stopped on an exception of the CPU.
 pub const LOG_FLAG_EXCEPTION: u32 = 1 << 1;
 /// The bit of [`LogRingHeader::flags`]: the text has filled the ring once, so all of it is text even when
-/// [`LogRingHeader::write_pos`] is small again after 2^32 bytes. A firmware of the protocol 1.1 does not set it.
+/// [`LogRingHeader::write_pos`] has started again from 0. A firmware of the protocol 1.1 does not set it.
 pub const LOG_FLAG_WRAPPED: u32 = 1 << 2;
 /// The offset of the ring in BAR0 when there is no table that tells it.
 pub const DEFAULT_LOG_OFFSET: u32 = 0x2000;
@@ -27,7 +27,8 @@ wire_struct! {
         0x00 => magic: u32,
         /// The size of the text in bytes, the size of the ring without the header.
         0x04 => capacity: u32,
-        /// The number of bytes ever written, modulo 2^32. The next byte goes to `write_pos % capacity`.
+        /// The number of bytes ever written, modulo the highest multiple of the capacity that 32 bits hold. The next byte
+        /// goes to `write_pos % capacity`.
         0x08 => write_pos: u32,
         /// [`LOG_FLAG_PANIC`], [`LOG_FLAG_EXCEPTION`] and [`LOG_FLAG_WRAPPED`].
         0x0c => flags: u32,
@@ -116,6 +117,22 @@ mod tests {
             write_pos = write_pos.wrapping_add(1);
             let header = LogRingHeader { flags: LOG_FLAG_WRAPPED, ..header(write_pos) };
             assert_eq!(extract::<8>(&header, &data), (*text, 8), "{write_pos:#x}");
+        }
+        assert_eq!(write_pos, 2);
+    }
+
+    #[test]
+    fn the_text_has_no_gap_when_the_position_starts_again_at_a_multiple_of_the_capacity() {
+        // The highest multiple of 0x1ff0 that 32 bits hold.
+        let wrap = 0xffff_ffe0_u32;
+        let mut data = [b'.'; 0x1ff0];
+        let mut write_pos = wrap - 2;
+        for (byte, text) in [(b'1', b"...1"), (b'2', b"..12"), (b'3', b".123"), (b'4', b"1234")] {
+            data[(write_pos % 0x1ff0) as usize] = byte;
+            write_pos = (write_pos + 1) % wrap;
+            let header = LogRingHeader { capacity: 0x1ff0, flags: LOG_FLAG_WRAPPED, ..header(write_pos) };
+            assert_eq!(extract::<4>(&header, &data), (*text, 4), "{write_pos:#x}");
+            assert_eq!(extract::<0x1ff0>(&header, &data).1, 0x1ff0, "{write_pos:#x}");
         }
         assert_eq!(write_pos, 2);
     }
