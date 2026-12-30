@@ -15,6 +15,9 @@
  * has undefined upper bits. The result is in EAX; EBX, ESI, EDI, EBP, DS, ES
  * and DF = 0 are preserved. C functions are called with calll and helpers
  * return with retl; the upper half of ESP is always zero.
+ *
+ * Sections: .init.text is gone after POST (see rom.ld), so only code that runs
+ * inside pm8011_rom_init() may be there. Everything else is in .rom.head or .text.
  */
 
 	.code16
@@ -28,6 +31,10 @@
 .equ PM8011_SCRATCH_ORIG_SEG,	0x0006
 .equ PM8011_SCRATCH_FIRST_DRV,	0x0008
 .equ PM8011_SCRATCH_NUM_DRV,	0x0009
+.equ PM8011_SCRATCH_ORIG_INT15,	0x0010
+.equ ROM_SIZE_BLOCKS,		0x0002	/* ROM header: size in 512-byte blocks */
+.equ BDA_EBDA_SEG,		0x000e
+.equ BDA_BASE_MEM_KB,		0x0013
 
 /* =========================================================================
  * Option ROM Header, PCIR, and $PnP Expansion Header
@@ -37,7 +44,7 @@
 rom_header:
 	.byte 0x55, 0xaa		/* 0x00: Option ROM signature */
 	.byte 0x00			/* 0x02: Size in 512B blocks (fixrom.py) */
-	jmp rom_init_entry		/* 0x03: POST init entry (3 bytes) */
+	jmp rom_init_entry		/* 0x03: POST init entry */
 
 	.org 0x18
 	.word pcir_header		/* 0x18: Offset to PCIR */
@@ -62,6 +69,7 @@ pcir_header:
 
 	/* 0x40: $PnP Expansion Header (32 bytes, 16-byte aligned, BBS 1.01) */
 	.org 0x40
+	.global pnp_header
 pnp_header:
 	.ascii "$PnP"			/* +0x00: Signature */
 	.byte 0x01			/* +0x04: Structure revision */
@@ -81,8 +89,10 @@ pnp_header:
 	.word 0x0000			/* +0x1E: Static Resource Info Vector */
 
 	.section .rodata.cs, "a"
+	.global pnp_mfg_str
 pnp_mfg_str:
 	.asciz "PM8011"
+	.global pnp_prod_str
 pnp_prod_str:
 	.asciz "PM8011 Open HBA (SAS/SATA)"
 
@@ -91,11 +101,14 @@ pnp_prod_str:
 	.global g_state_seg
 g_state_seg:
 	.word 0x0000
+	.global g_init_done
+g_init_done:				/* 1 = POST init has run and .init.* is given up */
+	.byte 0x00
 
 /* =========================================================================
  * Option ROM Entry Points: POST init_entry, BBS BCV, INT 13h ISR
  * ========================================================================= */
-	.section .text, "ax"
+	.section .rom.head, "ax"
 
 /*
  * PCI Option ROM POST initialization entry.
@@ -103,13 +116,21 @@ g_state_seg:
  * Returns:  AX = 0x0120 (BBS 1.01 DDIM: IPL + INT 13h block device attached)
  *           when num_drives > 0, or AX = 0x0000 when 0/skipped;
  *           all other registers preserved.
+ *
+ * The first call gives up the init part of the ROM (DDIM runtime shrink). A later
+ * call must not enter it, because the memory may belong to another ROM by then.
  */
+	.global rom_init_entry
 rom_init_entry:
 	pushal
 	pushw %ds
 	pushw %es
 	pushfw
 	cld
+
+	xorw %dx, %dx			/* the AX to return */
+	cmpb $0, %cs:g_init_done
+	jne .Linit_return
 
 	/* Ensure A20 is enabled so MMIO above 1 MiB (BAR0) is reachable */
 	call bios_enable_a20_raw
@@ -122,12 +143,33 @@ rom_init_entry:
 
 	calll pm8011_rom_init		/* bdf is in AX since the entry */
 
-	/* Patch saved AX inside pushal frame ([sp+34]) with BBS 1.01 DDIM status */
+	/* BBS 1.01 DDIM status */
 	xorw %dx, %dx
 	testb %al, %al
 	jz 1f
 	movw $0x0120, %dx
 1:
+	/*
+	 * Shrink the ROM to its runtime part. In write-protected shadow RAM the flag
+	 * does not stick, and then neither the size nor the checksum may change.
+	 */
+	movb $1, %cs:g_init_done
+	cmpb $0, %cs:g_init_done
+	je .Linit_return
+	movb $__runtime_blocks, %cs:ROM_SIZE_BLOCKS
+
+	/* rom.ld keeps the last byte of the runtime part free for its 8-bit checksum */
+	xorw %si, %si
+	movw $__runtime_end - 1, %cx
+	xorb %al, %al
+2:
+	subb %cs:(%si), %al
+	incw %si
+	loop 2b
+	movb %al, %cs:(%si)
+
+.Linit_return:
+	/* Patch saved AX inside pushal frame ([sp+34]) */
 	movw %sp, %bp
 	movw %dx, 34(%bp)
 
@@ -136,6 +178,8 @@ rom_init_entry:
 	popw %ds
 	popal
 	lretw
+
+	.section .init.text, "ax"
 
 /*
  * Switch onto the reserved state_seg private stack and run pm8011_init_controller.
@@ -193,11 +237,14 @@ bios_run_on_state_stack:
 	popl %ebp
 	retl
 
+	.section .text, "ax"
+
 /*
  * BBS Boot Connection Vector (BCV) entry.
  * Hooks IVT INT 13h and increments BDA 0x40:0x75 if drives were discovered.
  * Returns: AX = 0x0000 via retf; all other registers preserved.
  */
+	.global rom_bcv_entry
 rom_bcv_entry:
 	pushal
 	pushw %ds
@@ -208,9 +255,8 @@ rom_bcv_entry:
 	testw %ax, %ax
 	jz .Lbcv_done
 
+	/* pm8011_rom_bcv() does nothing when the state holds no drives */
 	movw %ax, %ds
-	cmpb $0, PM8011_SCRATCH_NUM_DRV
-	je .Lbcv_done
 
 	/* Switch to private stack in state_seg */
 	cli
@@ -251,6 +297,7 @@ rom_bcv_entry:
 	.global int13_isr
 int13_isr:
 	pushfw
+	cli				/* a chained "pushf; lcall" enters with IF = 1 */
 	pushw %ds
 	pushw %ax
 
@@ -393,6 +440,55 @@ int13_isr:
 	popw %ax
 	popw %ds
 	popfw
+	iretw
+
+/*
+ * INT 12h (Get Memory Size) for a BIOS that answers from its own copy:
+ * AX = BDA 40:13, all other registers and the caller's flags preserved.
+ */
+	.global int12_isr
+int12_isr:
+	pushw %ds
+	pushw $0x0040
+	popw %ds
+	movw BDA_BASE_MEM_KB, %ax
+	popw %ds
+	iretw
+
+/*
+ * INT 15h for a BIOS that answers AH = C1h (Return EBDA Segment) from its own
+ * copy: ES = BDA 40:0E, CF = 0. Every other function goes to the original
+ * handler with all registers, flags and the IRET frame untouched.
+ */
+	.global int15_isr
+int15_isr:
+	pushl %eax			/* room for the address of the original handler */
+	pushfw
+	cmpb $0xc1, %ah
+	je 1f
+
+	pushw %bp
+	movw %sp, %bp			/* [bp+2] = flags, [bp+4] = the room */
+	pushw %ds
+	pushl %eax
+	movw %cs:g_state_seg, %ds
+	movl PM8011_SCRATCH_ORIG_INT15, %eax
+	movl %eax, 4(%bp)
+	popl %eax
+	popw %ds
+	popw %bp
+	popfw
+	lretw
+1:
+	popfw
+	popl %eax
+	pushw $0x0040
+	popw %es
+	movw %es:BDA_EBDA_SEG, %es
+	pushw %bp
+	movw %sp, %bp
+	andb $0xfe, 6(%bp)		/* CF in the caller's IRET flags */
+	popw %bp
 	iretw
 
 /* =========================================================================
@@ -576,16 +672,43 @@ bios_enable_a20_raw:
 	ret
 
 /* =========================================================================
- * BAR4 32-bit I/O Port Access (Zero PM switches on INT 13h hot path!)
+ * PIT Channel 0 (ports 0x43 and 0x40)
+ *
+ * The timer interrupt of the BIOS may read the same channel, so nothing may come
+ * between a command and the reads of its result.
  * ========================================================================= */
 
-/* uint8_t bios_io_in8(uint16_t port) */
-	.global bios_io_in8
-bios_io_in8:
-	movw %ax, %dx
-	inb %dx, %al
+/* uint16_t bios_pit0_read(void) -- the current count */
+	.global bios_pit0_read
+bios_pit0_read:
+	pushfw
+	cli
+	xorb %al, %al			/* latch the count of channel 0 */
+	outb %al, $0x43
+	inb $0x40, %al
+	movb %al, %cl
+	inb $0x40, %al
+	movb %al, %ah
+	movb %cl, %al
+	popfw
+	movzwl %ax, %eax
+	retl
+
+/* uint8_t bios_pit0_status(void) -- the status byte of the 8254 read-back command */
+	.global bios_pit0_status
+bios_pit0_status:
+	pushfw
+	cli
+	movb $0xe2, %al			/* read-back: status only, channel 0 */
+	outb %al, $0x43
+	inb $0x40, %al
+	popfw
 	movzbl %al, %eax
 	retl
+
+/* =========================================================================
+ * BAR4 32-bit I/O Port Access (Zero PM switches on INT 13h hot path!)
+ * ========================================================================= */
 
 /* uint32_t bios_io_in32(uint16_t port) */
 	.global bios_io_in32
@@ -635,6 +758,8 @@ pci_bios_call:
 	movl $-1, %eax
 	retw $2
 
+	.section .init.text, "ax"
+
 /* int bios_pci_read32(uint16_t bdf, uint16_t reg, uint32_t *out) */
 	.global bios_pci_read32
 bios_pci_read32:
@@ -647,6 +772,8 @@ bios_pci_read32:
 	movl %ecx, (%edx)
 1:
 	retl
+
+	.section .text, "ax"
 
 /* int bios_pci_read16(uint16_t bdf, uint16_t reg, uint16_t *out) */
 	.global bios_pci_read16
@@ -669,8 +796,9 @@ bios_pci_write16:
 	retl
 
 /* =========================================================================
- * BIOS Video Output (INT 10h AH=0x0E)
+ * BIOS Video Output (INT 10h AH=0x0E), POST only
  * ========================================================================= */
+	.section .init.text, "ax"
 
 /* void bios_putc(char c) -- preserves every register, which bios_puts_cs relies on */
 	.global bios_putc
@@ -706,6 +834,7 @@ bios_puts_cs:
 /* =========================================================================
  * Far Memory Copy, BDA, IVT, and Scratch Helpers
  * ========================================================================= */
+	.section .text, "ax"
 
 /*
  * void bios_copy_from_far(void *dst, uint16_t src_seg, uint16_t src_off, uint16_t len)
@@ -750,6 +879,8 @@ bios_copy_to_far:
 	popl %edi
 	popl %esi
 	retl
+
+	.section .init.text, "ax"
 
 /*
  * void bios_move_seg_kb(uint16_t dst_seg, uint16_t src_seg, uint8_t kb)
@@ -797,6 +928,8 @@ bios_move_seg_kb:
 	popl %ebx
 	retl
 
+	.section .text, "ax"
+
 /* uint8_t bios_bda_read8(uint16_t off) */
 	.global bios_bda_read8
 bios_bda_read8:
@@ -825,6 +958,8 @@ bios_bda_write8:
 	popw %es
 	retl
 
+	.section .init.text, "ax"
+
 /* uint16_t bios_bda_read16(uint16_t off) */
 	.global bios_bda_read16
 bios_bda_read16:
@@ -846,6 +981,8 @@ bios_bda_write16:
 	movw %dx, %es:(%eax)
 	popw %es
 	retl
+
+	.section .text, "ax"
 
 /* uint32_t bios_bda_ticks32(void) */
 	.global bios_bda_ticks32
@@ -914,6 +1051,43 @@ bios_get_int13_isr_off:
 	movl $int13_isr, %eax
 	retl
 
+	.section .init.text, "ax"
+
+/* uint16_t bios_get_int12_isr_off(void) */
+	.global bios_get_int12_isr_off
+bios_get_int12_isr_off:
+	movl $int12_isr, %eax
+	retl
+
+/* uint16_t bios_get_int15_isr_off(void) */
+	.global bios_get_int15_isr_off
+bios_get_int15_isr_off:
+	movl $int15_isr, %eax
+	retl
+
+/* uint16_t bios_int12_mem_kb(void) */
+	.global bios_int12_mem_kb
+bios_int12_mem_kb:
+	int $0x12
+	retl
+
+/* uint16_t bios_int15_ebda_seg(void) -- 0 when the BIOS does not support AH = C1h */
+	.global bios_int15_ebda_seg
+bios_int15_ebda_seg:
+	pushw %ds
+	pushw %es
+	movb $0xc1, %ah
+	stc				/* stays set when a BIOS ignores the function */
+	int $0x15
+	movw %es, %ax			/* mov and pop leave CF alone */
+	popw %es
+	popw %ds
+	jnc 1f
+	xorw %ax, %ax
+1:
+	cld
+	retl
+
 /* uint16_t bios_get_state_seg(void) */
 	.global bios_get_state_seg
 bios_get_state_seg:
@@ -927,6 +1101,8 @@ bios_get_state_seg:
  * The BIOS may verify the 8-bit checksum of the shadowed ROM after POST init, so
  * the last byte of the ROM takes the difference. It is computed from what the
  * memory holds after the store: a write-protected ROM gives a difference of 0.
+ * This is the checksum of the whole image; rom_init_entry replaces it by that of the
+ * runtime part when it shrinks the ROM.
  */
 	.global bios_set_state_seg
 bios_set_state_seg:
@@ -937,7 +1113,7 @@ bios_set_state_seg:
 	addb %ch, %cl
 	subb %dl, %cl
 	subb %dh, %cl
-	movzbw %cs:0x0002, %bx		/* ROM size in 512-byte blocks */
+	movzbw %cs:ROM_SIZE_BLOCKS, %bx
 	shlw $9, %bx
 	decw %bx
 	addb %cl, %cs:(%bx)

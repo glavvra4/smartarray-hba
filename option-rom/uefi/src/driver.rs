@@ -11,6 +11,7 @@ use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use pm8011_proto::board::{PCI_DEVICE, PCI_VENDOR};
+use pm8011_proto::cfg::Capabilities;
 
 use crate::controller::{
     ControllerBus, ControllerError, DEFAULT_BAR0_SIZE, DMA_REGION_PAGES, DMA_REGION_SIZE, MmioReader, Pm8011Controller,
@@ -244,6 +245,9 @@ struct ChildBlockDevice {
     device_path: *mut EfiDevicePathProtocol,
     controller_ctx: *mut ControllerContext,
     disk: DiskInfo,
+    /// The disk was not found after a restart of the controller, so the handle in `disk` may name another one. Final:
+    /// a disk that comes back gets a new child from the next `Start()`.
+    offline: bool,
     name_utf16: [Char16; 64],
 }
 
@@ -461,8 +465,7 @@ extern "efiapi" fn driver_binding_start(
     };
     let bar0_size = reader.bar0_size();
 
-    // Firmware signature confirmed: enable PCI Bus Master and explicitly disable Dual Address Cycle (DAC) before
-    // AllocateBuffer so DMA stays safely < 4 GiB and never aliases PM8011's reserved 1 TiB..1.75 TiB AXI windows.
+    // Firmware signature confirmed: enable PCI Bus Master.
     let bm_attr = EFI_PCI_IO_ATTRIBUTE_BUS_MASTER & supported_attrs;
     if bm_attr != 0
         && efi_is_error(unsafe {
@@ -474,51 +477,16 @@ extern "efiapi" fn driver_binding_start(
         return EFI_DEVICE_ERROR;
     }
     let dac_attr = EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE & supported_attrs;
-    if dac_attr != 0
-        && efi_is_error(unsafe {
-            ((*pci_io).attributes)(pci_io, EfiPciIoProtocolAttributeOperation::Disable, dac_attr, null_mut())
-        })
-    {
-        restore_attrs(original_attrs);
-        close_pci();
-        return EFI_DEVICE_ERROR;
-    }
-
-    let mut dma_host: *mut c_void = null_mut();
-    let status = unsafe {
-        ((*pci_io).allocate_buffer)(
-            pci_io,
-            EfiAllocateType::AllocateAnyPages,
-            EfiMemoryType::BootServicesData,
-            DMA_REGION_PAGES,
-            &raw mut dma_host,
-            0,
-        )
+    let caps = Capabilities::from_raw(probed.cfg.capabilities);
+    let buffer = match allocate_dma(pci_io, dac_attr, caps) {
+        Ok(buffer) => buffer,
+        Err(status) => {
+            restore_attrs(original_attrs);
+            close_pci();
+            return status;
+        }
     };
-    if efi_is_error(status) || dma_host.is_null() {
-        restore_attrs(original_attrs);
-        close_pci();
-        return EFI_OUT_OF_RESOURCES;
-    }
-
-    let mut mapped_bytes = DMA_REGION_SIZE;
-    let mut dma_phys: EfiPhysicalAddress = 0;
-    let mut dma_mapping: *mut c_void = null_mut();
-    let map_status = unsafe {
-        ((*pci_io).map)(
-            pci_io,
-            EfiPciIoProtocolOperation::BusMasterCommonBuffer,
-            dma_host,
-            &raw mut mapped_bytes,
-            &raw mut dma_phys,
-            &raw mut dma_mapping,
-        )
-    };
-    if efi_is_error(map_status) || mapped_bytes < DMA_REGION_SIZE {
-        release_dma(pci_io, dma_mapping, dma_host, original_attrs);
-        close_pci();
-        return EFI_DEVICE_ERROR;
-    }
+    let DmaBuffer { host: dma_host, mapping: dma_mapping, phys: dma_phys } = buffer;
 
     let bus = UefiPciBus { pci_io, bs, bar0_size, dma_host: dma_host.cast::<u8>(), dma_phys, dma_len: DMA_REGION_SIZE };
 
@@ -605,6 +573,86 @@ extern "efiapi" fn driver_binding_start(
     EFI_SUCCESS
 }
 
+/// The common DMA buffer: its host address, its mapping, and its address for the controller.
+struct DmaBuffer {
+    host: *mut c_void,
+    mapping: *mut c_void,
+    phys: EfiPhysicalAddress,
+}
+
+/// Allocates and maps the common DMA buffer, below 4 GiB when the platform can do that.
+///
+/// With Dual Address Cycle (DAC) disabled the buffer never aliases the AXI windows of the PM8011 at 1 TiB..1.75 TiB. A
+/// platform without free memory or an IOMMU window below 4 GiB gets a second try with DAC when the firmware has
+/// [`Capabilities::DMA_64BIT`]; [`Pm8011Controller::init_probed`] then refuses a buffer that ends above 40 bits.
+fn allocate_dma(pci_io: *mut EfiPciIoProtocol, dac_attr: u64, caps: Capabilities) -> Result<DmaBuffer, EfiStatus> {
+    let set_dac = |operation| {
+        dac_attr == 0 || !efi_is_error(unsafe { ((*pci_io).attributes)(pci_io, operation, dac_attr, null_mut()) })
+    };
+    let below_4gib = if set_dac(EfiPciIoProtocolAttributeOperation::Disable) {
+        try_allocate_dma(pci_io)
+    } else {
+        Err(EFI_DEVICE_ERROR)
+    };
+    if below_4gib.is_err()
+        && dac_attr != 0
+        && caps.contains(Capabilities::DMA_64BIT)
+        && set_dac(EfiPciIoProtocolAttributeOperation::Enable)
+    {
+        return try_allocate_dma(pci_io);
+    }
+    below_4gib
+}
+
+/// Allocates and maps the buffer with the current PCI attributes; a failure leaves nothing allocated.
+fn try_allocate_dma(pci_io: *mut EfiPciIoProtocol) -> Result<DmaBuffer, EfiStatus> {
+    let mut host: *mut c_void = null_mut();
+    let status = unsafe {
+        ((*pci_io).allocate_buffer)(
+            pci_io,
+            EfiAllocateType::AllocateAnyPages,
+            EfiMemoryType::BootServicesData,
+            DMA_REGION_PAGES,
+            &raw mut host,
+            0,
+        )
+    };
+    if efi_is_error(status) || host.is_null() {
+        return Err(EFI_OUT_OF_RESOURCES);
+    }
+
+    let mut mapped_bytes = DMA_REGION_SIZE;
+    let mut phys: EfiPhysicalAddress = 0;
+    let mut mapping: *mut c_void = null_mut();
+    let map_status = unsafe {
+        ((*pci_io).map)(
+            pci_io,
+            EfiPciIoProtocolOperation::BusMasterCommonBuffer,
+            host,
+            &raw mut mapped_bytes,
+            &raw mut phys,
+            &raw mut mapping,
+        )
+    };
+    if efi_is_error(map_status) || mapped_bytes < DMA_REGION_SIZE {
+        // The controller has never got this address, so bus mastering may stay on.
+        free_dma(pci_io, mapping, host);
+        return Err(EFI_DEVICE_ERROR);
+    }
+    Ok(DmaBuffer { host, mapping, phys })
+}
+
+/// Unmaps and frees the common DMA buffer. The controller must not be able to write to it any more.
+fn free_dma(pci_io: *mut EfiPciIoProtocol, dma_mapping: *mut c_void, dma_host: *mut c_void) {
+    // A failure here leaves nothing to undo, and the caller reports the error that has led to the release.
+    if !dma_mapping.is_null() {
+        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
+    }
+    if !dma_host.is_null() {
+        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
+    }
+}
+
 /// Turns off bus mastering, so that no DMA of the controller reaches memory that is about to change its owner.
 fn disable_bus_master(pci_io: *mut EfiPciIoProtocol) {
     // Best effort: when the write to the PCI command register fails, nothing else is left to stop the controller.
@@ -624,13 +672,7 @@ fn disable_bus_master(pci_io: *mut EfiPciIoProtocol) {
 /// hung firmware never confirms the reset, and bus mastering turned on again would let it write to the freed pages.
 fn release_dma(pci_io: *mut EfiPciIoProtocol, dma_mapping: *mut c_void, dma_host: *mut c_void, original_attrs: u64) {
     disable_bus_master(pci_io);
-    // A failure here leaves nothing to undo, and the caller reports the error that has led to the release.
-    if !dma_mapping.is_null() {
-        let _ = unsafe { ((*pci_io).unmap)(pci_io, dma_mapping) };
-    }
-    if !dma_host.is_null() {
-        let _ = unsafe { ((*pci_io).free_buffer)(pci_io, DMA_REGION_PAGES, dma_host) };
-    }
+    free_dma(pci_io, dma_mapping, dma_host);
     let attrs = original_attrs & !EFI_PCI_IO_ATTRIBUTE_BUS_MASTER;
     let _ = unsafe { ((*pci_io).attributes)(pci_io, EfiPciIoProtocolAttributeOperation::Set, attrs, null_mut()) };
 }
@@ -692,10 +734,11 @@ fn same_disk_identity(a: &DiskInfo, b: &DiskInfo) -> bool {
         && a.itct_handle == b.itct_handle
 }
 
+/// An offline child does not count: the firmware may have given its handle to another disk.
 fn has_child_for_disk(ctx_ptr: *mut ControllerContext, disk: &DiskInfo) -> bool {
     (0..MAX_DISKS)
         .filter_map(|slot| unsafe { (*ctx_ptr).children[slot] })
-        .any(|child_ptr| same_disk_identity(unsafe { &(*child_ptr).disk }, disk))
+        .any(|child_ptr| unsafe { !(*child_ptr).offline && same_disk_identity(&(*child_ptr).disk, disk) })
 }
 
 /// Creates a child for every disk of `disks` that has none yet and that `remaining` asks for.
@@ -831,6 +874,7 @@ fn create_child_block_device(
             device_path: dp_buf.cast::<EfiDevicePathProtocol>(),
             controller_ctx: ctx_ptr,
             disk: disk_info,
+            offline: false,
             name_utf16,
         });
         (*child_ptr).block_io.media = &raw mut (*child_ptr).media;
@@ -1055,9 +1099,49 @@ extern "efiapi" fn block_io_reset(this: *mut EfiBlockIoProtocol, _extended_verif
     if this.is_null() {
         return EFI_INVALID_PARAMETER;
     }
-    let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
-    let ctx = unsafe { &mut *child.controller_ctx };
-    map_flush_result(disk::flush(&mut ctx.controller, &child.disk))
+    let child_ptr = this.cast::<ChildBlockDevice>();
+    if !child_is_usable(child_ptr) {
+        return EFI_DEVICE_ERROR;
+    }
+    let ctx = unsafe { &mut *(*child_ptr).controller_ctx };
+    if ctx.controller.is_faulted() {
+        // The recovery changes the children, this one included, so no reference to it may be alive here.
+        return match recover_controller(ctx) {
+            Ok(()) if child_is_usable(child_ptr) => EFI_SUCCESS,
+            Ok(()) | Err(_) => EFI_DEVICE_ERROR,
+        };
+    }
+    map_flush_result(disk::flush(&mut ctx.controller, unsafe { &(*child_ptr).disk }))
+}
+
+/// Returns whether the child may send commands: its disk is known, and the OS has not taken over the DMA buffer.
+fn child_is_usable(child_ptr: *const ChildBlockDevice) -> bool {
+    unsafe { !(*child_ptr).offline && !(*(*child_ptr).controller_ctx).exited_boot_services }
+}
+
+/// Restarts a faulted controller, scans the disks again, and gives every child the new handle of its disk.
+///
+/// A child whose disk is not found for certain goes offline. When the scan itself fails, nothing is known about the
+/// disks: the controller stays faulted, which keeps the old handles from being used, and the next reset tries again.
+fn recover_controller(ctx: &mut ControllerContext) -> Result<(), DiskError> {
+    ctx.controller.recover_faulted()?;
+    let scanned = disk::scan_disks(&mut ctx.controller);
+    if ctx.controller.is_faulted() {
+        return Err(DiskError::Controller(ControllerError::Faulted));
+    }
+    let disks = scanned.inspect_err(|_| ctx.controller.mark_faulted())?;
+
+    for child_ptr in ctx.children.iter().copied().flatten() {
+        let child = unsafe { &mut *child_ptr };
+        if child.offline {
+            continue;
+        }
+        match disks.iter().find(|disk| child.disk.is_same_disk(disk)) {
+            Some(disk) => child.disk = disk.clone(),
+            None => child.offline = true,
+        }
+    }
+    Ok(())
 }
 
 /// `SYNCHRONIZE CACHE(10)` is optional: a disk that rejects it as an illegal request has nothing to flush.
@@ -1081,6 +1165,9 @@ extern "efiapi" fn block_io_read_blocks(
 ) -> EfiStatus {
     if this.is_null() {
         return EFI_INVALID_PARAMETER;
+    }
+    if !child_is_usable(this.cast::<ChildBlockDevice>()) {
+        return EFI_DEVICE_ERROR;
     }
     let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
     if media_id != child.media.media_id {
@@ -1119,6 +1206,9 @@ extern "efiapi" fn block_io_write_blocks(
     if this.is_null() {
         return EFI_INVALID_PARAMETER;
     }
+    if !child_is_usable(this.cast::<ChildBlockDevice>()) {
+        return EFI_DEVICE_ERROR;
+    }
     let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
     if media_id != child.media.media_id {
         return EFI_MEDIA_CHANGED;
@@ -1149,6 +1239,9 @@ extern "efiapi" fn block_io_write_blocks(
 extern "efiapi" fn block_io_flush_blocks(this: *mut EfiBlockIoProtocol) -> EfiStatus {
     if this.is_null() {
         return EFI_INVALID_PARAMETER;
+    }
+    if !child_is_usable(this.cast::<ChildBlockDevice>()) {
+        return EFI_DEVICE_ERROR;
     }
     let child = unsafe { &mut *this.cast::<ChildBlockDevice>() };
     let ctx = unsafe { &mut *child.controller_ctx };
@@ -1315,12 +1408,20 @@ fn find_controller_by_handle(handle: EfiHandle) -> Option<*mut ControllerContext
 
 #[cfg(test)]
 mod tests {
-    use pm8011_proto::cfg::Capabilities;
-    use pm8011_proto::queue::StatusCode;
-    use pm8011_proto::sas::{DataPresent, SspDetail, SspExecCmd};
+    use core::cell::RefCell;
+    use std::boxed::Box;
+    use std::rc::Rc;
+    use std::vec;
+    use std::vec::Vec;
+
+    use pm8011_proto::queue::{Opcode, StatusCode};
+    use pm8011_proto::regs::DB_SOFT_RESET;
+    use pm8011_proto::sas::{
+        DataPresent, LinkState, NO_HANDLE, PhyInfoEntry, PhyInfoTable, PhyProtocol, SspDetail, SspExecCmd,
+    };
 
     use super::*;
-    use crate::controller::test_support::{MOCK_DMA_PHYS, MockBus, MockCommandResult};
+    use crate::controller::test_support::{CmdHandler, MOCK_DMA_PHYS, MockBus, MockCommandResult};
 
     #[test]
     fn child_name_utf16_formats_single_and_multi_digit_target_ids_with_nul_terminator() {
@@ -1401,26 +1502,7 @@ mod tests {
             let dma_host = bus.dma.as_mut_ptr();
             let mut pci_io = pci_io_over_mock_bus(&raw mut bus);
             let mut bs = dummy_boot_services();
-            let controller = Pm8011Controller::init(UefiPciBus {
-                pci_io: &raw mut pci_io,
-                bs: &raw mut bs,
-                bar0_size: DEFAULT_BAR0_SIZE,
-                dma_host,
-                dma_phys: MOCK_DMA_PHYS,
-                dma_len: DMA_REGION_SIZE,
-            })
-            .unwrap();
-            let mut ctx = ControllerContext {
-                controller_handle: 0x1000usize as EfiHandle,
-                pci_io: &raw mut pci_io,
-                original_pci_attributes: 0,
-                dma_host: null_mut(),
-                dma_mapping: null_mut(),
-                exit_bs_event: null_mut(),
-                exited_boot_services: false,
-                controller,
-                children: [None; MAX_DISKS],
-            };
+            let mut ctx = make_context(&raw mut pci_io, &raw mut bs, dma_host);
             let mut child = make_child(&raw mut ctx, sas_disk(0, 8));
             let block_io = (&raw mut child).cast::<EfiBlockIoProtocol>();
 
@@ -1432,6 +1514,310 @@ mod tests {
     #[test]
     fn flush_result_keeps_errors_that_are_not_scsi_sense() {
         assert_eq!(map_flush_result(Err(DiskError::LinkDown)), EFI_NO_MEDIA);
+    }
+
+    /// A started controller over `pci_io` that has no children yet.
+    fn make_context(pci_io: *mut EfiPciIoProtocol, bs: *mut EfiBootServices, dma_host: *mut u8) -> ControllerContext {
+        let bus = UefiPciBus {
+            pci_io,
+            bs,
+            bar0_size: DEFAULT_BAR0_SIZE,
+            dma_host,
+            dma_phys: MOCK_DMA_PHYS,
+            dma_len: DMA_REGION_SIZE,
+        };
+        ControllerContext {
+            controller_handle: 0x1000usize as EfiHandle,
+            pci_io,
+            original_pci_attributes: 0,
+            dma_host: null_mut(),
+            dma_mapping: null_mut(),
+            exit_bs_event: null_mut(),
+            exited_boot_services: false,
+            controller: Pm8011Controller::init(bus).unwrap(),
+            children: [None; MAX_DISKS],
+        }
+    }
+
+    /// (SAS address, ITCT handle) of the disks that the firmware sees now.
+    type PresentDisks = Rc<RefCell<Vec<(u64, u16)>>>;
+
+    /// Firmware with 512-byte SAS disks of 101 blocks. A read returns the handle in every byte, and a command to a
+    /// handle that no disk has fails the test.
+    fn bus_with_sas_disks(present: PresentDisks) -> MockBus {
+        MockBus::new_ready(Capabilities::SAS_SSP).with_handler(move |sqe, _data_out| {
+            let present = present.borrow();
+            if sqe.opcode == Opcode::PhyInfo as u16 {
+                let mut table = PhyInfoTable::zeroed();
+                for entry in &mut table.entries {
+                    entry.flags = PhyInfoEntry::PRESENT | PhyInfoEntry::ENABLED;
+                    entry.itct_handle = NO_HANDLE;
+                }
+                for (entry, &(sas_addr, handle)) in table.entries.iter_mut().zip(present.iter()) {
+                    entry.link_state = LinkState::Up as u8;
+                    entry.protocol = PhyProtocol::SasSsp as u8;
+                    entry.itct_handle = handle;
+                    entry.attached_sas_addr = sas_addr;
+                }
+                return MockCommandResult { data_in: table.to_bytes().to_vec(), ..MockCommandResult::ok() };
+            }
+            assert!(present.iter().any(|&(_, handle)| handle == sqe.target_id), "stale handle {}", sqe.target_id);
+            let data_in = match SspExecCmd::from_bytes(&sqe.cmd).cdb[0] {
+                0x12 => vec![0u8; 36],
+                0x25 => vec![0, 0, 0, 100, 0, 0, 2, 0],
+                0x28 => vec![sqe.target_id as u8; sqe.data_len as usize],
+                _ => Vec::new(),
+            };
+            MockCommandResult { data_in, ..MockCommandResult::ok() }
+        })
+    }
+
+    /// Statuses of reset, read, write and flush, in this order.
+    fn call_block_io(child: *mut ChildBlockDevice) -> [EfiStatus; 4] {
+        let block_io = child.cast::<EfiBlockIoProtocol>();
+        let mut buf = [0u8; 512];
+        let buf_ptr = buf.as_mut_ptr().cast::<c_void>();
+        [
+            block_io_reset(block_io, FALSE),
+            block_io_read_blocks(block_io, 1, 0, 512, buf_ptr),
+            block_io_write_blocks(block_io, 1, 0, 512, buf_ptr),
+            block_io_flush_blocks(block_io),
+        ]
+    }
+
+    #[test]
+    fn reset_of_a_faulted_controller_remaps_every_child_and_takes_missing_disks_offline() {
+        // (child whose reset starts the recovery, expected status)
+        for (reset_child, expected) in [(0, EFI_SUCCESS), (2, EFI_DEVICE_ERROR)] {
+            let present: PresentDisks = Rc::new(RefCell::new(vec![(0xa, 8), (0xb, 9), (0xc, 10)]));
+            let mut bus = bus_with_sas_disks(Rc::clone(&present));
+            let dma_host = bus.dma.as_mut_ptr();
+            let mut pci_io = pci_io_over_mock_bus(&raw mut bus);
+            let mut bs = dummy_boot_services();
+            let mut ctx = make_context(&raw mut pci_io, &raw mut bs, dma_host);
+            let ctx_ptr = &raw mut ctx;
+            let mut storage = [(0xa, 8), (0xb, 9), (0xc, 10)]
+                .map(|(sas_addr, handle)| make_child(ctx_ptr, DiskInfo { sas_addr, ..sas_disk(0, handle) }));
+            let children = storage.each_mut().map(ptr::from_mut);
+            for (slot, &child) in children.iter().enumerate() {
+                unsafe { (*ctx_ptr).children[slot] = Some(child) };
+            }
+
+            // After the restart disks 0xa and 0xb have each other's handle, and disk 0xc is gone.
+            *present.borrow_mut() = vec![(0xb, 8), (0xa, 9)];
+            unsafe { (*ctx_ptr).controller.mark_faulted() };
+            assert_eq!(block_io_reset(children[reset_child].cast::<EfiBlockIoProtocol>(), FALSE), expected);
+
+            let state = children.map(|child| unsafe { ((*child).disk.itct_handle, (*child).offline) });
+            assert_eq!(state, [(9, false), (8, false), (10, true)]);
+            let mut buf = [0u8; 512];
+            let block_io = children[0].cast::<EfiBlockIoProtocol>();
+            let status = block_io_read_blocks(block_io, 1, 0, 512, buf.as_mut_ptr().cast::<c_void>());
+            assert_eq!((status, buf), (EFI_SUCCESS, [9; 512]));
+            assert_eq!(call_block_io(children[1]), [EFI_SUCCESS; 4]);
+            assert_eq!(call_block_io(children[2]), [EFI_DEVICE_ERROR; 4]);
+        }
+    }
+
+    #[test]
+    fn failed_recovery_keeps_children_and_the_next_reset_tries_again() {
+        let present: PresentDisks = Rc::new(RefCell::new(vec![(0xa, 8)]));
+        let mut bus = bus_with_sas_disks(present);
+        let dma_host = bus.dma.as_mut_ptr();
+        let bus_ptr = &raw mut bus;
+        let mut pci_io = pci_io_over_mock_bus(bus_ptr);
+        let mut bs = dummy_boot_services();
+        let mut ctx = make_context(&raw mut pci_io, &raw mut bs, dma_host);
+        let ctx_ptr = &raw mut ctx;
+        let mut storage = make_child(ctx_ptr, DiskInfo { sas_addr: 0xa, ..sas_disk(0, 8) });
+        let child = &raw mut storage;
+        unsafe {
+            (*ctx_ptr).children[0] = Some(child);
+            (*ctx_ptr).controller.mark_faulted();
+        }
+
+        // 1. The firmware does not confirm the reset.
+        unsafe { (*bus_ptr).stuck_doorbell_bits = DB_SOFT_RESET };
+        assert_eq!(call_block_io(child), [EFI_DEVICE_ERROR; 4]);
+        // 2. The controller restarts, but the scan fails.
+        let unsupported: CmdHandler =
+            Box::new(|_, _| MockCommandResult { status: StatusCode::Unsupported, ..MockCommandResult::ok() });
+        let working = {
+            let bus = unsafe { &mut *bus_ptr };
+            bus.stuck_doorbell_bits = 0;
+            bus.handler.replace(unsupported)
+        };
+        assert_eq!(call_block_io(child), [EFI_DEVICE_ERROR; 4]);
+        assert!(unsafe { (*ctx_ptr).controller.is_faulted() && !(*child).offline });
+
+        // 3. Everything works again.
+        unsafe { (*bus_ptr).handler = working };
+        assert_eq!(call_block_io(child), [EFI_SUCCESS; 4]);
+    }
+
+    #[test]
+    fn block_io_does_not_touch_the_controller_after_exit_boot_services() {
+        let present: PresentDisks = Rc::new(RefCell::new(vec![(0xa, 8)]));
+        let mut bus = bus_with_sas_disks(present);
+        let dma_host = bus.dma.as_mut_ptr();
+        let bus_ptr = &raw mut bus;
+        let mut pci_io = pci_io_over_mock_bus(bus_ptr);
+        let mut bs = dummy_boot_services();
+        let mut ctx = make_context(&raw mut pci_io, &raw mut bs, dma_host);
+        let ctx_ptr = &raw mut ctx;
+        let mut child = make_child(ctx_ptr, DiskInfo { sas_addr: 0xa, ..sas_disk(0, 8) });
+
+        exit_boot_services_callback(null_mut(), ctx_ptr.cast::<c_void>());
+        for faulted in [false, true] {
+            if faulted {
+                unsafe { (*ctx_ptr).controller.mark_faulted() };
+            }
+            unsafe { (*bus_ptr).recorded_writes = Vec::new() };
+            assert_eq!(call_block_io(&raw mut child), [EFI_DEVICE_ERROR; 4], "faulted {faulted}");
+            let bus = unsafe { &*bus_ptr };
+            assert!(bus.recorded_writes.is_empty(), "faulted {faulted}");
+        }
+    }
+
+    #[test]
+    fn dma_buffer_is_allocated_with_dac_only_when_the_first_try_fails_and_the_firmware_takes_64_bits() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        static TRACE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        static DAC_ENABLED: AtomicBool = AtomicBool::new(true);
+        static DAC_STUCK: AtomicBool = AtomicBool::new(false);
+        static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+
+        extern "efiapi" fn attributes(
+            _: *mut EfiPciIoProtocol,
+            operation: EfiPciIoProtocolAttributeOperation,
+            attrs: u64,
+            _: *mut u64,
+        ) -> EfiStatus {
+            assert_eq!(attrs, EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE);
+            if operation == EfiPciIoProtocolAttributeOperation::Enable {
+                TRACE.lock().unwrap().push("enable_dac");
+                DAC_ENABLED.store(true, Ordering::SeqCst);
+                return EFI_SUCCESS;
+            }
+            assert_eq!(operation, EfiPciIoProtocolAttributeOperation::Disable);
+            TRACE.lock().unwrap().push("disable_dac");
+            if DAC_STUCK.load(Ordering::SeqCst) {
+                return EFI_UNSUPPORTED;
+            }
+            DAC_ENABLED.store(false, Ordering::SeqCst);
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn allocate_buffer(
+            _: *mut EfiPciIoProtocol,
+            _: EfiAllocateType,
+            _: EfiMemoryType,
+            _: usize,
+            host: *mut *mut c_void,
+            _: u64,
+        ) -> EfiStatus {
+            TRACE.lock().unwrap().push("alloc_buf");
+            unsafe { *host = 0x7000usize as *mut c_void };
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn map(
+            _: *mut EfiPciIoProtocol,
+            _: EfiPciIoProtocolOperation,
+            _: *mut c_void,
+            _: *mut usize,
+            phys: *mut EfiPhysicalAddress,
+            mapping: *mut *mut c_void,
+        ) -> EfiStatus {
+            TRACE.lock().unwrap().push("map");
+            if !DAC_ENABLED.load(Ordering::SeqCst) && !LOW_MEMORY.load(Ordering::SeqCst) {
+                return EFI_OUT_OF_RESOURCES;
+            }
+            unsafe {
+                *phys = 0x8000;
+                *mapping = 0x5555usize as *mut c_void;
+            }
+            EFI_SUCCESS
+        }
+        extern "efiapi" fn free_buffer(_: *mut EfiPciIoProtocol, _: usize, _: *mut c_void) -> EfiStatus {
+            TRACE.lock().unwrap().push("free_buf");
+            EFI_SUCCESS
+        }
+
+        const DAC: u64 = EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
+        struct DmaCase {
+            /// The host memory lies below 4 GiB, so mapping succeeds without DAC.
+            low_memory: bool,
+            /// The platform refuses to disable DAC.
+            dac_stuck: bool,
+            /// The DAC attribute that the platform supports.
+            dac_attr: u64,
+            caps: Capabilities,
+            succeeds: bool,
+            trace: &'static [&'static str],
+        }
+
+        let wide = Capabilities::DMA_64BIT;
+        let narrow = Capabilities::SAS_SSP;
+        let cases = [
+            DmaCase {
+                low_memory: true,
+                dac_stuck: false,
+                dac_attr: DAC,
+                caps: wide,
+                succeeds: true,
+                trace: &["disable_dac", "alloc_buf", "map"],
+            },
+            DmaCase {
+                low_memory: false,
+                dac_stuck: false,
+                dac_attr: DAC,
+                caps: wide,
+                succeeds: true,
+                trace: &["disable_dac", "alloc_buf", "map", "free_buf", "enable_dac", "alloc_buf", "map"],
+            },
+            DmaCase {
+                low_memory: false,
+                dac_stuck: false,
+                dac_attr: DAC,
+                caps: narrow,
+                succeeds: false,
+                trace: &["disable_dac", "alloc_buf", "map", "free_buf"],
+            },
+            DmaCase {
+                low_memory: false,
+                dac_stuck: true,
+                dac_attr: DAC,
+                caps: wide,
+                succeeds: true,
+                trace: &["disable_dac", "enable_dac", "alloc_buf", "map"],
+            },
+            DmaCase {
+                low_memory: false,
+                dac_stuck: true,
+                dac_attr: DAC,
+                caps: narrow,
+                succeeds: false,
+                trace: &["disable_dac"],
+            },
+        ];
+
+        let mut bus = MockBus::new_ready(Capabilities::DMA_64BIT);
+        let mut pci_io = pci_io_over_mock_bus(&raw mut bus);
+        pci_io.attributes = attributes;
+        pci_io.allocate_buffer = allocate_buffer;
+        pci_io.map = map;
+        pci_io.free_buffer = free_buffer;
+        for (idx, case) in cases.into_iter().enumerate() {
+            let DmaCase { low_memory, dac_stuck, dac_attr, caps, succeeds, trace } = case;
+            TRACE.lock().unwrap().clear();
+            DAC_ENABLED.store(true, Ordering::SeqCst);
+            DAC_STUCK.store(dac_stuck, Ordering::SeqCst);
+            LOW_MEMORY.store(low_memory, Ordering::SeqCst);
+            let res = allocate_dma(&raw mut pci_io, dac_attr, caps);
+            assert_eq!(res.is_ok_and(|buffer| buffer.phys == 0x8000), succeeds, "case {idx}");
+            assert_eq!(*TRACE.lock().unwrap(), trace, "case {idx}");
+        }
     }
 
     /// `EFI_PCI_IO_PROTOCOL` whose BAR0 is `bus`; `rom_image` carries the pointer to the accessors.
@@ -1556,6 +1942,8 @@ mod tests {
             block_count: 101,
             model: [0; 40],
             model_len: 0,
+            sas_addr: 0,
+            serial: [b' '; 20],
         }
     }
 
@@ -1584,6 +1972,7 @@ mod tests {
             device_path: 0x3000usize as *mut EfiDevicePathProtocol,
             controller_ctx: ctx_ptr,
             disk,
+            offline: false,
             name_utf16: [0; 64],
         }
     }
@@ -1591,8 +1980,6 @@ mod tests {
     #[test]
     fn repeated_start_keeps_the_pun_of_existing_children_when_the_disk_set_changes() {
         use core::mem::MaybeUninit;
-        use std::boxed::Box;
-        use std::vec::Vec;
 
         // The blocks stay allocated until the test process ends: the children live in them.
         extern "efiapi" fn stub_alloc_pool(_: EfiMemoryType, size: usize, out: *mut *mut c_void) -> EfiStatus {
@@ -1691,6 +2078,20 @@ mod tests {
             1,
         );
         assert_eq!(children(ctx_ptr), [(0, 0, 20), (1, 1, 24), (2, 2, 22), (3, 3, 23)]);
+
+        // An offline child keeps its PUN, but a disk with its old handle is another disk and gets its own child.
+        unsafe {
+            if let Some(child_ptr) = (*ctx_ptr).children[0] {
+                (*child_ptr).offline = true;
+            }
+        }
+        let disks = disk_list(&[20, 24]);
+        let parent_dp = core::ptr::null();
+        assert_eq!(
+            attach_matching_children(&raw mut bs, binding_handle, ctx_ptr, parent_dp, &disks, RemainingPath::All),
+            1
+        );
+        assert_eq!(children(ctx_ptr), [(0, 0, 20), (1, 1, 24), (2, 2, 22), (3, 3, 23), (4, 4, 20)]);
     }
 
     #[test]

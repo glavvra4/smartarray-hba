@@ -4,11 +4,26 @@
  */
 #include "pm8011_bios.h"
 
-#define PORT61_ADDR		0x0061u
-#define PORT61_REFRESH_BIT	0x10u
-#define PORT61_EDGES_PER_MS	66u	/* 66 * 15.085 us ~= 996 us */
+/* The PIT input clock is 1 193 182 Hz. In mode 3 the count goes down by 2 per clock */
+#define PIT0_TICKS_PER_MS_MODE2	1193u
+#define PIT0_TICKS_PER_MS_MODE3	2386u
+/* Read-back status: access mode (5:4), counter mode (2:1, mode 6 is mode 2) and BCD (0) */
+#define PIT0_STATUS_MASK	0x37u
+#define PIT0_STATUS_MODE2	0x34u	/* low then high byte, mode 2, binary */
 #define BDA_TICK_MS		55u	/* 1000 / 18.2065 ~= 54.9 ms */
-#define FALLBACK_SPINS_PER_MS	1024u	/* ~1 us per port 0x61 read when the refresh bit is stuck */
+/*
+ * Polls with the same count after which PIT channel 0 counts as stopped. A poll
+ * takes 2 to 3 us, so a live counter makes more than 9000 ticks in this time.
+ */
+#define PIT0_STUCK_SPINS	4096u
+/*
+ * Polls that stand for one BDA tick when the BDA count is frozen too. BDA 40:6C
+ * comes first because IRQ0 may have another source, such as the HPET, while PIT
+ * channel 0 is stopped. A poll makes three I/O accesses of at least 0.1 us each,
+ * and 55 ms / 0.3 us ~= 184 000, so this count is longer than a tick: a wait may
+ * last several times too long, but never ends early.
+ */
+#define FROZEN_SPINS_PER_TICK	188000u
 #define DOORBELL_TIMEOUT_MS	5000u
 #define FAULT_RESET_TIMEOUT_MS	500u
 #define LOG_TAIL_BYTES		1024u
@@ -17,7 +32,7 @@
 #define PCI_CMD_IO		0x0001u
 #define PCI_CMD_MEMORY		0x0002u
 #define PCI_CMD_BUS_MASTER	0x0004u
-#define EBDA_MAX_KB		64u
+#define EBDA_MAX_KB		128u
 #define BASE_MEM_TOP_KB		640u
 
 /* -------------------------------------------------------------------------
@@ -59,13 +74,13 @@ void *memcpy(void *dst, const void *src, size_t len)
 }
 #endif
 
-void rom_puts_ds(const char *s)
+PM8011_INIT void rom_puts_ds(const char *s)
 {
 	while (*s)
 		bios_putc(*s++);
 }
 
-void rom_print_u32(uint32_t val)
+PM8011_INIT void rom_print_u32(uint32_t val)
 {
 	char buf[12];
 	unsigned int n = 0;
@@ -125,87 +140,107 @@ void pm8011_cfg_write32(const struct pm8011_bios_state *st, uint16_t off,
 	pm8011_mmio_write32(st->bar0_base + st->ctmem_offset + off, val);
 }
 
-/*
- * Turn on bus mastering and the decoders that the driver uses. A failure is not
- * reported here: the next command to the controller times out instead.
- */
-static void enable_pci_command(const struct pm8011_bios_state *st)
+/* Turns on the decoders in use, and bus mastering on or off. Returns false on a PCI BIOS error */
+static bool set_pci_command(const struct pm8011_bios_state *st, bool bus_master)
 {
 	uint16_t cmd = 0, want;
 
 	if (bios_pci_read16(st->bdf, PCI_REG_COMMAND, &cmd) != 0)
-		return;
-	want = (uint16_t)(cmd | PCI_CMD_MEMORY | PCI_CMD_BUS_MASTER |
-			  (st->has_bar4 ? PCI_CMD_IO : 0u));
-	if (want != cmd)
-		(void)bios_pci_write16(st->bdf, PCI_REG_COMMAND, want);
+		return false;
+	want = (uint16_t)(cmd | PCI_CMD_MEMORY | (st->has_bar4 ? PCI_CMD_IO : 0u));
+	if (bus_master)
+		want |= PCI_CMD_BUS_MASTER;
+	else
+		want &= (uint16_t)~PCI_CMD_BUS_MASTER;
+	return want == cmd || bios_pci_write16(st->bdf, PCI_REG_COMMAND, want) == 0;
+}
+
+void pm8011_enable_pci_command(const struct pm8011_bios_state *st)
+{
+	/* A faulted controller may not have stopped its DMA: it must not get the bus back */
+	if (st->faulted == 0u)
+		(void)set_pci_command(st, true);
 }
 
 /* -------------------------------------------------------------------------
  * IF=0-safe monotonic millisecond timer
  *
- * With IF=1 the port 0x61 refresh bit and the BDA tick count run at the same
- * time and measure the same interval, so only one of them is counted: port
- * 0x61 while it toggles, otherwise BDA ticks with polls filling the gaps.
+ * PIT channel 0 runs from a crystal whether interrupts are on or off. With IF=1
+ * the BDA tick count measures the same interval, so only one of them is counted:
+ * the PIT while its count changes, otherwise BDA ticks. The speed of a poll is
+ * unknown, so polls count only while neither of the two has moved.
  * ------------------------------------------------------------------------- */
 
 struct pm8011_timer {
-	uint32_t last_bda;
+	uint32_t last_bda;	/* valid while pit_stuck */
 	uint32_t elapsed_ms;
-	uint16_t spins;
-	uint8_t last_p61;
-	uint8_t edges;
-	uint8_t spin_ms;	/* ms counted by polls since the last BDA tick */
-	bool p61_active;
+	uint32_t spins;		/* polls since the last PIT change or BDA tick */
+	uint32_t ticks;		/* PIT ticks not yet counted in elapsed_ms */
+	uint16_t last_pit;
+	uint16_t ticks_per_ms;
+	bool pit_stuck;
+	bool bda_ticks;		/* the BDA count has moved during this wait */
 };
 
 static void timer_init(struct pm8011_timer *t)
 {
-	t->last_bda = bios_bda_ticks32();
-	t->last_p61 = (uint8_t)(bios_io_in8(PORT61_ADDR) & PORT61_REFRESH_BIT);
-	t->elapsed_ms = 0u;
-	t->spins = 0u;
-	t->edges = 0u;
-	t->spin_ms = 0u;
-	t->p61_active = false;
+	uint8_t status = bios_pit0_status();
+
+	rom_memzero(t, sizeof(*t));
+	/*
+	 * Any status but a confirmed mode 2 gets the larger divisor: for a 16-bit
+	 * binary count, that can only make the wait longer.
+	 */
+	t->ticks_per_ms = (status & PIT0_STATUS_MASK) == PIT0_STATUS_MODE2
+				  ? PIT0_TICKS_PER_MS_MODE2
+				  : PIT0_TICKS_PER_MS_MODE3;
+	t->last_pit = bios_pit0_read();
 }
 
 static uint32_t timer_step(struct pm8011_timer *t)
 {
-	uint8_t p61 = (uint8_t)(bios_io_in8(PORT61_ADDR) & PORT61_REFRESH_BIT);
+	uint16_t pit = bios_pit0_read();
 	uint32_t cur;
 
-	if (p61 != t->last_p61) {
-		t->last_p61 = p61;
-		t->p61_active = true;
+	if (pit != t->last_pit) {
+		/*
+		 * The reload value is unknown, so the part after a wrap is not counted:
+		 * the error is microseconds and only makes the wait longer.
+		 */
+		uint16_t delta = pit <= t->last_pit ? (uint16_t)(t->last_pit - pit)
+						    : t->last_pit;
+
+		t->last_pit = pit;
+		t->pit_stuck = false;
 		t->spins = 0u;
-		if (++t->edges >= PORT61_EDGES_PER_MS) {
-			t->edges = 0u;
+		t->ticks += delta;
+		while (t->ticks >= t->ticks_per_ms) {
+			t->ticks -= t->ticks_per_ms;
 			t->elapsed_ms++;
 		}
 		return t->elapsed_ms;
 	}
 
-	cur = bios_bda_ticks32();
-	if (!t->p61_active && cur != t->last_bda) {
-		t->last_bda = cur;
+	t->spins++;
+	if (!t->pit_stuck) {
+		if (t->spins < PIT0_STUCK_SPINS)
+			return t->elapsed_ms;
+		/* BDA ticks count from here on */
+		t->pit_stuck = true;
+		t->last_bda = bios_bda_ticks32();
 		t->spins = 0u;
-		/* The polls have already counted a part of this tick */
-		if (t->spin_ms < BDA_TICK_MS)
-			t->elapsed_ms += BDA_TICK_MS - t->spin_ms;
-		t->spin_ms = 0u;
-	} else if (++t->spins >= FALLBACK_SPINS_PER_MS) {
-		t->spins = 0u;
-		t->elapsed_ms++;
-		if (t->p61_active) {
-			/* The refresh bit is stuck: BDA ticks count from here on */
-			t->p61_active = false;
-			t->last_bda = cur;
-			t->spin_ms = 0u;
-		} else if (t->spin_ms < BDA_TICK_MS) {
-			t->spin_ms++;
-		}
+		return t->elapsed_ms;
 	}
+
+	cur = bios_bda_ticks32();
+	if (cur != t->last_bda) {
+		t->last_bda = cur;
+		t->bda_ticks = true;
+	} else if (t->bda_ticks || t->spins < FROZEN_SPINS_PER_TICK) {
+		return t->elapsed_ms;
+	}
+	t->spins = 0u;
+	t->elapsed_ms += BDA_TICK_MS;
 	return t->elapsed_ms;
 }
 
@@ -319,10 +354,83 @@ int pm8011_submit_sync(struct pm8011_bios_state *st,
 }
 
 /* -------------------------------------------------------------------------
+ * Queue setup and recovery after a fault (runtime code)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Hands empty queues to a controller in the READY state. Returns false when it does not
+ * reach RUNNING; st->dma_live is set either way.
+ */
+static PM8011_NOINLINE bool commit_rings(struct pm8011_bios_state *st)
+{
+	uint32_t qdesc_phys = st->state_phys + (uint32_t)offsetof(struct pm8011_bios_state, qdesc);
+	uint16_t cfg_off, host_minor;
+
+	/* A CQE of the previous session would pass for a new one: cq_phase starts at 1 again */
+	rom_memzero(st->sq, sizeof(st->sq));
+	rom_memzero(st->cq, sizeof(st->cq));
+	st->sq_tail = 0;
+	st->cq_head = 0;
+	st->cq_phase = 1;
+
+	/* Populate QueueDesc (64-byte aligned at st->qdesc) */
+	st->qdesc.sq_dma_addr = st->state_phys + (uint32_t)offsetof(struct pm8011_bios_state, sq);
+	st->qdesc.cq_dma_addr = st->state_phys + (uint32_t)offsetof(struct pm8011_bios_state, cq);
+	st->qdesc.depth = PM8011_BIOS_QUEUE_DEPTH;
+	st->qdesc.msix_vector = 0;
+	st->qdesc.flags = PM8011_BIOS_QUEUE_ENABLE;
+	st->qdesc.reserved = 0;
+
+	/* Program host half of CfgTable (32-bit aligned words): zero it, then the fields in use */
+	for (cfg_off = PM8011_CFG_OFF_HOST_PROTO;
+	     cfg_off < PM8011_CFG_OFF_RESERVED4_END;
+	     cfg_off = (uint16_t)(cfg_off + 4u))
+		pm8011_cfg_write32(st, cfg_off, 0u);
+	host_minor = st->fw_proto_minor < PM8011_BIOS_PROTO_MINOR
+			     ? st->fw_proto_minor
+			     : PM8011_BIOS_PROTO_MINOR;
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_HOST_PROTO,
+			   ((uint32_t)host_minor << 16) | PM8011_BIOS_PROTO_MAJOR);
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_HOST_FEAT_LO, PM8011_BIOS_FEAT_POLLING);
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_NUM_Q_DEPTH,
+			   ((uint32_t)PM8011_BIOS_QUEUE_DEPTH << 16) | 1u);
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_QDESC_LO, qdesc_phys);
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_PAGE_SIZE, PM8011_BIOS_HOST_PAGE_SIZE);
+	pm8011_cfg_write32(st, PM8011_CFG_OFF_CMD_TIMEOUT, PM8011_BIOS_FW_CMD_TIMEOUT_MS);
+
+	st->dma_live = 1u;
+	__asm__ volatile("" ::: "memory");
+	pm8011_reg_write32(st, PM8011_BIOS_REG_INBOUND_DB, PM8011_BIOS_DB_CFG_COMMIT);
+	return wait_doorbell_clear(st, PM8011_BIOS_DB_CFG_COMMIT, DOORBELL_TIMEOUT_MS) &&
+	       pm8011_reg_read32(st, PM8011_BIOS_REG_SCRATCHPAD) == PM8011_BIOS_FW_RUNNING;
+}
+
+PM8011_NOINLINE bool pm8011_recover_controller(struct pm8011_bios_state *st)
+{
+	/*
+	 * Without a confirmed reset the controller may still own the old queues, so it gets
+	 * the bus back only after one.
+	 */
+	st->faulted = 1u;
+	if (!set_pci_command(st, false) ||
+	    !soft_reset_controller(st, DOORBELL_TIMEOUT_MS) ||
+	    pm8011_reg_read32(st, PM8011_BIOS_REG_SCRATCHPAD) != PM8011_BIOS_FW_READY)
+		return false;
+
+	st->faulted = 0u;
+	if (set_pci_command(st, true) && commit_rings(st) && pm8011_rematch_disks(st))
+		return true;
+
+	st->faulted = 1u;
+	(void)set_pci_command(st, false);
+	return false;
+}
+
+/* -------------------------------------------------------------------------
  * Banner printing
  * ------------------------------------------------------------------------- */
 
-static uint32_t disk_size_gib(const struct pm8011_bios_disk *d)
+static PM8011_INIT uint32_t disk_size_gib(const struct pm8011_bios_disk *d)
 {
 	/* Avoid 64-bit division (no libgcc): 1 GiB = 2^21 * 512 B = 2^18 * 4096 B */
 	if (d->sector_size == 4096u)
@@ -330,20 +438,20 @@ static uint32_t disk_size_gib(const struct pm8011_bios_disk *d)
 	return (uint32_t)(d->total_sectors >> 21);
 }
 
-static uint8_t read_bar0_byte(const struct pm8011_bios_state *st, uint32_t off)
+static PM8011_INIT uint8_t read_bar0_byte(const struct pm8011_bios_state *st, uint32_t off)
 {
 	uint32_t word = pm8011_mmio_read32(st->bar0_base + (off & ~3u));
 
 	return (uint8_t)(word >> ((off & 3u) * 8u));
 }
 
-static void print_crlf(void)
+static PM8011_INIT void print_crlf(void)
 {
 	bios_putc('\r');
 	bios_putc('\n');
 }
 
-static void print_rom_name(void)
+static PM8011_INIT void print_rom_name(void)
 {
 	bios_puts_cs(CS_STR("PM8011 Open HBA BIOS"));
 }
@@ -353,7 +461,7 @@ static void print_rom_name(void)
  * so hardware/expander diagnostics are visible on the POST screen without a
  * UART or OS.
  */
-static PM8011_NOINLINE void print_fw_log_tail(const struct pm8011_bios_state *st)
+static PM8011_INIT PM8011_NOINLINE void print_fw_log_tail(const struct pm8011_bios_state *st)
 {
 	uint32_t base = pm8011_cfg_read32(st, PM8011_CFG_OFF_LOG_OFFSET);
 	uint32_t size = pm8011_cfg_read32(st, PM8011_CFG_OFF_LOG_SIZE);
@@ -409,9 +517,16 @@ static PM8011_NOINLINE void print_fw_log_tail(const struct pm8011_bios_state *st
 	}
 }
 
-static void print_post_banner(const struct pm8011_bios_state *st)
+static PM8011_INIT void print_post_banner(const struct pm8011_bios_state *st)
 {
 	uint8_t i;
+
+	/* The log is longer than the screen, so it goes first and the summary stays visible */
+	if (st->num_drives == 0u) {
+		print_fw_log_tail(st);
+		/* The log may end in the middle of a line */
+		print_crlf();
+	}
 
 	print_rom_name();
 	bios_puts_cs(CS_STR(" v" PM8011_ROM_VERSION " - "));
@@ -434,8 +549,6 @@ static void print_post_banner(const struct pm8011_bios_state *st)
 		rom_print_u32(st->diag_hidden_targets);
 		print_crlf();
 	}
-	if (st->num_drives == 0u)
-		print_fw_log_tail(st);
 
 	for (i = 0; i < st->num_drives; i++) {
 		const struct pm8011_bios_disk *d = &st->disks[i];
@@ -471,7 +584,7 @@ static void print_post_banner(const struct pm8011_bios_state *st)
  * Stop the controller before its queue memory goes back to the BIOS. A faulted
  * controller has had its reset already; repeating it would only add delay.
  */
-static uint8_t release_controller(struct pm8011_bios_state *st)
+static PM8011_INIT uint8_t release_controller(struct pm8011_bios_state *st)
 {
 	if (st->dma_live != 0u && st->faulted == 0u)
 		(void)soft_reset_controller(st, DOORBELL_TIMEOUT_MS);
@@ -479,7 +592,7 @@ static uint8_t release_controller(struct pm8011_bios_state *st)
 }
 
 /* The reason is printed first: the reset adds its own lines to the firmware log */
-static uint8_t init_abort(struct pm8011_bios_state *st, const char *cs_reason)
+static PM8011_INIT uint8_t init_abort(struct pm8011_bios_state *st, const char *cs_reason)
 {
 	print_rom_name();
 	bios_puts_cs(cs_reason);
@@ -493,16 +606,14 @@ static uint8_t init_abort(struct pm8011_bios_state *st, const char *cs_reason)
  * Returns the number of INT 13h drives, 0 when there are none and the caller
  * may reuse the reserved block, or PM8011_BIOS_INIT_DMA_LIVE when it may not.
  */
-uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
-			       uint32_t bar0, uint32_t ctmem,
-			       uint16_t bar4, uint8_t has_bar4)
+PM8011_INIT uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
+					   uint32_t bar0, uint32_t ctmem,
+					   uint16_t bar4, uint8_t has_bar4)
 {
 	uint32_t proto_word, max_q_word, scratch;
-	uint16_t max_queues, max_depth, host_minor;
+	uint16_t max_queues, max_depth;
 	uint64_t caps;
 	bool did_reset = false;
-	uint32_t qdesc_phys, sq_phys, cq_phys;
-	uint16_t cfg_off;
 
 	rom_memzero(st, sizeof(*st));
 	st->bar0_base = bar0;
@@ -550,48 +661,10 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 	}
 
 	/* Enable PCI Bus Master (bit 2) now that PM8011H firmware is verified */
-	enable_pci_command(st);
+	pm8011_enable_pci_command(st);
 
-	/* Populate QueueDesc (64-byte aligned at st->qdesc) */
-	qdesc_phys = st->state_phys + (uint32_t)offsetof(struct pm8011_bios_state, qdesc);
-	sq_phys = st->state_phys + (uint32_t)offsetof(struct pm8011_bios_state, sq);
-	cq_phys = st->state_phys + (uint32_t)offsetof(struct pm8011_bios_state, cq);
-
-	st->qdesc.sq_dma_addr = sq_phys;
-	st->qdesc.cq_dma_addr = cq_phys;
-	st->qdesc.depth = PM8011_BIOS_QUEUE_DEPTH;
-	st->qdesc.msix_vector = 0;
-	st->qdesc.flags = PM8011_BIOS_QUEUE_ENABLE;
-	st->qdesc.reserved = 0;
-
-	st->sq_tail = 0;
-	st->cq_head = 0;
-	st->cq_phase = 1;
 	st->next_tag = 1;
-
-	/* Program host half of CfgTable (32-bit aligned words): zero it, then the fields in use */
-	for (cfg_off = PM8011_CFG_OFF_HOST_PROTO;
-	     cfg_off < PM8011_CFG_OFF_RESERVED4_END;
-	     cfg_off = (uint16_t)(cfg_off + 4u))
-		pm8011_cfg_write32(st, cfg_off, 0u);
-	host_minor = st->fw_proto_minor < PM8011_BIOS_PROTO_MINOR
-			     ? st->fw_proto_minor
-			     : PM8011_BIOS_PROTO_MINOR;
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_HOST_PROTO,
-			   ((uint32_t)host_minor << 16) | PM8011_BIOS_PROTO_MAJOR);
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_HOST_FEAT_LO, PM8011_BIOS_FEAT_POLLING);
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_NUM_Q_DEPTH,
-			   ((uint32_t)PM8011_BIOS_QUEUE_DEPTH << 16) | 1u);
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_QDESC_LO, qdesc_phys);
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_PAGE_SIZE, PM8011_BIOS_HOST_PAGE_SIZE);
-	pm8011_cfg_write32(st, PM8011_CFG_OFF_CMD_TIMEOUT, PM8011_BIOS_FW_CMD_TIMEOUT_MS);
-
-	st->dma_live = 1u;
-	__asm__ volatile("" ::: "memory");
-	pm8011_reg_write32(st, PM8011_BIOS_REG_INBOUND_DB, PM8011_BIOS_DB_CFG_COMMIT);
-	if (!wait_doorbell_clear(st, PM8011_BIOS_DB_CFG_COMMIT, DOORBELL_TIMEOUT_MS) ||
-	    pm8011_reg_read32(st, PM8011_BIOS_REG_SCRATCHPAD) !=
-	    PM8011_BIOS_FW_RUNNING)
+	if (!commit_rings(st))
 		return init_abort(st, CS_STR(": config commit failed"));
 
 	st->num_drives = pm8011_scan_disks(st, did_reset);
@@ -618,6 +691,10 @@ uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
  *
  * Without an EBDA right above the base memory the block is the top 12 KiB of
  * the base memory.
+ *
+ * A BIOS that answers INT 12h or INT 15h AH=C1h from its own copy of these values
+ * would hand the block to a boot loader, so its answers are replaced by hooks that
+ * read the BDA. The hooks go in only where the BIOS disagrees with the BDA.
  * ------------------------------------------------------------------------- */
 
 struct low_mem {
@@ -626,15 +703,19 @@ struct low_mem {
 	uint16_t new_ebda_seg;
 	uint16_t state_seg;
 	uint8_t ebda_kb;	/* size of the EBDA that was moved, 0 when it stays in place */
+	bool int12_hooked;
+	bool int15_hooked;
 };
 
-static bool reserve_low_mem(struct low_mem *m)
+static PM8011_INIT bool reserve_low_mem(struct low_mem *m)
 {
 	uint16_t top_kb, new_mem_kb;
 
 	m->orig_mem_kb = bios_bda_read16(BDA_BASE_MEM_KB);
 	m->orig_ebda_seg = bios_bda_read16(BDA_EBDA_SEG);
 	m->ebda_kb = 0u;
+	m->int12_hooked = false;
+	m->int15_hooked = false;
 	top_kb = m->orig_mem_kb;
 	if (m->orig_ebda_seg >= 0x8000u && m->orig_ebda_seg < 0xa000u) {
 		uint16_t ebda_start_kb = (uint16_t)(m->orig_ebda_seg >> 6);
@@ -663,9 +744,56 @@ static bool reserve_low_mem(struct low_mem *m)
 	return true;
 }
 
-/* Only while nothing, the controller included, uses the block any more */
-static void release_low_mem(const struct low_mem *m)
+/* The old vector is saved before the new one is live: an interrupt may call INT 15h in between */
+static PM8011_INIT void hook_vector(const struct low_mem *m, uint8_t vec,
+				    uint16_t save_off, uint16_t isr_off)
 {
+	uint16_t orig[2];
+
+	bios_ivt_read(vec, &orig[0], &orig[1]);
+	bios_copy_to_far(m->state_seg, save_off, orig, (uint16_t)sizeof(orig));
+	bios_ivt_write(vec, isr_off, bios_get_cs());
+}
+
+static PM8011_INIT void unhook_vector(const struct low_mem *m, uint8_t vec,
+				      uint16_t save_off)
+{
+	uint16_t orig[2];
+
+	bios_copy_from_far(orig, m->state_seg, save_off, (uint16_t)sizeof(orig));
+	bios_ivt_write(vec, orig[0], orig[1]);
+}
+
+/*
+ * Compares the answers of the BIOS with the BDA that reserve_low_mem() has already
+ * changed. The INT 15h hook finds the old handler through g_state_seg, which must
+ * be set before.
+ */
+static PM8011_INIT void hook_cached_mem_queries(struct low_mem *m)
+{
+	uint16_t ebda_seg;
+
+	if (bios_int12_mem_kb() != bios_bda_read16(BDA_BASE_MEM_KB)) {
+		hook_vector(m, 0x12u, PM8011_SCRATCH_ORIG_INT12, bios_get_int12_isr_off());
+		m->int12_hooked = true;
+	}
+	if (m->ebda_kb == 0u)
+		return;
+	ebda_seg = bios_int15_ebda_seg();
+	if (ebda_seg != 0u && ebda_seg != m->new_ebda_seg) {
+		hook_vector(m, 0x15u, PM8011_SCRATCH_ORIG_INT15, bios_get_int15_isr_off());
+		m->int15_hooked = true;
+	}
+}
+
+/* Only while nothing, the controller included, uses the block any more */
+static PM8011_INIT void release_low_mem(const struct low_mem *m)
+{
+	/* The old vectors are in the block, which the EBDA may overwrite */
+	if (m->int15_hooked)
+		unhook_vector(m, 0x15u, PM8011_SCRATCH_ORIG_INT15);
+	if (m->int12_hooked)
+		unhook_vector(m, 0x12u, PM8011_SCRATCH_ORIG_INT12);
 	if (m->ebda_kb != 0u) {
 		bios_move_seg_kb(m->orig_ebda_seg, m->new_ebda_seg, m->ebda_kb);
 		bios_bda_write16(BDA_EBDA_SEG, m->orig_ebda_seg);
@@ -677,7 +805,7 @@ static void release_low_mem(const struct low_mem *m)
  * Early POST probe (runs on caller stack before any BDA memory allocation)
  * ------------------------------------------------------------------------- */
 
-uint8_t pm8011_rom_init(uint16_t bdf)
+PM8011_INIT uint8_t pm8011_rom_init(uint16_t bdf)
 {
 	uint32_t bar0 = 0, bar1 = 0, bar4 = 0;
 	uint32_t bar0_base, scratch, ctcfg, ctmem, sig_lo, sig_hi, proto_w;
@@ -686,7 +814,10 @@ uint8_t pm8011_rom_init(uint16_t bdf)
 	uint8_t has_bar4 = 0, num_drives;
 	bool cmd_modified = false;
 
-	/* Multi-controller guard: never clobber an already initialized instance */
+	/*
+	 * Multi-controller guard: never clobber an already initialized instance.
+	 * rom_init_entry turns such a call away earlier, by g_init_done.
+	 */
 	if (bios_get_state_seg() != 0u) {
 		print_rom_name();
 		bios_puts_cs(CS_STR(": extra controller skipped\r\n"));
@@ -782,15 +913,22 @@ uint8_t pm8011_rom_init(uint16_t bdf)
 		release_low_mem(&mem);
 		goto bail_restore;
 	}
+	hook_cached_mem_queries(&mem);
 
 	num_drives = bios_run_on_state_stack(mem.state_seg, bdf, bar0_base, ctmem,
 					     bar4_base, has_bar4);
 	if (num_drives == 0u || num_drives == PM8011_BIOS_INIT_DMA_LIVE) {
-		bios_set_state_seg(0u);
-		if (num_drives == 0u)
+		if (num_drives == 0u) {
 			release_low_mem(&mem);
-		else	/* the block stays reserved and the card loses the bus */
+			bios_set_state_seg(0u);
+		} else {
+			/*
+			 * The block stays reserved and the card loses the bus. The hooks
+			 * stay too, so g_state_seg must keep leading to the old INT 15h
+			 * handler; the state holds no drives, and the BCV hooks nothing.
+			 */
 			orig_cmd = (uint16_t)(orig_cmd & ~PCI_CMD_BUS_MASTER);
+		}
 		(void)bios_pci_write16(bdf, PCI_REG_COMMAND, orig_cmd);
 		return 0;
 	}
@@ -815,7 +953,7 @@ void pm8011_rom_bcv(struct pm8011_bios_state *st)
 		return;
 
 	/* The BIOS may have turned bus mastering off since POST */
-	enable_pci_command(st);
+	pm8011_enable_pci_command(st);
 
 	/*
 	 * Do nothing while our ISR is at the head of INT 13h, or while our drives

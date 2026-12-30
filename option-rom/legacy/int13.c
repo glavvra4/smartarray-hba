@@ -3,7 +3,7 @@
  * PM8011-HBA Legacy BIOS Option ROM: complete INT 13h disk service handler.
  *
  * Supported functions:
- *  00h Reset Disk System
+ *  00h Reset Disk System (recovers a faulted controller, like 0Dh)
  *  01h Get Status of Last Operation
  *  02h Read Sectors (CHS)
  *  03h Write Sectors (CHS)
@@ -13,15 +13,16 @@
  *  10h Test Drive Ready
  *  11h Recalibrate
  *  15h Get Disk Type
- *  41h Check Extensions Present (EDD 1.1/2.0)
+ *  41h Check Extensions Present (EDD 3.0)
  *  42h Extended Read Sectors (EDD)
  *  43h Extended Write Sectors (EDD)
  *  44h Extended Verify Sectors (EDD)
- *  48h Extended Get Drive Parameters (EDD 1.1/2.0)
+ *  48h Extended Get Drive Parameters (EDD 1.x, 2.x and 3.0 by buffer size)
  */
 #include "pm8011_bios.h"
 
 #define EFLAGS_CF	0x0001u
+#define REAL_MODE_LIMIT	0x00100000u
 
 static void set_result(struct pm8011_bios_state *st, struct bios_regs *r,
 		       uint8_t status, bool record_status)
@@ -97,20 +98,24 @@ static uint8_t transfer_sectors(struct pm8011_bios_state *st,
 		return INT13_ERR_SECTOR_NOT_FOUND;
 
 	/*
-	 * Validate caller linear range stays within conventional memory (< 640 KiB)
-	 * and does not overlap our reserved low-memory state/stack block.
+	 * The caller's buffer must end within the first 1 MiB and must not overlap our
+	 * reserved low-memory state/stack block. Loaders also read into UMBs and shadow
+	 * RAM above 640 KiB; the CPU copies the data there, not the controller.
 	 */
 	total_bytes = (uint32_t)total_count * disk->sector_size;
 	linear_start = ((uint32_t)buf_seg << 4) + (uint32_t)buf_off;
 	linear_end = linear_start + total_bytes;
 	state_linear = (uint32_t)st->state_seg << 4;
 	state_end = state_linear + PM8011_BIOS_RESERVE_BYTES;
-	if (linear_end < linear_start || linear_end > 0x000a0000u ||
+	if (linear_end < linear_start || linear_end > REAL_MODE_LIMIT ||
 	    (state_linear != 0u && linear_start < state_end && linear_end > state_linear))
 		return INT13_ERR_DMA_BOUNDARY;
 
 	/* Normalize buf_seg:buf_off so buf_off <= 0x0F (eliminating 64 KiB segment wrap) */
 	advance_seg_off(&buf_seg, &buf_off, 0u);
+
+	/* The BIOS or another option ROM may have turned the decoders or bus mastering off */
+	pm8011_enable_pci_command(st);
 
 	while (done < total_count) {
 		uint16_t rem = (uint16_t)(total_count - done);
@@ -216,11 +221,11 @@ static void handle_edd_check(struct pm8011_bios_state *st, struct bios_regs *r)
 		set_result(st, r, INT13_ERR_INVALID_PARAM, true);
 		return;
 	}
-	/* AH = 0x21 (EDD 1.1/2.0), BX = 0xAA55, CX = 0x0001 (fixed disk subset), CF = 0 */
+	/* AH = EDD version with CF = 0 */
 	set_result(st, r, INT13_OK, true);
-	r->ax |= 0x2100u;
+	r->ax |= (uint16_t)(EDD_VERSION_30 << 8);
 	r->bx = 0xaa55u;
-	r->cx = 0x0001u;
+	r->cx = EDD_SUPPORT_FIXED_DISK | EDD_SUPPORT_DEVICE_PARAMS;
 }
 
 static void handle_edd_rw(struct pm8011_bios_state *st,
@@ -269,11 +274,39 @@ static void handle_edd_rw(struct pm8011_bios_state *st,
 	set_result(st, r, rc, true);
 }
 
+/* Fills everything behind p->base; the rest of *p is zero */
+static void fill_device_path(const struct pm8011_bios_state *st,
+			     const struct pm8011_bios_disk *disk, struct edd30_params *p)
+{
+	const uint8_t *bytes = (const uint8_t *)p;
+	uint8_t sum = 0u;
+	size_t i;
+
+	p->key = EDD_DEVICE_PATH_KEY;
+	p->dpi_len = (uint8_t)(sizeof(*p) - offsetof(struct edd30_params, key));
+	p->host_bus = EDD_ASCII_PCI;
+	p->interface_type[1] = EDD_ASCII_BLANK;
+	p->pci_bus = (uint8_t)(st->bdf >> 8);
+	p->pci_slot = (uint8_t)((st->bdf >> 3) & 0x1fu);
+	p->pci_func = (uint8_t)(st->bdf & 0x07u);
+	if (disk->protocol == PM8011_BIOS_PROTO_SATA) {
+		p->interface_type[0] = EDD_ASCII_SATA;
+		p->device_path = (uint32_t)disk->port_id | ((uint32_t)disk->expander_phy_id << 8);
+	} else {
+		p->interface_type[0] = EDD_ASCII_SAS;
+		p->device_path = disk->identity;
+	}
+
+	for (i = offsetof(struct edd30_params, key); i < offsetof(struct edd30_params, checksum); i++)
+		sum = (uint8_t)(sum + bytes[i]);
+	p->checksum = (uint8_t)(0u - sum);
+}
+
 static void handle_edd_get_params(struct pm8011_bios_state *st,
 				  const struct pm8011_bios_disk *disk,
 				  struct bios_regs *r)
 {
-	struct edd_drive_params p;
+	struct edd30_params p;
 	uint16_t buf_seg = r->ds, buf_off = r->si;
 	uint16_t caller_size = 0;
 	uint16_t write_len;
@@ -282,26 +315,44 @@ static void handle_edd_get_params(struct pm8011_bios_state *st,
 	bios_copy_from_far(&caller_size, buf_seg, buf_off,
 			   (uint16_t)sizeof(caller_size));
 
-	if (caller_size < 26u) {
+	if (caller_size < EDD_PARAMS_SIZE_V1) {
 		set_result(st, r, INT13_ERR_INVALID_PARAM, true);
 		return;
 	}
 
-	write_len = caller_size >= 30u ? 30u : 26u;
+	if (caller_size >= sizeof(p))
+		write_len = (uint16_t)sizeof(p);
+	else if (caller_size >= sizeof(p.base))
+		write_len = (uint16_t)sizeof(p.base);
+	else
+		write_len = EDD_PARAMS_SIZE_V1;
+
 	rom_memzero(&p, sizeof(p));
-	p.size = write_len;
-	p.flags = EDD_FLAG_DMA_BOUNDARY;
+	p.base.size = write_len;
+	p.base.flags = EDD_FLAG_DMA_BOUNDARY;
 	if (disk->total_sectors <= (uint64_t)BIOS_EDD_MAX_CYLS * BIOS_CHS_SPC)
-		p.flags |= EDD_FLAG_CHS_VALID;
-	p.cyls = cylinder_count(disk, BIOS_EDD_MAX_CYLS);
-	p.heads = BIOS_CHS_HEADS;
-	p.spt = BIOS_CHS_SPT;
-	p.total_sectors = disk->total_sectors;
-	p.bytes_per_sector = (uint16_t)disk->sector_size;
-	p.edd_cfg_ptr = 0xffffffffu;
+		p.base.flags |= EDD_FLAG_CHS_VALID;
+	p.base.cyls = cylinder_count(disk, BIOS_EDD_MAX_CYLS);
+	p.base.heads = BIOS_CHS_HEADS;
+	p.base.spt = BIOS_CHS_SPT;
+	p.base.total_sectors = disk->total_sectors;
+	p.base.bytes_per_sector = (uint16_t)disk->sector_size;
+	p.base.edd_cfg_ptr = 0xffffffffu;	/* no configuration parameters */
+	fill_device_path(st, disk, &p);
 
 	bios_copy_to_far(buf_seg, buf_off, &p, write_len);
 	set_result(st, r, INT13_OK, true);
+}
+
+/*
+ * AH=00h and 0Dh: what callers do after a failed transfer. With a working controller there
+ * is nothing to reset, and a faulted one gets its recovery here, for all disks at once.
+ */
+static uint8_t reset_disk(struct pm8011_bios_state *st, const struct pm8011_bios_disk *disk)
+{
+	if (st->faulted != 0u && !pm8011_recover_controller(st))
+		return INT13_ERR_CONTROLLER;
+	return (disk->flags & PM8011_BIOS_DISK_PRESENT) != 0u ? INT13_OK : INT13_ERR_CONTROLLER;
 }
 
 void int13_dispatch(struct pm8011_bios_state *st, struct bios_regs *r)
@@ -319,17 +370,21 @@ void int13_dispatch(struct pm8011_bios_state *st, struct bios_regs *r)
 
 	idx = (uint8_t)(dl - st->first_drive);
 	disk = &st->disks[idx];
+
+	/* Before the check below: a recovery may find a lost disk again */
+	if (fn == 0x00u || fn == 0x0du) {
+		set_result(st, r, reset_disk(st, disk), true);
+		return;
+	}
 	if ((disk->flags & PM8011_BIOS_DISK_PRESENT) == 0u) {
 		set_result(st, r, INT13_ERR_CONTROLLER, true);
 		return;
 	}
 
 	switch (fn) {
-	case 0x00u:	/* Reset Disk System */
-	case 0x0du:	/* Alternate Hard Disk Reset */
 	case 0x10u:	/* Test Drive Ready */
 	case 0x11u:	/* Recalibrate */
-		/* A faulted controller takes no commands until the next POST */
+		/* A faulted controller takes no commands until AH=00h or 0Dh recovers it */
 		set_result(st, r, st->faulted != 0u ? INT13_ERR_CONTROLLER : INT13_OK, true);
 		break;
 

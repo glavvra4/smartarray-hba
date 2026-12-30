@@ -126,6 +126,7 @@
 #define PM8011_BIOS_SC_DEVICE_ERROR	6u
 #define PM8011_BIOS_SC_LINK_DOWN	7u
 #define PM8011_BIOS_SC_BUSY		8u
+#define PM8011_BIOS_SC_ABORTED		9u
 
 /* Command / boot timeouts (firmware timeout strictly < host poll timeout) */
 #define PM8011_BIOS_FW_CMD_TIMEOUT_MS	10000u
@@ -149,6 +150,7 @@ static inline uint16_t pm8011_ddim_return(uint8_t num_drives)
 #define PM8011_BIOS_PROTO_SATA		1u
 #define PM8011_BIOS_PROTO_SAS_SSP	2u
 #define PM8011_BIOS_PROTO_SAS_EXPANDER	3u
+#define PM8011_BIOS_PHY_DFE_ACTIVE	(1u << 3)	/* the receiver is being adapted to 6 Gbit/s */
 
 /* TargetList header & entry flags */
 #define PM8011_BIOS_TL_DISCOVERY_IN_PROGRESS	(1u << 0)
@@ -266,8 +268,8 @@ _Static_assert(sizeof(struct pm8011_bios_ssp_cmd) == 32, "ssp_cmd size");
 /* -------------------------------------------------------------------------
  * Reserved low-memory layout (12 KiB at state_seg:0000..2FFF)
  *   0x0000..0x003F: ASM trampoline scratch (64 B, keeps state ptr non-NULL)
- *   0x0040..0x18AF: struct pm8011_bios_state (<= 7168 B, 64 B aligned)
- *   0x18B0..0x3000: private 16-bit/32-bit stack (~5.8 KiB, safe under iLO INT 10h)
+ *   0x0040..0x1BF7: struct pm8011_bios_state (7096 B, limit 7168 B, 64 B aligned)
+ *   0x1BF8..0x3000: private 16-bit/32-bit stack (~5 KiB, safe under iLO INT 10h)
  * ------------------------------------------------------------------------- */
 
 #define PM8011_BIOS_RESERVE_KB		12u
@@ -293,6 +295,9 @@ _Static_assert(PM8011_BIOS_MAX_DISKS < PM8011_BIOS_INIT_DMA_LIVE,
 #define PM8011_SCRATCH_ORIG_SEG		0x06u
 #define PM8011_SCRATCH_FIRST_DRV	0x08u
 #define PM8011_SCRATCH_NUM_DRV		0x09u
+/* Vectors replaced by hook_vector() (offset, segment): they outlive the zeroing of pm8011_bios_state */
+#define PM8011_SCRATCH_ORIG_INT12	0x0cu
+#define PM8011_SCRATCH_ORIG_INT15	0x10u
 
 /* struct pm8011_bios_disk.flags */
 #define PM8011_BIOS_DISK_BEHIND_EXP	(1u << 0)
@@ -302,6 +307,11 @@ _Static_assert(PM8011_BIOS_MAX_DISKS < PM8011_BIOS_INIT_DMA_LIVE,
 
 struct pm8011_bios_disk {
 	uint64_t total_sectors;
+	/*
+	 * SAS: the SAS address of the disk. SATA: pm8011_sata_identity(), because behind an
+	 * expander the SAS address belongs to the expander PHY. 0 = the disk has no identity.
+	 */
+	uint64_t identity;
 	uint32_t sector_size;
 	uint16_t itct_handle;
 	uint8_t port_id;
@@ -313,7 +323,7 @@ struct pm8011_bios_disk {
 	char model[28];
 };
 
-_Static_assert(sizeof(struct pm8011_bios_disk) == 48, "bios_disk size");
+_Static_assert(sizeof(struct pm8011_bios_disk) == 56, "bios_disk size");
 
 struct pm8011_bios_state {
 	/* 0x0000: 64-byte aligned QueueDesc (32 B + 32 B pad) */
@@ -327,9 +337,9 @@ struct pm8011_bios_state {
 	uint8_t aux[PM8011_BIOS_AUX_SIZE];
 	/* 0x0640: 64-byte aligned bounce buffer (4096 B: up to 8x512 or 1x4096) */
 	uint8_t bounce[PM8011_BIOS_BOUNCE_SIZE];
-	/* 0x1640: discovered disks (24 * 48 = 1152 B) */
+	/* 0x1640: discovered disks (24 * 56 = 1344 B) */
 	struct pm8011_bios_disk disks[PM8011_BIOS_MAX_DISKS];
-	/* 0x1AC0: controller & BIOS runtime fields */
+	/* 0x1B80: controller & BIOS runtime fields */
 	uint32_t bar0_base;
 	uint32_t ctmem_offset;
 	uint32_t state_phys;	/* physical address of &st->qdesc (64 B aligned) */
@@ -408,8 +418,44 @@ struct __attribute__((packed)) edd_drive_params {
 	uint32_t edd_cfg_ptr;
 };
 
+/* AH=48h result with the device path information of EDD 3.0 (struct edd_device_params in Linux) */
+struct __attribute__((packed)) edd30_params {
+	struct edd_drive_params base;
+	uint16_t key;			/* EDD_DEVICE_PATH_KEY */
+	uint8_t dpi_len;		/* bytes from key to the end */
+	uint8_t reserved1;
+	uint16_t reserved2;
+	uint32_t host_bus;		/* ASCII, like interface_type */
+	uint32_t interface_type[2];
+	uint8_t pci_bus;
+	uint8_t pci_slot;
+	uint8_t pci_func;
+	uint8_t pci_channel;
+	uint32_t interface_reserved;
+	uint64_t device_path;		/* SAS: the SAS address; SATA: byte 0 = port, byte 1 = PHY */
+	uint64_t device_path_reserved;	/* SAS: the LUN, always 0 */
+	uint8_t reserved3;
+	uint8_t checksum;		/* makes the sum of the bytes from key on zero */
+};
+
 _Static_assert(sizeof(struct edd_dap) == 16, "edd_dap size");
 _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
+_Static_assert(sizeof(struct edd30_params) == 74, "edd30_params size");
+_Static_assert(offsetof(struct edd30_params, key) == 30, "edd30_params.key");
+_Static_assert(offsetof(struct edd30_params, checksum) == 73, "edd30_params.checksum");
+
+#define EDD_PARAMS_SIZE_V1		26u	/* edd_drive_params without edd_cfg_ptr */
+#define EDD_DEVICE_PATH_KEY		0xbeddu
+/* ASCII in memory order: a string literal would be DS-relative .rodata */
+#define EDD_ASCII_PCI			0x20494350u	/* "PCI " */
+#define EDD_ASCII_SAS			0x20534153u	/* "SAS " */
+#define EDD_ASCII_SATA			0x41544153u	/* "SATA" */
+#define EDD_ASCII_BLANK			0x20202020u	/* "    " */
+
+/* INT 13h AH=41h */
+#define EDD_VERSION_30			0x30u
+#define EDD_SUPPORT_FIXED_DISK		0x0001u	/* AH=42h..44h, 47h, 48h */
+#define EDD_SUPPORT_DEVICE_PARAMS	0x0004u	/* AH=48h returns the enhanced drive parameters */
 
 /* INT 13h BIOS error codes */
 #define INT13_OK			0x00u
@@ -438,14 +484,21 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 #define BDA_HD_STATUS			0x0074u	/* 0x0041 is the diskette status */
 #define BDA_HD_COUNT			0x0075u
 
-/* Helper for ROM string literals stored in .rodata.cs (read via CS segment) */
+/*
+ * PM8011_INIT marks a function that runs only inside pm8011_rom_init(): the ROM gives
+ * up .init.text and .init.rodata after POST (rom.ld), and the linker refuses calls
+ * from runtime code. CS_STR() stores a ROM string literal, read via the CS segment;
+ * only PM8011_INIT functions may use it.
+ */
 #ifdef PM8011_BIOS_HOST_TEST
+#define PM8011_INIT
 #define CS_STR(s) (s)
 #else
+#define PM8011_INIT			__attribute__((section(".init.text")))
 #define CS_STR(s)							\
 	({								\
 		static const char __cs_s[]				\
-			__attribute__((section(".rodata.cs"), aligned(1))) = (s); \
+			__attribute__((section(".init.rodata"), aligned(1))) = (s); \
 		__cs_s;							\
 	})
 #endif
@@ -460,7 +513,10 @@ _Static_assert(sizeof(struct edd_drive_params) == 30, "edd_drive_params size");
 uint32_t pm8011_mmio_read32(uint32_t phys_addr);
 void pm8011_mmio_write32(uint32_t phys_addr, uint32_t val);
 
-uint8_t bios_io_in8(uint16_t port);
+/* PIT channel 0: the current count, and the status byte of the read-back command */
+uint16_t bios_pit0_read(void);
+uint8_t bios_pit0_status(void);
+
 uint32_t bios_io_in32(uint16_t port);
 void bios_io_out32(uint16_t port, uint32_t val);
 
@@ -488,11 +544,17 @@ uint32_t bios_bda_ticks32(void);
 void bios_ivt_read(uint8_t vec, uint16_t *off, uint16_t *seg);
 void bios_ivt_write(uint8_t vec, uint16_t off, uint16_t seg);
 
+/* What the BIOS itself reports: INT 12h, and INT 15h AH=C1h (0 when it is not supported) */
+uint16_t bios_int12_mem_kb(void);
+uint16_t bios_int15_ebda_seg(void);
+
 void bios_scratch_write16(uint16_t off, uint16_t val);
 void bios_scratch_write8(uint16_t off, uint8_t val);
 
 uint16_t bios_get_cs(void);
+uint16_t bios_get_int12_isr_off(void);
 uint16_t bios_get_int13_isr_off(void);
+uint16_t bios_get_int15_isr_off(void);
 uint16_t bios_get_state_seg(void);
 void bios_set_state_seg(uint16_t seg);
 
@@ -523,11 +585,25 @@ int pm8011_submit_sync(struct pm8011_bios_state *st,
 		       struct pm8011_bios_cqe *out_cqe,
 		       uint16_t timeout_ms);
 
+/*
+ * Turns on bus mastering and the decoders that the driver uses, unless the
+ * controller is faulted. A failure is not reported here: the next command to the
+ * controller times out instead.
+ */
+void pm8011_enable_pci_command(const struct pm8011_bios_state *st);
+
 void pm8011_delay_ms(uint16_t ms);
 uint8_t pm8011_rom_init(uint16_t bdf);
 uint8_t pm8011_init_controller(struct pm8011_bios_state *st, uint16_t bdf,
 			       uint32_t bar0, uint32_t ctmem,
 			       uint16_t bar4, uint8_t has_bar4);
+/*
+ * Resets a faulted controller, starts its queues again and finds the disks anew. On
+ * success st->faulted is 0, and a disk that is gone has lost PM8011_BIOS_DISK_PRESENT.
+ * On failure (false) the controller stays faulted, without bus mastering, and the
+ * disks keep their state, so a later call may try again. May take over 30 seconds.
+ */
+bool pm8011_recover_controller(struct pm8011_bios_state *st);
 void pm8011_rom_bcv(struct pm8011_bios_state *st);
 
 /* -------------------------------------------------------------------------
@@ -548,6 +624,11 @@ bool pm8011_parse_scsi_sense(const uint8_t *sense, uint16_t len,
 bool pm8011_mbr_is_bootable(const uint8_t sector[512]);
 
 bool pm8011_parse_ata_identify(const uint8_t id[512], struct pm8011_bios_disk *disk);
+/*
+ * 64-bit fingerprint of the serial number, model and size in IDENTIFY DEVICE data, or
+ * 0 for a blank serial number: such a disk cannot be told from another one.
+ */
+uint64_t pm8011_sata_identity(const uint8_t id[512]);
 bool pm8011_parse_scsi_inquiry(const uint8_t inq[36], struct pm8011_bios_disk *disk);
 bool pm8011_parse_scsi_rc10(const uint8_t buf[8], uint32_t *last_lba, uint32_t *block_len);
 bool pm8011_parse_scsi_rc16(const uint8_t buf[32], uint64_t *last_lba, uint32_t *block_len);
@@ -558,6 +639,12 @@ void pm8011_build_scsi_rw_cdb(uint8_t cdb[16], uint8_t *cdb_len,
 			      bool is_write, uint64_t lba, uint16_t count);
 
 uint8_t pm8011_scan_disks(struct pm8011_bios_state *st, bool did_reset);
+/*
+ * After a controller reset: waits for the disks, gives those of st->disks[] that are back
+ * their new handles and marks the others as not present. Returns false, with every
+ * disk still in its old state, when the controller does not tell which disks it has.
+ */
+bool pm8011_rematch_disks(struct pm8011_bios_state *st);
 uint8_t pm8011_disk_rw_bounce(struct pm8011_bios_state *st,
 			      const struct pm8011_bios_disk *disk,
 			      bool is_write, uint64_t lba, uint16_t count);

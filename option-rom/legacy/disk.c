@@ -45,6 +45,8 @@
 #define SCSI_PDT_DIRECT_ACCESS		0x00u
 #define SCSI_PDT_RBC			0x0eu
 
+#define ATA_IDENTIFY_SIZE		512u
+
 /* ATA status register error bits (ERR | DF) */
 #define ATA_STATUS_ERR_DF_MASK		0x21u
 
@@ -61,9 +63,12 @@
 #define EXP_SCAN_SETTLE_MS		3000u
 #define EXP_SCAN_EMPTY_WAIT_MS		8000u
 
-#define TUR_MAX_WAIT_MS			20000u
+/* As long as the stock firmware waits: enough for several disks with staggered spin-up */
+#define TUR_MAX_WAIT_MS			45000u
 #define TUR_POLL_MS			500u
-#define SAS_UA_BUSY_RETRIES		3u
+#define IO_RETRIES			3u
+#define IO_RETRY_BUSY_MS		50u
+#define IO_RETRY_UA_MS			10u
 
 /* Every timeout costs PM8011_BIOS_FW_CMD_TIMEOUT_MS, so a dead transport must not cost one per target */
 #define PROBE_MAX_CONSECUTIVE_TIMEOUTS	3u
@@ -72,9 +77,14 @@
 	((PM8011_BIOS_BOUNCE_SIZE - sizeof(struct pm8011_bios_target_list_hdr)) / \
 	 sizeof(struct pm8011_bios_target_entry))
 
+_Static_assert(TUR_MAX_WAIT_MS + TUR_POLL_MS <= UINT16_MAX, "the spin-up wait is counted in 16 bits");
 _Static_assert(TARGET_LIST_MAX_ENTRIES <= 255u, "target counts are 8-bit");
 _Static_assert(TARGET_LIST_MAX_ENTRIES >= PM8011_BIOS_MAX_PHYS,
 	       "PHY_INFO targets must fit in the candidate table");
+
+/* FNV-1a, 64 bits */
+#define FNV64_OFFSET_BASIS		0xcbf29ce484222325ULL
+#define FNV64_PRIME			0x00000100000001b3ULL
 
 /* target_snapshot.state */
 #define SAS_STATE_SKIP			0u
@@ -83,6 +93,7 @@ _Static_assert(TARGET_LIST_MAX_ENTRIES >= PM8011_BIOS_MAX_PHYS,
 #define SAS_STATE_WAIT_STARTED		3u
 
 struct target_snapshot {
+	uint64_t sas_addr;
 	uint16_t itct_handle;
 	uint8_t protocol;
 	uint8_t link_rate;
@@ -90,6 +101,27 @@ struct target_snapshot {
 	uint8_t expander_phy_id;
 	uint8_t flags;
 	uint8_t state;
+};
+
+_Static_assert(sizeof(struct target_snapshot) == 16, "the candidate table is on the stack");
+
+/* Where a target is and how to address it */
+struct target_ref {
+	uint16_t itct_handle;
+	uint8_t port_id;
+	uint8_t expander_phy_id;
+};
+
+_Static_assert(TARGET_LIST_MAX_ENTRIES * sizeof(struct target_ref) <= ATA_IDENTIFY_SIZE &&
+	       2u * ATA_IDENTIFY_SIZE <= PM8011_BIOS_BOUNCE_SIZE,
+	       "pm8011_rematch_disks() keeps every target behind the IDENTIFY DEVICE data");
+_Static_assert(PM8011_BIOS_MAX_DISKS <= 32u, "pm8011_rematch_disks() has one bit per disk");
+
+/* How the wait for the targets of the controller has ended */
+enum discovery {
+	DISCOVERY_FAILED,	/* PHY_INFO or TARGET_LIST failed */
+	DISCOVERY_UNSETTLED,	/* time ran out while a device could still appear */
+	DISCOVERY_SETTLED,
 };
 
 /* What the result of an SSP command means for the caller */
@@ -106,13 +138,13 @@ static uint16_t get_le16(const uint8_t *p)
 	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static uint32_t get_be32(const uint8_t *p)
+static PM8011_INIT uint32_t get_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-static uint64_t get_be64(const uint8_t *p)
+static PM8011_INIT uint64_t get_be64(const uint8_t *p)
 {
 	return ((uint64_t)get_be32(p) << 32) | (uint64_t)get_be32(p + 4);
 }
@@ -151,20 +183,70 @@ static char sanitize_ascii(uint8_t c)
  * signature too, but start with 00 (add [bx+si], al): the CPU would run through
  * zeros. FF is an erased sector. Boot code starts with a jump, CLI, XOR and so on.
  */
-bool pm8011_mbr_is_bootable(const uint8_t sector[512])
+PM8011_INIT bool pm8011_mbr_is_bootable(const uint8_t sector[512])
 {
 	return sector[510] == 0x55u && sector[511] == 0xaau &&
 	       sector[0] != 0x00u && sector[0] != 0xffu;
 }
 
-bool pm8011_parse_ata_identify(const uint8_t id[512], struct pm8011_bios_disk *disk)
+/* The capacity in IDENTIFY DEVICE data; *lba48 tells whether the 48-bit field holds it */
+static uint64_t ata_sector_count(const uint8_t id[512], bool *lba48)
+{
+	uint16_t w83 = get_le16(id + 83u * 2u);
+	uint64_t sectors = 0u;
+
+	/* LBA48 supported when word 83 valid (bits 15:14 == 01) & bit 10 set */
+	*lba48 = ((w83 & 0xc000u) == 0x4000u) && ((w83 & (1u << 10)) != 0u);
+	/* Words 100..103 or 60..61 are one little-endian number, the byte order of x86 */
+	if (*lba48)
+		rom_memcpy(&sectors, id + 100u * 2u, 8u);
+	else
+		rom_memcpy(&sectors, id + 60u * 2u, 4u);
+	return sectors;
+}
+
+static uint64_t fnv1a(uint64_t hash, uint8_t byte)
+{
+	return (hash ^ byte) * FNV64_PRIME;
+}
+
+uint64_t pm8011_sata_identity(const uint8_t id[512])
+{
+	uint64_t hash = FNV64_OFFSET_BASIS, sectors;
+	bool blank = true, lba48;
+	unsigned int i;
+
+	/* Words 10..19: serial number. Some disks and bridges fill it with NUL or '0' */
+	for (i = 10u * 2u; i < 20u * 2u; i++) {
+		char c = sanitize_ascii(id[i]);
+
+		if (c != ' ' && c != '0')
+			blank = false;
+		hash = fnv1a(hash, (uint8_t)c);
+	}
+	if (blank)
+		return 0u;
+
+	/* Words 27..46: model */
+	for (i = 27u * 2u; i < 47u * 2u; i++)
+		hash = fnv1a(hash, (uint8_t)sanitize_ascii(id[i]));
+
+	sectors = ata_sector_count(id, &lba48);
+	for (i = 0u; i < sizeof(sectors); i++) {
+		hash = fnv1a(hash, (uint8_t)(sectors & 0xffu));
+		sectors >>= 8;
+	}
+	return hash;
+}
+
+PM8011_INIT bool pm8011_parse_ata_identify(const uint8_t id[512],
+					   struct pm8011_bios_disk *disk)
 {
 	uint16_t w0 = get_le16(id + 0u * 2u);
 	uint16_t w49 = get_le16(id + 49u * 2u);
-	uint16_t w83 = get_le16(id + 83u * 2u);
 	uint16_t w106 = get_le16(id + 106u * 2u);
 	uint32_t sector_size = 512u;
-	uint64_t sectors = 0u;
+	uint64_t sectors;
 	bool lba48;
 	unsigned int i, len;
 
@@ -184,13 +266,7 @@ bool pm8011_parse_ata_identify(const uint8_t id[512], struct pm8011_bios_disk *d
 	if (sector_size != 512u && sector_size != 4096u)
 		return false;
 
-	/* LBA48 supported when word 83 valid (bits 15:14 == 01) & bit 10 set */
-	lba48 = ((w83 & 0xc000u) == 0x4000u) && ((w83 & (1u << 10)) != 0u);
-	/* Words 100..103 or 60..61 are one little-endian number, the byte order of x86 */
-	if (lba48)
-		rom_memcpy(&sectors, id + 100u * 2u, 8u);
-	else
-		rom_memcpy(&sectors, id + 60u * 2u, 4u);
+	sectors = ata_sector_count(id, &lba48);
 	if (sectors == 0u || (sectors >> 48) != 0u)
 		return false;
 
@@ -216,12 +292,13 @@ bool pm8011_parse_ata_identify(const uint8_t id[512], struct pm8011_bios_disk *d
  * Qualifier 0 means the device is connected to this LUN, so the whole byte
  * equals the type of a direct-access (SBC) or reduced block (RBC) device.
  */
-static bool inquiry_is_disk(const uint8_t inq[36])
+static PM8011_INIT bool inquiry_is_disk(const uint8_t inq[36])
 {
 	return inq[0] == SCSI_PDT_DIRECT_ACCESS || inq[0] == SCSI_PDT_RBC;
 }
 
-bool pm8011_parse_scsi_inquiry(const uint8_t inq[36], struct pm8011_bios_disk *disk)
+PM8011_INIT bool pm8011_parse_scsi_inquiry(const uint8_t inq[36],
+					   struct pm8011_bios_disk *disk)
 {
 	unsigned int i, vlen = 8u, plen = 16u, pos = 0;
 
@@ -246,16 +323,16 @@ bool pm8011_parse_scsi_inquiry(const uint8_t inq[36], struct pm8011_bios_disk *d
 	return true;
 }
 
-bool pm8011_parse_scsi_rc10(const uint8_t buf[8], uint32_t *last_lba,
-			    uint32_t *block_len)
+PM8011_INIT bool pm8011_parse_scsi_rc10(const uint8_t buf[8], uint32_t *last_lba,
+					uint32_t *block_len)
 {
 	*last_lba = get_be32(buf);
 	*block_len = get_be32(buf + 4);
 	return (*block_len == 512u || *block_len == 4096u);
 }
 
-bool pm8011_parse_scsi_rc16(const uint8_t buf[32], uint64_t *last_lba,
-			    uint32_t *block_len)
+PM8011_INIT bool pm8011_parse_scsi_rc16(const uint8_t buf[32], uint64_t *last_lba,
+					uint32_t *block_len)
 {
 	*last_lba = get_be64(buf);
 	*block_len = get_be32(buf + 8);
@@ -405,6 +482,16 @@ static int exec_target_list(struct pm8011_bios_state *st,
 	return sc;
 }
 
+/*
+ * The firmware had no room for the command, or a recovery of the link has ended it:
+ * the same command may succeed a little later. SC_LINK_DOWN is not one of these: the
+ * handle is stale, and a returned device gets another one.
+ */
+static bool sc_is_transient(int sc)
+{
+	return sc == (int)PM8011_BIOS_SC_BUSY || sc == (int)PM8011_BIOS_SC_ABORTED;
+}
+
 static PM8011_NOINLINE int exec_stp(struct pm8011_bios_state *st, uint16_t handle,
 				    const uint8_t fis[20], uint8_t stp_proto,
 				    uint16_t dir, uint32_t data_len, uint16_t timeout_ms)
@@ -412,6 +499,7 @@ static PM8011_NOINLINE int exec_stp(struct pm8011_bios_state *st, uint16_t handl
 	struct pm8011_bios_sqe sqe;
 	struct pm8011_bios_cqe cqe;
 	struct pm8011_bios_stp_cmd *stp = (struct pm8011_bios_stp_cmd *)sqe.cmd;
+	unsigned int attempt;
 	int sc;
 
 	rom_memzero(&sqe, sizeof(sqe));
@@ -427,7 +515,12 @@ static PM8011_NOINLINE int exec_stp(struct pm8011_bios_state *st, uint16_t handl
 	stp->protocol = stp_proto;
 	stp->aux_len = PM8011_BIOS_FIS_SIZE;
 
-	sc = pm8011_submit_sync(st, &sqe, &cqe, timeout_ms);
+	for (attempt = 0u;; attempt++) {
+		sc = pm8011_submit_sync(st, &sqe, &cqe, timeout_ms);
+		if (!sc_is_transient(sc) || attempt >= IO_RETRIES)
+			break;
+		pm8011_delay_ms(IO_RETRY_BUSY_MS);
+	}
 	if (sc == (int)PM8011_BIOS_SC_OK) {
 		if ((cqe.detail & ATA_STATUS_ERR_DF_MASK) != 0u)
 			return (int)PM8011_BIOS_SC_DEVICE_ERROR;
@@ -435,6 +528,19 @@ static PM8011_NOINLINE int exec_stp(struct pm8011_bios_state *st, uint16_t handl
 			return (int)PM8011_BIOS_SC_DMA_ERROR;
 	}
 	return sc;
+}
+
+/* Reads the 512 bytes of IDENTIFY DEVICE data into st->bounce */
+static PM8011_NOINLINE int exec_identify(struct pm8011_bios_state *st, uint16_t handle)
+{
+	uint8_t fis[PM8011_BIOS_FIS_SIZE];
+
+	rom_memzero(fis, sizeof(fis));
+	fis[0] = PM8011_BIOS_FIS_REG_H2D;
+	fis[1] = 0x80u;		/* Command bit */
+	fis[2] = ATA_CMD_IDENTIFY_DEVICE;
+	return exec_stp(st, handle, fis, PM8011_BIOS_STP_PIO, PM8011_BIOS_SQE_DIR_FROM_DEV,
+			ATA_IDENTIFY_SIZE, PROBE_TIMEOUT_MS);
 }
 
 static PM8011_NOINLINE int exec_ssp(struct pm8011_bios_state *st, uint16_t handle,
@@ -499,7 +605,7 @@ static enum ssp_outcome classify_ssp(int sc, uint8_t scsi_status,
 {
 	if (sc == (int)PM8011_BIOS_SC_OK)
 		return SSP_GOOD;
-	if (sc == (int)PM8011_BIOS_SC_BUSY)
+	if (sc_is_transient(sc))
 		return SSP_BUSY;
 	if (sc != (int)PM8011_BIOS_SC_DEVICE_ERROR)
 		return SSP_FAILED;
@@ -513,6 +619,15 @@ static enum ssp_outcome classify_ssp(int sc, uint8_t scsi_status,
 	if (sense->key == SCSI_SENSE_NOT_READY)
 		return SSP_NOT_READY;
 	return SSP_FAILED;
+}
+
+/* Of the NOT READY answers only 02/04/01 (becoming ready) goes away without a command */
+static bool ssp_is_worth_retrying(enum ssp_outcome outcome,
+				  const struct pm8011_scsi_sense *sense)
+{
+	return outcome == SSP_UNIT_ATTENTION || outcome == SSP_BUSY ||
+	       (outcome == SSP_NOT_READY && sense->asc == SCSI_ASC_NOT_READY &&
+		sense->ascq == SCSI_ASCQ_BECOMING_READY);
 }
 
 /* out_outcome, when not NULL, receives the outcome of the last attempt */
@@ -534,16 +649,16 @@ static int exec_ssp_retry(struct pm8011_bios_state *st, uint16_t handle,
 		outcome = classify_ssp(sc, scsi_status, &sense);
 		if (out_outcome)
 			*out_outcome = outcome;
-		if ((outcome != SSP_UNIT_ATTENTION && outcome != SSP_BUSY) ||
-		    attempt >= SAS_UA_BUSY_RETRIES)
+		if (!ssp_is_worth_retrying(outcome, &sense) || attempt >= IO_RETRIES)
 			return sc;
-		pm8011_delay_ms(outcome == SSP_BUSY ? 50u : 10u);
+		pm8011_delay_ms(outcome == SSP_UNIT_ATTENTION ? IO_RETRY_UA_MS
+							      : IO_RETRY_BUSY_MS);
 	}
 }
 
 /* Reads the standard INQUIRY data into st->bounce, zeroed first for short transfers */
-static int exec_inquiry(struct pm8011_bios_state *st, uint16_t handle,
-			enum ssp_outcome *out_outcome)
+static PM8011_INIT int exec_inquiry(struct pm8011_bios_state *st, uint16_t handle,
+				    enum ssp_outcome *out_outcome)
 {
 	uint8_t cdb[16];
 
@@ -567,15 +682,15 @@ static bool probe_must_stop(const struct pm8011_bios_state *st, uint8_t timeouts
 }
 
 /* Lets the next phase try the targets that a stopped one kept, up to the first timeout */
-static void rearm_probe(uint8_t *timeouts)
+static PM8011_INIT void rearm_probe(uint8_t *timeouts)
 {
 	if (*timeouts >= PROBE_MAX_CONSECUTIVE_TIMEOUTS)
 		*timeouts = PROBE_MAX_CONSECUTIVE_TIMEOUTS - 1u;
 }
 
-static void fill_disk_target_meta(struct pm8011_bios_disk *disk,
-				  const struct target_snapshot *tgt,
-				  uint8_t protocol)
+static PM8011_INIT void fill_disk_target_meta(struct pm8011_bios_disk *disk,
+					      const struct target_snapshot *tgt,
+					      uint8_t protocol)
 {
 	disk->itct_handle = tgt->itct_handle;
 	disk->port_id = tgt->port_id;
@@ -588,20 +703,12 @@ static void fill_disk_target_meta(struct pm8011_bios_disk *disk,
 }
 
 /* Returns PM8011_BIOS_SC_OK for a usable disk, PM8011_BIOS_SC_INVALID for an unusable answer */
-static PM8011_NOINLINE int probe_sata_disk(struct pm8011_bios_state *st,
-					   const struct target_snapshot *tgt,
-					   struct pm8011_bios_disk *disk)
+static PM8011_INIT PM8011_NOINLINE int probe_sata_disk(struct pm8011_bios_state *st,
+						       const struct target_snapshot *tgt,
+						       struct pm8011_bios_disk *disk)
 {
-	uint8_t fis[20];
-	int sc;
+	int sc = exec_identify(st, tgt->itct_handle);
 
-	rom_memzero(fis, sizeof(fis));
-	fis[0] = PM8011_BIOS_FIS_REG_H2D;
-	fis[1] = 0x80u;
-	fis[2] = ATA_CMD_IDENTIFY_DEVICE;
-
-	sc = exec_stp(st, tgt->itct_handle, fis, PM8011_BIOS_STP_PIO,
-		      PM8011_BIOS_SQE_DIR_FROM_DEV, 512u, PROBE_TIMEOUT_MS);
 	if (sc != (int)PM8011_BIOS_SC_OK) {
 		st->diag_last_err = (uint8_t)sc;
 		return sc;
@@ -610,13 +717,14 @@ static PM8011_NOINLINE int probe_sata_disk(struct pm8011_bios_state *st,
 	if (!pm8011_parse_ata_identify(st->bounce, disk))
 		return (int)PM8011_BIOS_SC_INVALID;
 
+	disk->identity = pm8011_sata_identity(st->bounce);
 	fill_disk_target_meta(disk, tgt, PM8011_BIOS_PROTO_SATA);
 	return sc;
 }
 
 /* out_sc receives the status of the last command sent, TUR or START STOP UNIT */
-static uint8_t step_sas_tur(struct pm8011_bios_state *st, uint16_t handle,
-			    uint8_t cur_state, int *out_sc)
+static PM8011_INIT uint8_t step_sas_tur(struct pm8011_bios_state *st, uint16_t handle,
+					uint8_t cur_state, int *out_sc)
 {
 	uint8_t cdb[16];
 	uint8_t scsi_status = 0u;
@@ -666,7 +774,7 @@ static uint8_t step_sas_tur(struct pm8011_bios_state *st, uint16_t handle,
 	return SAS_STATE_SKIP;
 }
 
-static bool sas_state_is_waiting(uint8_t state)
+static PM8011_INIT bool sas_state_is_waiting(uint8_t state)
 {
 	return state == SAS_STATE_WAIT || state == SAS_STATE_WAIT_STARTED;
 }
@@ -674,13 +782,12 @@ static bool sas_state_is_waiting(uint8_t state)
 /*
  * Bring every waiting target to READY or SKIP. The first round sends one TUR to
  * each of them, with IMMED=1 START STOP UNIT where the disk asks for it, so all
- * disks spin up at once; later rounds poll the rest under one shared 20 s budget.
+ * disks spin up at once; later rounds poll the rest under one shared 45 s budget.
  * Too many timeouts in a row end it early: READY targets stay READY.
  */
-static PM8011_NOINLINE void spin_up_sas_targets_parallel(struct pm8011_bios_state *st,
-							 struct target_snapshot *targets,
-							 uint8_t target_count,
-							 uint8_t *consecutive_timeouts)
+static PM8011_INIT PM8011_NOINLINE void
+spin_up_sas_targets_parallel(struct pm8011_bios_state *st, struct target_snapshot *targets,
+			     uint8_t target_count, uint8_t *consecutive_timeouts)
 {
 	uint16_t waited_ms = 0u;
 
@@ -716,8 +823,8 @@ static PM8011_NOINLINE void spin_up_sas_targets_parallel(struct pm8011_bios_stat
  * INQUIRY works on a stopped disk, so it tells disks from enclosures before any
  * TUR or START STOP UNIT. A target that is not ready to answer stays a candidate.
  */
-static uint8_t inquire_sas_target(struct pm8011_bios_state *st, uint16_t handle,
-				  uint8_t *consecutive_timeouts)
+static PM8011_INIT uint8_t inquire_sas_target(struct pm8011_bios_state *st, uint16_t handle,
+					      uint8_t *consecutive_timeouts)
 {
 	enum ssp_outcome outcome;
 	int sc = exec_inquiry(st, handle, &outcome);
@@ -737,10 +844,9 @@ static uint8_t inquire_sas_target(struct pm8011_bios_state *st, uint16_t handle,
  * and return their number, so enclosures take no disk slots. SATA targets get no
  * command here and leave *consecutive_timeouts alone.
  */
-static PM8011_NOINLINE uint8_t select_disk_targets(struct pm8011_bios_state *st,
-						   struct target_snapshot *targets,
-						   uint8_t target_count,
-						   uint8_t *consecutive_timeouts)
+static PM8011_INIT PM8011_NOINLINE uint8_t
+select_disk_targets(struct pm8011_bios_state *st, struct target_snapshot *targets,
+		    uint8_t target_count, uint8_t *consecutive_timeouts)
 {
 	uint8_t i, kept = 0u;
 
@@ -766,9 +872,9 @@ static PM8011_NOINLINE uint8_t select_disk_targets(struct pm8011_bios_state *st,
 }
 
 /* Returns the same codes as probe_sata_disk() */
-static PM8011_NOINLINE int probe_sas_disk(struct pm8011_bios_state *st,
-					  const struct target_snapshot *tgt,
-					  struct pm8011_bios_disk *disk)
+static PM8011_INIT PM8011_NOINLINE int probe_sas_disk(struct pm8011_bios_state *st,
+						      const struct target_snapshot *tgt,
+						      struct pm8011_bios_disk *disk)
 {
 	uint8_t cdb[16];
 	uint32_t last_lba32 = 0, blk_len = 0;
@@ -820,8 +926,21 @@ static PM8011_NOINLINE int probe_sas_disk(struct pm8011_bios_state *st,
 
 	disk->sector_size = blk_len;
 	disk->flags |= PM8011_BIOS_DISK_LBA48;
+	disk->identity = tgt->sas_addr;
 	fill_disk_target_meta(disk, tgt, PM8011_BIOS_PROTO_SAS_SSP);
 	return sc;
+}
+
+/*
+ * A device may still appear on this PHY: the link is up without a handle, or the
+ * receiver is being adapted, which also happens while the link is not up yet. An
+ * empty PHY has no signal to adapt to, so an empty HBA does not wait for it.
+ */
+static bool phy_is_transitional(const struct pm8011_bios_phy_entry *entry)
+{
+	return (entry->flags & PM8011_BIOS_PHY_DFE_ACTIVE) != 0u ||
+	       (entry->link_state == PM8011_BIOS_LINK_UP &&
+		entry->itct_handle == PM8011_BIOS_NO_HANDLE);
 }
 
 static unsigned int inspect_phy_info(const struct pm8011_bios_state *st,
@@ -833,11 +952,10 @@ static unsigned int inspect_phy_info(const struct pm8011_bios_state *st,
 	uint8_t phys_up = 0u;
 
 	for (i = 0u; i < PM8011_BIOS_MAX_PHYS; i++) {
-		if (entries[i].link_state == PM8011_BIOS_LINK_UP) {
+		if (entries[i].link_state == PM8011_BIOS_LINK_UP)
 			phys_up++;
-			if (entries[i].itct_handle == PM8011_BIOS_NO_HANDLE)
-				trans++;
-		}
+		if (phy_is_transitional(&entries[i]))
+			trans++;
 	}
 	*out_phys_up = phys_up;
 	return trans;
@@ -851,9 +969,8 @@ static bool is_disk_target(uint16_t handle, uint8_t protocol)
 		protocol == PM8011_BIOS_PROTO_SAS_SSP);
 }
 
-static PM8011_NOINLINE uint8_t
-discover_targets_phy_info(struct pm8011_bios_state *st,
-			  struct target_snapshot targets[TARGET_LIST_MAX_ENTRIES])
+/* Waits for the disks on the PHYs and leaves the last PHY_INFO answer in st->bounce */
+static PM8011_NOINLINE enum discovery wait_phy_info(struct pm8011_bios_state *st)
 {
 	const struct pm8011_bios_phy_entry *entries =
 		(const struct pm8011_bios_phy_entry *)st->bounce;
@@ -861,7 +978,6 @@ discover_targets_phy_info(struct pm8011_bios_state *st,
 	uint16_t elapsed_ms = 0u, last_discovery_ms = 0u;
 	uint8_t prev_ready_mask = 0u;
 	bool had_ready = false;
-	uint8_t target_count = 0u;
 
 	for (;;) {
 		uint8_t ready_mask = 0u, phys_up = 0u, exp_count = 0u;
@@ -870,23 +986,23 @@ discover_targets_phy_info(struct pm8011_bios_state *st,
 		sc = exec_phy_info(st);
 		if (sc != (int)PM8011_BIOS_SC_OK) {
 			st->diag_last_err = (uint8_t)sc;
-			return 0u;
+			return DISCOVERY_FAILED;
 		}
 
 		ready_count = 0u;
 		trans_count = 0u;
 		for (i = 0u; i < PM8011_BIOS_MAX_PHYS; i++) {
-			if (entries[i].link_state == PM8011_BIOS_LINK_UP) {
-				phys_up++;
-				if (entries[i].protocol == PM8011_BIOS_PROTO_SAS_EXPANDER)
-					exp_count++;
-				if (entries[i].itct_handle != PM8011_BIOS_NO_HANDLE &&
-				    entries[i].itct_handle >= PM8011_BIOS_MAX_PHYS) {
-					ready_count++;
-					ready_mask |= (uint8_t)(1u << i);
-				} else if (entries[i].itct_handle == PM8011_BIOS_NO_HANDLE) {
-					trans_count++;
-				}
+			if (phy_is_transitional(&entries[i]))
+				trans_count++;
+			if (entries[i].link_state != PM8011_BIOS_LINK_UP)
+				continue;
+			phys_up++;
+			if (entries[i].protocol == PM8011_BIOS_PROTO_SAS_EXPANDER)
+				exp_count++;
+			if (entries[i].itct_handle != PM8011_BIOS_NO_HANDLE &&
+			    entries[i].itct_handle >= PM8011_BIOS_MAX_PHYS) {
+				ready_count++;
+				ready_mask |= (uint8_t)(1u << i);
 			}
 		}
 		st->diag_phys_up = phys_up;
@@ -918,44 +1034,36 @@ discover_targets_phy_info(struct pm8011_bios_state *st,
 		elapsed_ms = (uint16_t)(elapsed_ms + PHY_SCAN_POLL_MS);
 	}
 
-	for (i = 0u; i < PM8011_BIOS_MAX_PHYS; i++) {
-		if (entries[i].link_state != PM8011_BIOS_LINK_UP ||
-		    !is_disk_target(entries[i].itct_handle, entries[i].protocol))
-			continue;
-
-		targets[target_count].itct_handle = entries[i].itct_handle;
-		targets[target_count].protocol = entries[i].protocol;
-		targets[target_count].link_rate = entries[i].link_rate;
-		targets[target_count].port_id = 0u;
-		targets[target_count].expander_phy_id = entries[i].phy_id;
-		targets[target_count].flags = 0u;
-		targets[target_count].state = SAS_STATE_SKIP;
-		target_count++;
-	}
-
-	return target_count;
+	return trans_count == 0u ? DISCOVERY_SETTLED : DISCOVERY_UNSETTLED;
 }
 
-static PM8011_NOINLINE uint8_t
-discover_targets_expander(struct pm8011_bios_state *st,
-			  struct target_snapshot targets[TARGET_LIST_MAX_ENTRIES])
+/* The bounce buffer is 64-byte aligned, so the entries behind the header are aligned too */
+static const struct pm8011_bios_target_entry *
+target_list_entries(const struct pm8011_bios_state *st)
 {
-	/* The bounce buffer is 64-byte aligned, so the entries behind the header are aligned too */
-	const struct pm8011_bios_target_entry *entries =
-		(const struct pm8011_bios_target_entry *)(st->bounce + sizeof(struct pm8011_bios_target_list_hdr));
+	return (const struct pm8011_bios_target_entry *)
+		(st->bounce + sizeof(struct pm8011_bios_target_list_hdr));
+}
+
+/*
+ * The same for controllers with expanders: leaves the last TARGET_LIST answer in
+ * st->bounce and the number of its entries, at most TARGET_LIST_MAX_ENTRIES, in *count.
+ */
+static PM8011_NOINLINE enum discovery wait_target_list(struct pm8011_bios_state *st,
+						       uint16_t *count)
+{
+	const struct pm8011_bios_target_entry *entries = target_list_entries(st);
 	struct pm8011_bios_target_list_hdr hdr;
 	uint16_t elapsed_ms = 0u, last_change_ms = 0u;
 	uint32_t prev_gen = 0u;
 	uint16_t prev_disks = 0u, prev_exps = 0u;
-	bool seen_any = false;
-	uint8_t target_count = 0u;
+	bool seen_any = false, busy;
 	uint16_t i;
 
 	for (;;) {
 		unsigned int trans_count = 0u;
 		uint16_t disk_targets = 0u, exp_count = 0u;
 		uint8_t phys_up = 0u;
-		bool in_progress;
 		int sc;
 
 		sc = exec_phy_info(st);
@@ -965,16 +1073,17 @@ discover_targets_expander(struct pm8011_bios_state *st,
 		} else {
 			st->diag_last_err = (uint8_t)sc;
 			if (st->faulted != 0u)
-				return 0u;
+				return DISCOVERY_FAILED;
 		}
 
 		sc = exec_target_list(st, &hdr);
 		if (sc != (int)PM8011_BIOS_SC_OK) {
 			st->diag_last_err = (uint8_t)sc;
-			return 0u;
+			return DISCOVERY_FAILED;
 		}
 
-		in_progress = (hdr.flags & PM8011_BIOS_TL_DISCOVERY_IN_PROGRESS) != 0u;
+		busy = trans_count != 0u ||
+		       (hdr.flags & PM8011_BIOS_TL_DISCOVERY_IN_PROGRESS) != 0u;
 		for (i = 0u; i < hdr.count; i++) {
 			if (entries[i].protocol == PM8011_BIOS_PROTO_SAS_EXPANDER)
 				exp_count++;
@@ -992,7 +1101,7 @@ discover_targets_expander(struct pm8011_bios_state *st,
 			seen_any = true;
 		}
 
-		if (!in_progress && trans_count == 0u) {
+		if (!busy) {
 			if (disk_targets > 0u) {
 				if ((uint16_t)(elapsed_ms - last_change_ms) >=
 				    EXP_SCAN_SETTLE_MS)
@@ -1016,22 +1125,67 @@ discover_targets_expander(struct pm8011_bios_state *st,
 		st->diag_hidden_targets = (uint16_t)(hdr.total_targets - hdr.count);
 
 	/* exec_target_list() bounds hdr.count by TARGET_LIST_MAX_ENTRIES */
-	for (i = 0u; i < hdr.count; i++) {
-		const struct pm8011_bios_target_entry *ent = &entries[i];
+	*count = hdr.count;
+	return busy ? DISCOVERY_UNSETTLED : DISCOVERY_SETTLED;
+}
 
-		if (!is_disk_target(ent->itct_handle, ent->protocol))
-			continue;
+/* Waits for the disks to appear; read_target() then reads *count entries of the answer */
+static enum discovery wait_for_targets(struct pm8011_bios_state *st, uint16_t *count)
+{
+	if ((st->capabilities & PM8011_BIOS_CAP_EXPANDER) != 0u)
+		return wait_target_list(st, count);
+	*count = PM8011_BIOS_MAX_PHYS;
+	return wait_phy_info(st);
+}
 
-		targets[target_count].itct_handle = ent->itct_handle;
-		targets[target_count].protocol = ent->protocol;
-		targets[target_count].link_rate = ent->link_rate;
-		targets[target_count].port_id = ent->port_id;
-		targets[target_count].expander_phy_id = ent->expander_phy_id;
-		targets[target_count].flags = ent->flags;
-		targets[target_count].state = SAS_STATE_SKIP;
-		target_count++;
+/*
+ * Copies one entry of the answer that wait_for_targets() has left in st->bounce.
+ * Returns false when it is not a disk; *t is undefined then.
+ */
+static PM8011_NOINLINE bool read_target(const struct pm8011_bios_state *st, uint16_t index,
+					struct target_snapshot *t)
+{
+	t->state = SAS_STATE_SKIP;
+	if ((st->capabilities & PM8011_BIOS_CAP_EXPANDER) != 0u) {
+		const struct pm8011_bios_target_entry *ent = target_list_entries(st) + index;
+
+		t->sas_addr = ent->sas_addr;
+		t->itct_handle = ent->itct_handle;
+		t->protocol = ent->protocol;
+		t->link_rate = ent->link_rate;
+		t->port_id = ent->port_id;
+		t->expander_phy_id = ent->expander_phy_id;
+		t->flags = ent->flags;
+	} else {
+		const struct pm8011_bios_phy_entry *ent =
+			(const struct pm8011_bios_phy_entry *)st->bounce + index;
+
+		if (ent->link_state != PM8011_BIOS_LINK_UP)
+			return false;
+		t->sas_addr = ent->attached_sas_addr;
+		t->itct_handle = ent->itct_handle;
+		t->protocol = ent->protocol;
+		t->link_rate = ent->link_rate;
+		t->port_id = 0u;
+		t->expander_phy_id = ent->phy_id;
+		t->flags = 0u;
 	}
+	return is_disk_target(t->itct_handle, t->protocol);
+}
 
+/* Returns the number of disks and enclosures stored in targets[] */
+static PM8011_INIT uint8_t discover_targets(struct pm8011_bios_state *st,
+					    struct target_snapshot targets[TARGET_LIST_MAX_ENTRIES])
+{
+	uint16_t count = 0u, i;
+	uint8_t target_count = 0u;
+
+	if (wait_for_targets(st, &count) == DISCOVERY_FAILED)
+		return 0u;
+	for (i = 0u; i < count; i++) {
+		if (read_target(st, i, &targets[target_count]))
+			target_count++;
+	}
 	return target_count;
 }
 
@@ -1041,7 +1195,7 @@ discover_targets_expander(struct pm8011_bios_state *st,
  * keep their order. A disk whose LBA 0 cannot be read stays in the list, unmarked;
  * a faulted controller or too many timeouts in a row end the reading early.
  */
-static PM8011_NOINLINE void move_bootable_first(struct pm8011_bios_state *st, uint8_t count)
+static PM8011_INIT PM8011_NOINLINE void move_bootable_first(struct pm8011_bios_state *st, uint8_t count)
 {
 	uint8_t i, j, bootable = 0u, timeouts = 0u;
 
@@ -1061,20 +1215,19 @@ static PM8011_NOINLINE void move_bootable_first(struct pm8011_bios_state *st, ui
 	}
 }
 
-uint8_t pm8011_scan_disks(struct pm8011_bios_state *st, bool did_reset)
+PM8011_INIT PM8011_NOINLINE uint8_t pm8011_scan_disks(struct pm8011_bios_state *st, bool did_reset)
 {
-	/* ~1 KiB of the 5 KiB private stack; no INT 10h output runs below this frame */
+	/*
+	 * ~2 KiB of the 5 KiB private stack; no INT 10h output runs below this frame.
+	 * Inlined by LTO it would stay on the stack while the caller prints the banner.
+	 */
 	struct target_snapshot targets[TARGET_LIST_MAX_ENTRIES];
 	uint8_t target_count, i, found = 0u;
 	uint8_t consecutive_timeouts = 0u;
 
 	(void)did_reset;
 
-	if ((st->capabilities & PM8011_BIOS_CAP_EXPANDER) != 0u)
-		target_count = discover_targets_expander(st, targets);
-	else
-		target_count = discover_targets_phy_info(st, targets);
-
+	target_count = discover_targets(st, targets);
 	st->diag_raw_targets = target_count;
 
 	target_count = select_disk_targets(st, targets, target_count, &consecutive_timeouts);
@@ -1103,6 +1256,118 @@ uint8_t pm8011_scan_disks(struct pm8011_bios_state *st, bool did_reset)
 
 	move_bootable_first(st, found);
 	return found;
+}
+
+/* -------------------------------------------------------------------------
+ * Disks after a controller reset (runtime code)
+ * ------------------------------------------------------------------------- */
+
+static bool is_same_place(const struct pm8011_bios_disk *disk, const struct target_ref *ref)
+{
+	return disk->port_id == ref->port_id && disk->expander_phy_id == ref->expander_phy_id;
+}
+
+/* Whether a SATA disk that can be recognized was at this place: others need no IDENTIFY DEVICE */
+static bool is_known_sata_place(const struct pm8011_bios_state *st, const struct target_ref *ref)
+{
+	uint8_t i;
+
+	for (i = 0u; i < st->num_drives; i++) {
+		const struct pm8011_bios_disk *disk = &st->disks[i];
+
+		if (disk->protocol == PM8011_BIOS_PROTO_SATA && disk->identity != 0u &&
+		    is_same_place(disk, ref))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Gives the handle of a target to every disk that it certainly is, and returns them as
+ * a bit mask. A wrong match would send writes to a foreign disk, so a SATA disk must
+ * also be at its old place, and a disk without an identity never matches.
+ */
+static PM8011_NOINLINE uint32_t match_disks(struct pm8011_bios_state *st,
+					    const struct target_ref *ref, uint8_t protocol,
+					    uint64_t identity)
+{
+	uint32_t matched = 0u;
+	uint8_t i;
+
+	if (identity == 0u)
+		return 0u;
+	for (i = 0u; i < st->num_drives; i++) {
+		struct pm8011_bios_disk *disk = &st->disks[i];
+
+		if (disk->protocol != protocol || disk->identity != identity ||
+		    (protocol == PM8011_BIOS_PROTO_SATA && !is_same_place(disk, ref)))
+			continue;
+		disk->itct_handle = ref->itct_handle;
+		matched |= 1u << i;
+	}
+	return matched;
+}
+
+PM8011_NOINLINE bool pm8011_rematch_disks(struct pm8011_bios_state *st)
+{
+	/*
+	 * IDENTIFY DEVICE data overwrites the first 512 bytes of the target list, so the SATA
+	 * targets are packed at the start of the bounce buffer, which never overtakes the
+	 * entry being read, and then moved behind these 512 bytes.
+	 */
+	struct target_ref *packed = (struct target_ref *)st->bounce;
+	const struct target_ref *sata =
+		(const struct target_ref *)(st->bounce + ATA_IDENTIFY_SIZE);
+	uint8_t sata_count = 0u, timeouts = 0u;
+	uint16_t count = 0u, i;
+	uint32_t found = 0u;
+	enum discovery discovery = wait_for_targets(st, &count);
+
+	if (discovery == DISCOVERY_FAILED)
+		return false;
+
+	for (i = 0u; i < count; i++) {
+		struct target_snapshot t;
+		struct target_ref ref;
+
+		if (!read_target(st, i, &t))
+			continue;
+		ref.itct_handle = t.itct_handle;
+		ref.port_id = t.port_id;
+		ref.expander_phy_id = t.expander_phy_id;
+		if (t.protocol == PM8011_BIOS_PROTO_SAS_SSP)
+			found |= match_disks(st, &ref, t.protocol, t.sas_addr);
+		else if (is_known_sata_place(st, &ref))
+			packed[sata_count++] = ref;
+	}
+	rom_memcpy(st->bounce + ATA_IDENTIFY_SIZE, packed, sata_count * sizeof(*packed));
+
+	for (i = 0u; i < sata_count && !probe_must_stop(st, timeouts); i++) {
+		int sc = exec_identify(st, sata[i].itct_handle);
+
+		record_probe_sc(&timeouts, sc);
+		if (sc == (int)PM8011_BIOS_SC_OK)
+			found |= match_disks(st, &sata[i], PM8011_BIOS_PROTO_SATA,
+					     pm8011_sata_identity(st->bounce));
+	}
+	if (probe_must_stop(st, timeouts))
+		return false;
+
+	/* A disk may still appear while the links are not settled: it is not lost yet */
+	for (i = 0u; i < st->num_drives && discovery == DISCOVERY_UNSETTLED; i++) {
+		if ((found & (1u << i)) == 0u && st->disks[i].identity != 0u &&
+		    (st->disks[i].flags & PM8011_BIOS_DISK_PRESENT) != 0u)
+			return false;
+	}
+
+	/* The drive numbers stay as they are: a lost disk only stops answering */
+	for (i = 0u; i < st->num_drives; i++) {
+		if ((found & (1u << i)) != 0u)
+			st->disks[i].flags |= PM8011_BIOS_DISK_PRESENT;
+		else
+			st->disks[i].flags &= (uint8_t)~PM8011_BIOS_DISK_PRESENT;
+	}
+	return true;
 }
 
 /* -------------------------------------------------------------------------

@@ -289,29 +289,42 @@ impl<B: ControllerBus> Pm8011Controller<B> {
         bus.write_reg32(OUTBOUND_INTR_MASK, INTR_MASK)?;
 
         if probed.state != FwState::Ready {
-            ring_doorbell_and_wait(&mut bus, DB_SOFT_RESET, DOORBELL_TIMEOUT_MS)?;
-            let post_reset = bus.read_reg32(SCRATCHPAD)?;
-            if FwState::from_raw(post_reset) != Some(FwState::Ready) {
-                return Err(ControllerError::ResetFailed(post_reset));
-            }
-            let mut raw_cfg = [0u8; CfgTable::SIZE];
-            bus.read_cfg_bytes(probed.ctmem_offset, &mut raw_cfg)?;
-            probed.cfg = CfgTable::from_bytes(&raw_cfg);
+            probed.cfg = reset_to_ready(&mut bus, probed.ctmem_offset)?;
         }
 
-        if probed.cfg.max_queues < 1
-            || probed.cfg.max_queue_depth < QUEUE_DEPTH
-            || probed.cfg.max_transfer_bytes < MIN_MAX_TRANSFER
+        let depth = QueueDepth::new(QUEUE_DEPTH).ok_or(ControllerError::UnsupportedLimits)?;
+        let mut ctrl = Self {
+            bus,
+            ctmem_offset: probed.ctmem_offset,
+            cfg: probed.cfg,
+            sq_ring: RingState::new(depth),
+            cq_cursor: CqCursor::new(depth),
+            next_tag: 1,
+            faulted: true,
+        };
+        ctrl.start_rings()?;
+        Ok(ctrl)
+    }
+
+    /// Checks the limits of the firmware and the DMA buffer, clears both rings, and commits the single polled queue
+    /// pair. The controller accepts commands only after a success.
+    ///
+    /// The firmware must be in [`FwState::Ready`], which also means that it does not touch the DMA buffer.
+    fn start_rings(&mut self) -> Result<(), ControllerError> {
+        self.faulted = true;
+        if self.cfg.max_queues < 1
+            || self.cfg.max_queue_depth < QUEUE_DEPTH
+            || self.cfg.max_transfer_bytes < MIN_MAX_TRANSFER
         {
             return Err(ControllerError::UnsupportedLimits);
         }
 
-        let dma_base = bus.dma_base_phys();
-        let caps = Capabilities::from_raw(probed.cfg.capabilities);
+        let dma_base = self.bus.dma_base_phys();
+        let caps = self.capabilities();
         let dma_end = dma_base.checked_add(DMA_REGION_SIZE as u64).ok_or(ControllerError::InvalidDmaBuffer)?;
         if dma_base == 0
             || !dma_base.is_multiple_of(u64::from(HOST_PAGE_SIZE))
-            || bus.dma_slice().len() < DMA_REGION_SIZE
+            || self.bus.dma_slice().len() < DMA_REGION_SIZE
         {
             return Err(ControllerError::InvalidDmaBuffer);
         }
@@ -320,8 +333,12 @@ impl<B: ControllerBus> Pm8011Controller<B> {
             return Err(ControllerError::DmaOutOfRange);
         }
 
-        // Zero rings, queue descriptor, SGL, and aux buffer before committing configuration.
-        bus.dma_slice_mut()[..BOUNCE_OFFSET].fill(0);
+        // Zero rings, queue descriptor, SGL, and aux buffer before committing configuration. A completion left from
+        // before a reset could otherwise carry the phase that the new cursor expects.
+        self.bus.dma_slice_mut()[..BOUNCE_OFFSET].fill(0);
+        let depth = QueueDepth::new(QUEUE_DEPTH).ok_or(ControllerError::UnsupportedLimits)?;
+        self.sq_ring = RingState::new(depth);
+        self.cq_cursor = CqCursor::new(depth);
 
         let qdesc = QueueDesc {
             sq_dma_addr: dma_base + SQ_OFFSET as u64,
@@ -331,11 +348,12 @@ impl<B: ControllerBus> Pm8011Controller<B> {
             flags: QueueDesc::ENABLE,
             reserved: 0,
         };
-        bus.dma_slice_mut()[QUEUE_DESC_OFFSET..QUEUE_DESC_OFFSET + QueueDesc::SIZE].copy_from_slice(&qdesc.to_bytes());
+        self.bus.dma_slice_mut()[QUEUE_DESC_OFFSET..QUEUE_DESC_OFFSET + QueueDesc::SIZE]
+            .copy_from_slice(&qdesc.to_bytes());
 
         let host_cfg = CfgTable {
             host_proto_major: PROTO_MAJOR,
-            host_proto_minor: probed.cfg.proto_minor.min(PROTO_MINOR),
+            host_proto_minor: self.cfg.proto_minor.min(PROTO_MINOR),
             host_features: Notification::FEAT_POLLING,
             num_queues: 1,
             queue_depth: QUEUE_DEPTH,
@@ -345,27 +363,47 @@ impl<B: ControllerBus> Pm8011Controller<B> {
             ..CfgTable::zeroed()
         };
         let host_bytes = host_cfg.to_bytes();
-        bus.write_cfg_bytes(probed.ctmem_offset + CFG_HOST_OFFSET as u32, &host_bytes[CFG_HOST_OFFSET..])?;
-
-        let depth = QueueDepth::new(QUEUE_DEPTH).ok_or(ControllerError::UnsupportedLimits)?;
+        self.bus.write_cfg_bytes(self.ctmem_offset + CFG_HOST_OFFSET as u32, &host_bytes[CFG_HOST_OFFSET..])?;
 
         fence(Ordering::SeqCst);
-        if let Err(err) = commit_config(&mut bus, probed.ctmem_offset) {
-            // The firmware may already use the rings, or may take the commit late, and the caller frees them next. The
-            // commit failure is the error to report, so a failed reset is not.
-            let _ = ring_doorbell_and_wait(&mut bus, DB_SOFT_RESET, DOORBELL_TIMEOUT_MS);
+        if let Err(err) = commit_config(&mut self.bus, self.ctmem_offset) {
+            // The firmware may already use the rings, or may take the commit late, and the caller may free them next.
+            // The commit failure is the error to report, so a failed reset is not.
+            let _ = ring_doorbell_and_wait(&mut self.bus, DB_SOFT_RESET, DOORBELL_TIMEOUT_MS);
             return Err(err);
         }
+        self.faulted = false;
+        Ok(())
+    }
 
-        Ok(Self {
-            bus,
-            ctmem_offset: probed.ctmem_offset,
-            cfg: probed.cfg,
-            sq_ring: RingState::new(depth),
-            cq_cursor: CqCursor::new(depth),
-            next_tag: 1,
-            faulted: false,
-        })
+    /// Resets the firmware and starts the queue pair from scratch. The ITCT handles known before are stale afterwards.
+    ///
+    /// The rings are touched only after the firmware has confirmed `DB_SOFT_RESET`: until then it may still write to
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControllerError`] if the reset is not confirmed, or if the firmware refuses the configuration. The
+    /// controller then stays faulted.
+    pub fn reinit_rings(&mut self) -> Result<(), ControllerError> {
+        self.faulted = true;
+        self.bus.write_reg32(OUTBOUND_INTR_MASK, INTR_MASK)?;
+        self.cfg = reset_to_ready(&mut self.bus, self.ctmem_offset)?;
+        self.start_rings()
+    }
+
+    /// Brings a faulted controller back with [`Pm8011Controller::reinit_rings`]; does nothing to a working one.
+    ///
+    /// # Errors
+    ///
+    /// The same as of [`Pm8011Controller::reinit_rings`].
+    pub fn recover_faulted(&mut self) -> Result<(), ControllerError> {
+        if self.faulted { self.reinit_rings() } else { Ok(()) }
+    }
+
+    /// Makes the controller refuse commands until [`Pm8011Controller::recover_faulted`] succeeds.
+    pub const fn mark_faulted(&mut self) {
+        self.faulted = true;
     }
 
     /// Returns whether a command timeout or a protocol violation has made the controller refuse further commands.
@@ -560,6 +598,18 @@ impl<B: ControllerBus> Pm8011Controller<B> {
         }
         Err(ControllerError::Timeout)
     }
+}
+
+/// Rings `DB_SOFT_RESET`, checks that the firmware has confirmed it and is ready, and returns its `CfgTable`.
+fn reset_to_ready(bus: &mut impl ControllerBus, ctmem_offset: u32) -> Result<CfgTable, ControllerError> {
+    ring_doorbell_and_wait(bus, DB_SOFT_RESET, DOORBELL_TIMEOUT_MS)?;
+    let post_reset = bus.read_reg32(SCRATCHPAD)?;
+    if FwState::from_raw(post_reset) != Some(FwState::Ready) {
+        return Err(ControllerError::ResetFailed(post_reset));
+    }
+    let mut raw_cfg = [0u8; CfgTable::SIZE];
+    bus.read_cfg_bytes(ctmem_offset, &mut raw_cfg)?;
+    Ok(CfgTable::from_bytes(&raw_cfg))
 }
 
 /// Rings `DB_CFG_COMMIT` and checks that the firmware has started the queues.
@@ -1103,6 +1153,69 @@ mod tests {
         let writes_before = ctrl.bus().recorded_writes.len();
         assert_eq!(ctrl.exec(sqe, None, None, None, 100), Err(ControllerError::Faulted));
         assert_eq!(ctrl.bus().recorded_writes.len(), writes_before);
+    }
+
+    /// A controller that a command without a completion has faulted; completions work again.
+    fn faulted_controller() -> Pm8011Controller<MockBus> {
+        let mut ctrl = Pm8011Controller::init(MockBus::new_ready(Capabilities::DMA_64BIT)).unwrap();
+        for _ in 0..3 {
+            ctrl.exec(nop(), None, None, None, 100).unwrap();
+        }
+        ctrl.bus_mut().drop_completions = true;
+        assert_eq!(ctrl.exec(nop(), None, None, None, 2), Err(ControllerError::Timeout));
+        ctrl.bus_mut().drop_completions = false;
+        ctrl
+    }
+
+    fn nop() -> Sqe {
+        Sqe { opcode: Opcode::Nop as u16, flags: SqeFlags::new(Direction::None).raw(), ..Sqe::zeroed() }
+    }
+
+    #[test]
+    fn recovery_clears_stale_completions_and_restarts_the_rings() {
+        let mut ctrl = faulted_controller();
+        // Completions of the phase that a new ring expects first.
+        ctrl.bus_mut().dma[SQ_OFFSET..QUEUE_DESC_OFFSET].fill(0xff);
+        ctrl.bus_mut().recorded_writes.clear();
+
+        ctrl.recover_faulted().unwrap();
+        assert!(!ctrl.is_faulted());
+        assert_eq!(doorbell_writes(ctrl.bus()), [DB_SOFT_RESET, DB_CFG_COMMIT]);
+        assert!(ctrl.bus().dma[SQ_OFFSET..QUEUE_DESC_OFFSET].iter().all(|&byte| byte == 0));
+
+        // More commands than the ring holds: tail, head and phase agree with the firmware again.
+        for _ in 0..20 {
+            assert_eq!(ctrl.exec(nop(), None, None, None, 100).unwrap().code(), Some(StatusCode::Ok));
+        }
+
+        // A working controller is left alone.
+        ctrl.bus_mut().recorded_writes.clear();
+        ctrl.recover_faulted().unwrap();
+        assert!(ctrl.bus().recorded_writes.is_empty());
+    }
+
+    #[test]
+    fn failed_recovery_leaves_the_controller_faulted_and_can_be_repeated() {
+        // Without a confirmed reset the firmware may still own the rings: they stay as they are.
+        let mut ctrl = faulted_controller();
+        ctrl.bus_mut().stuck_doorbell_bits = DB_SOFT_RESET;
+        ctrl.bus_mut().dma[CQ_OFFSET..QUEUE_DESC_OFFSET].fill(0xee);
+        let commits = ctrl.bus().cfg_commit_count;
+        assert_eq!(ctrl.recover_faulted(), Err(ControllerError::Timeout));
+        assert!(ctrl.is_faulted());
+        assert_eq!(ctrl.bus().cfg_commit_count, commits);
+        assert!(ctrl.bus().dma[CQ_OFFSET..QUEUE_DESC_OFFSET].iter().all(|&byte| byte == 0xee));
+        ctrl.bus_mut().stuck_doorbell_bits = 0;
+        ctrl.recover_faulted().unwrap();
+
+        let mut ctrl = faulted_controller();
+        ctrl.bus_mut().reject_cfg_with = Some(6);
+        assert_eq!(ctrl.recover_faulted(), Err(ControllerError::ConfigRejected(6)));
+        assert!(ctrl.is_faulted());
+        assert_eq!(ctrl.exec(nop(), None, None, None, 100), Err(ControllerError::Faulted));
+        ctrl.bus_mut().reject_cfg_with = None;
+        ctrl.recover_faulted().unwrap();
+        assert!(ctrl.exec(nop(), None, None, None, 100).is_ok());
     }
 
     #[test]
