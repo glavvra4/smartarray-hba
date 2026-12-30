@@ -2,8 +2,8 @@
 //! kernel driver, or to its flash through the module `pm8011_hba`; or the read and the write of the flash of a card
 //! with the stock firmware over SCSI generic.
 //!
-//! The specification of the protocol is `docs/protocol.md`; how to give a card to VFIO is in `driver/README.md`, how to
-//! write the flash in `docs/flashing-and-recovery.md`.
+//! The specification of the protocol is `docs/protocol.md`; how to give a card to VFIO is in `driver/README.md`, and
+//! flashing/recovery guides are in `docs/getting-started.md` and `docs/recovery.md`.
 
 mod args;
 mod bmic;
@@ -24,16 +24,18 @@ use pm8011_proto::board::BoardId;
 use pm8011_proto::cfg::{Capabilities, CfgTable, FwVersion, IdentifyData};
 use pm8011_proto::flash::FlashBank;
 use pm8011_proto::regs::FwState;
-use pm8011_proto::sas::{LinkRate, LinkState, PhyAction, PhyInfoTable, PhyProtocol};
+use pm8011_proto::sas::{LinkRate, LinkState, MAX_PHYS, NO_PORT, PhyAction, PhyInfoTable, PhyProtocol};
 
 use crate::args::{
     Action, Args, Bar0Command, Command, Invocation, KernelCardCommand, KernelFlashCommand, PciAddress, USAGE,
 };
 use crate::card_command::{
-    CardError, describe_flash, print, read_flash, read_flash_with, read_microcode, start, update_inactive,
-    update_inactive_with,
+    CardError, describe_flash, describe_target_list, print, read_flash, read_flash_with, read_microcode, start,
+    update_inactive, update_inactive_with,
 };
-use crate::client::{Client, ClientError, FirmwareLog, FlashBackend, Session, printable, switch_bank_checked};
+use crate::client::{
+    Client, ClientError, FirmwareLog, FlashBackend, Session, TargetId, printable, switch_bank_checked,
+};
 use crate::kernel_card::KernelCard;
 use crate::kernel_flash::KernelFlashDevice;
 use crate::transport::{BarTransport, SysfsBarDevice, VfioDevice};
@@ -136,15 +138,22 @@ fn run_on_module(device: &std::path::Path, command: &KernelCardCommand, out: &mu
             card.phy_control(*phy, *action, *rate_mask)?;
             format!("PHY {phy}: {action:?} (rate_mask {rate_mask:#04x}) completed; check link state with phy-info\n")
         }
-        KernelCardCommand::SatIdentify(phy) => {
-            let disk = card.sat_identify(*phy)?;
-            let (model, serial, firmware, sectors) = (disk.model, disk.serial, disk.firmware, disk.sectors);
-            format!("PHY {phy}: SATA {model}, serial {serial}, firmware {firmware}, {sectors} sectors\n")
+        KernelCardCommand::TargetList => describe_target_list(&card.target_list()?),
+        KernelCardCommand::TargetReset { handle, action } => {
+            card.target_reset(*handle, *action)?;
+            format!("Target {handle}: {action:?} completed\n")
         }
-        KernelCardCommand::ScsiInquiry(phy) => {
-            let disk = card.scsi_inquiry(*phy)?;
+        KernelCardCommand::SatIdentify(target) => {
+            let disk = card.sat_identify(*target)?;
+            let (model, serial, firmware, sectors) = (disk.model, disk.serial, disk.firmware, disk.sectors);
+            let label = target_label(*target);
+            format!("{label}: SATA {model}, serial {serial}, firmware {firmware}, {sectors} sectors\n")
+        }
+        KernelCardCommand::ScsiInquiry(target) => {
+            let disk = card.scsi_inquiry(*target)?;
             let (vendor, product, revision, kind) = (disk.vendor, disk.product, disk.revision, disk.device_type);
-            format!("PHY {phy}: SAS {vendor} {product}, firmware {revision}, device type {kind:#04x}\n")
+            let label = target_label(*target);
+            format!("{label}: SAS {vendor} {product}, firmware {revision}, device type {kind:#04x}\n")
         }
         KernelCardCommand::LoadWcs(path) => {
             let report = card.load_wcs(&read_microcode(path)?)?;
@@ -239,18 +248,29 @@ fn run_action<T: BarTransport>(session: &mut Session<T>, action: Action) -> Resu
             session.phy_control(phy, action, rate_mask)?;
             format!("PHY {phy}: {action:?} (rate_mask {rate_mask:#04x}) completed; check link state with phy-info\n")
         }
-        Action::SatIdentify(phy) => {
-            let disk = session.sat_identify(phy)?;
-            let (model, serial, firmware, sectors) = (disk.model, disk.serial, disk.firmware, disk.sectors);
-            format!("PHY {phy}: SATA {model}, serial {serial}, firmware {firmware}, {sectors} sectors\n")
+        Action::TargetList => describe_target_list(&session.target_list()?),
+        Action::TargetReset { handle, action } => {
+            session.target_reset(handle, action)?;
+            format!("Target {handle}: {action:?} completed\n")
         }
-        Action::ScsiInquiry(phy) => {
-            let disk = session.scsi_inquiry(phy)?;
+        Action::SatIdentify(target) => {
+            let disk = session.sat_identify(target)?;
+            let (model, serial, firmware, sectors) = (disk.model, disk.serial, disk.firmware, disk.sectors);
+            let label = target_label(target);
+            format!("{label}: SATA {model}, serial {serial}, firmware {firmware}, {sectors} sectors\n")
+        }
+        Action::ScsiInquiry(target) => {
+            let disk = session.scsi_inquiry(target)?;
             let (vendor, product, revision, kind) = (disk.vendor, disk.product, disk.revision, disk.device_type);
-            format!("PHY {phy}: SAS {vendor} {product}, firmware {revision}, device type {kind:#04x}\n")
+            let label = target_label(target);
+            format!("{label}: SAS {vendor} {product}, firmware {revision}, device type {kind:#04x}\n")
         }
         Action::FlashInfo => describe_flash(&session.flash_info()?),
     })
+}
+
+fn target_label(target: TargetId) -> String {
+    if target.is_phy() { format!("PHY {target}") } else { format!("Target {target}") }
 }
 
 fn describe_choice(bank: FlashBank) -> String {
@@ -292,6 +312,7 @@ fn describe_capabilities(raw: u64) -> String {
         (Capabilities::FLASH_OPS, "FLASH_OPS"),
         (Capabilities::EMERGENCY_BANK_SWITCH, "EMERGENCY_BANK_SWITCH"),
         (Capabilities::AEN, "AEN"),
+        (Capabilities::EXPANDER, "EXPANDER"),
     ]
     .into_iter()
     .filter(|(capability, _)| Capabilities::from_raw(raw).contains(*capability))
@@ -330,7 +351,8 @@ fn describe_controller(data: &IdentifyData) -> String {
 }
 
 fn describe_phys(table: &PhyInfoTable) -> String {
-    let mut text = "phy link     rate protocol handle sas_address      invalid disparity sync reset\n".to_owned();
+    let mut text =
+        "phy link     rate protocol handle port mask sas_address      invalid disparity sync reset\n".to_owned();
     for phy in &table.entries {
         let link = match LinkState::from_raw(phy.link_state) {
             Some(LinkState::Disabled) => "disabled",
@@ -352,8 +374,14 @@ fn describe_phys(table: &PhyInfoTable) -> String {
             Some(PhyProtocol::SasExpander) => "expander",
             None => "?",
         };
+        let port = if phy.port_id != NO_PORT && usize::from(phy.port_id) < MAX_PHYS && phy.port_phy_mask != 0 {
+            phy.port_id.to_string()
+        } else {
+            "-".to_owned()
+        };
+        let mask = if phy.port_phy_mask != 0 { format!("0x{:02x}", phy.port_phy_mask) } else { "-".to_owned() };
         let (handle, address) = (phy.itct_handle, phy.attached_sas_addr);
-        let device = format!("{link:<8} {rate:<4} {protocol:<8} {handle:04x}   {address:016x}");
+        let device = format!("{link:<8} {rate:<4} {protocol:<8} {handle:04x}   {port:<4} {mask:<4} {address:016x}");
         let (invalid, disparity) = (phy.invalid_dword_count, phy.running_disparity_count);
         let (sync, reset) = (phy.loss_of_sync_count, phy.phy_reset_failed_count);
         text += &format!("{:<3} {device} {invalid:<7} {disparity:<9} {sync:<4} {reset}\n", phy.phy_id);
@@ -366,11 +394,13 @@ mod tests {
     use std::path::PathBuf;
     use std::{env, fs, process};
 
+    use pm8011_proto::cfg::Capabilities;
     use pm8011_proto::flash::FlashBank;
+    use pm8011_proto::sas::TargetResetAction;
 
     use super::{Action, CardError, Command, KernelFlashCommand, run_on_flash, start};
     use crate::bmic::EmbeddedPolicy;
-    use crate::client::{Client, PhyId};
+    use crate::client::{Client, PhyId, TargetHandle, TargetId};
     use crate::transport::mock::{Fault, MockDevice};
 
     fn run(device: MockDevice, command: Command) -> Result<String, CardError> {
@@ -524,15 +554,41 @@ mod tests {
     #[test]
     fn every_command_prints_its_result() {
         let phy = |number| PhyId::new(number).unwrap();
+        let target = |number| TargetId::new(number).unwrap();
+        let handle = |number| TargetHandle::new(number).unwrap();
         let text = output(Action::Identify);
         assert!(text.contains("Smart Array P212\n") && text.contains("build v1?[2J\n"), "{text}");
         assert_eq!(output(Action::EchoDma(1)), "ECHO_DMA: 1 bytes, CRC-32 0xd202ef8d, data matched\n");
         assert_eq!(
-            output(Action::SatIdentify(phy(0))),
+            output(Action::SatIdentify(target(0))),
             "PHY 0: SATA WDC WD40EFRX, serial WD-1234, firmware 82.00A82, 7814037168 sectors\n"
         );
-        assert_eq!(output(Action::ScsiInquiry(phy(1))), "PHY 1: SAS HP EG0300FARTT, firmware HPD6, device type 0x00\n");
+        assert_eq!(
+            output(Action::SatIdentify(target(12))),
+            "Target 12: SATA WDC WD40EFRX, serial WD-1234, firmware 82.00A82, 7814037168 sectors\n"
+        );
+        assert_eq!(
+            output(Action::ScsiInquiry(target(1))),
+            "PHY 1: SAS HP EG0300FARTT, firmware HPD6, device type 0x00\n"
+        );
+        assert_eq!(
+            output(Action::ScsiInquiry(target(11))),
+            "Target 11: SAS HP EG0300FARTT, firmware HPD6, device type 0x00\n"
+        );
         assert!(output(Action::PhyReset(phy(3))).starts_with("PHY 3: HARD_RESET"));
+
+        let exp_device = MockDevice::with_expander();
+        let probe_text = run(exp_device.clone(), Command::Probe).unwrap();
+        assert!(probe_text.contains("EXPANDER"), "{probe_text}");
+        let list_text = run(exp_device.clone(), Command::Run(Action::TargetList)).unwrap();
+        assert!(list_text.starts_with("generation: 3, total_targets: 3, discovery_in_progress: no\n"), "{list_text}");
+        assert!(list_text.contains("11     sas      3.0G 0    0x0f     7       exp"), "{list_text}");
+        let reset_text = run(
+            exp_device,
+            Command::Run(Action::TargetReset { handle: handle(11), action: TargetResetAction::HardReset }),
+        )
+        .unwrap();
+        assert_eq!(reset_text, "Target 11: HardReset completed\n");
     }
 
     #[test]
@@ -540,8 +596,17 @@ mod tests {
         let text = output(Action::PhyInfo);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 9);
-        assert_eq!(lines[1], "0   up       6.0G sata     0008   0000000000000000 3       0         0    0");
-        assert_eq!(lines[2], "1   up       3.0G sas      0009   5000c50012345678 0       0         0    0");
-        assert_eq!(lines[3], "2   down     -    -        ffff   0000000000000000 0       0         0    0");
+        assert_eq!(
+            lines[0],
+            "phy link     rate protocol handle port mask sas_address      invalid disparity sync reset"
+        );
+        assert_eq!(lines[1], "0   up       6.0G sata     0008   0    0x01 0000000000000000 3       0         0    0");
+        assert_eq!(lines[2], "1   up       3.0G sas      0009   1    0x02 5000c50012345678 0       0         0    0");
+        assert_eq!(lines[3], "2   down     -    -        ffff   -    -    0000000000000000 0       0         0    0");
+
+        let device = MockDevice::with_expander();
+        device.card_mut().table.capabilities |= Capabilities::EXPANDER.raw();
+        let text = run(device, Command::Run(Action::PhyInfo)).unwrap();
+        assert!(text.contains("0   up       6.0G sata     0008   0    0x01"), "{text}");
     }
 }

@@ -371,7 +371,7 @@ static long pm8011_ioctl_probe_disk(struct pm8011_cdev *cdev, void __user *uarg)
 	default:
 		return -EINVAL;
 	}
-	if (req.phy_id >= PM8011_MAX_PHYS || req._pad)
+	if (req.phy_id > PM8011_MAX_HANDLE || req._pad)
 		return -EINVAL;
 	memset(req.data, 0, sizeof(req.data));
 
@@ -381,6 +381,77 @@ static long pm8011_ioctl_probe_disk(struct pm8011_cdev *cdev, void __user *uarg)
 	ret = pm8011_cdev_check_disks(hba);
 	if (!ret)
 		ret = pm8011_scsi_probe_disk(hba, req.phy_id, protocol, req.data, &req.resp_len, &cqe);
+	pm8011_cdev_leave_admin(cdev, hba);
+	if (ret)
+		return ret;
+	pm8011_cdev_decode(&cqe, &req.fw_status, &req.fw_detail);
+	return copy_to_user(uarg, &req, sizeof(req)) ? -EFAULT : 0;
+}
+
+static long pm8011_ioctl_target_list(struct pm8011_cdev *cdev, void __user *uarg)
+{
+	struct pm8011_ioc_target_list req;
+	struct pm8011_hba *hba;
+	struct pm8011_cqe cqe = { 0 };
+	u32 written = 0;
+	void *buf;
+	long ret;
+
+	if (copy_from_user(&req, uarg, sizeof(req)))
+		return -EFAULT;
+	if (!req.buf_ptr || req.buf_len < sizeof(struct pm8011_target_list_header) ||
+	    req.buf_len > PM8011_TARGET_LIST_BUF_SIZE)
+		return -EINVAL;
+
+	buf = kvmalloc(req.buf_len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	hba = pm8011_cdev_enter_admin(cdev);
+	if (IS_ERR(hba)) {
+		ret = PTR_ERR(hba);
+		goto free;
+	}
+	ret = pm8011_cdev_check(hba, PM8011_CAP_EXPANDER);
+	if (!ret)
+		ret = pm8011_cmd_target_list(hba, buf, req.buf_len, &cqe, &written);
+	pm8011_cdev_leave_admin(cdev, hba);
+	if (ret)
+		goto free;
+
+	pm8011_cdev_decode(&cqe, &req.fw_status, &req.fw_detail);
+	req.written_len = req.fw_status == PM8011_SC_OK ? written : 0;
+	if ((req.written_len && copy_to_user(u64_to_user_ptr(req.buf_ptr), buf, req.written_len)) ||
+	    copy_to_user(uarg, &req, sizeof(req)))
+		ret = -EFAULT;
+free:
+	kvfree(buf);
+	return ret;
+}
+
+static long pm8011_ioctl_target_reset(struct pm8011_cdev *cdev, void __user *uarg)
+{
+	struct pm8011_ioc_target_reset req;
+	struct pm8011_hba *hba;
+	struct pm8011_cqe cqe = { 0 };
+	int ret;
+
+	if (copy_from_user(&req, uarg, sizeof(req)))
+		return -EFAULT;
+	if (req.target_handle < PM8011_MIN_HANDLE || req.target_handle > PM8011_MAX_HANDLE)
+		return -EINVAL;
+	if (req.action != PM8011_TARGET_LINK_RESET && req.action != PM8011_TARGET_HARD_RESET)
+		return -EINVAL;
+
+	hba = pm8011_cdev_enter_admin(cdev);
+	if (IS_ERR(hba))
+		return PTR_ERR(hba);
+	ret = pm8011_cdev_check(hba, PM8011_CAP_EXPANDER);
+	if (!ret) {
+		ret = pm8011_disks_ready(hba) ?
+			      pm8011_scsi_target_reset(hba, req.target_handle, req.action, &cqe) :
+			      pm8011_cmd_target_reset(hba, req.target_handle, req.action, &cqe);
+	}
 	pm8011_cdev_leave_admin(cdev, hba);
 	if (ret)
 		return ret;
@@ -614,6 +685,10 @@ static long pm8011_cdev_ioctl(struct file *file, unsigned int cmd, unsigned long
 		return pm8011_ioctl_probe_disk(cdev, uarg);
 	case PM8011_IOC_EMERGENCY_SWITCH_BANK:
 		return pm8011_ioctl_emergency_switch(cdev, uarg);
+	case PM8011_IOC_TARGET_LIST:
+		return pm8011_ioctl_target_list(cdev, uarg);
+	case PM8011_IOC_TARGET_RESET:
+		return pm8011_ioctl_target_reset(cdev, uarg);
 	default:
 		return -ENOTTY;
 	}

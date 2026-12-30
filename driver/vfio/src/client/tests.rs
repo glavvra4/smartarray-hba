@@ -1,10 +1,14 @@
 use std::time::Duration;
 
 use pm8011_proto::flash::FlashBank;
+use pm8011_proto::queue::Opcode;
 use pm8011_proto::regs::FwState;
-use pm8011_proto::sas::PhyAction;
+use pm8011_proto::sas::{PhyAction, TargetResetAction};
 
-use super::{AtaIdentity, Client, ClientError, EchoReport, PhyId, ScsiIdentity, Session, printable};
+use super::{
+    AtaIdentity, Client, ClientError, EchoReport, PhyId, ScsiIdentity, Session, TargetHandle, TargetId, TargetList,
+    printable,
+};
 use crate::bmic::EmbeddedPolicy;
 use crate::transport::mock::{Fault, MockDevice};
 
@@ -18,6 +22,14 @@ fn session(device: &MockDevice) -> Session<MockDevice> {
 
 fn phy(number: u8) -> PhyId {
     PhyId::new(number).unwrap()
+}
+
+fn target(number: u16) -> TargetId {
+    TargetId::new(number).unwrap()
+}
+
+fn handle(number: u16) -> TargetHandle {
+    TargetHandle::new(number).unwrap()
 }
 
 #[test]
@@ -221,14 +233,14 @@ fn a_reset_goes_to_its_phy() {
 
 #[test]
 fn a_sata_disk_identifies_itself() {
-    let disk = session(&MockDevice::new()).sat_identify(phy(0)).unwrap();
     let expected = AtaIdentity {
         model: "WDC WD40EFRX".to_owned(),
         serial: "WD-1234".to_owned(),
         firmware: "82.00A82".to_owned(),
         sectors: 7_814_037_168,
     };
-    assert_eq!(disk, expected);
+    assert_eq!(session(&MockDevice::new()).sat_identify(target(0)).unwrap(), expected);
+    assert_eq!(session(&MockDevice::new()).sat_identify(target(12)).unwrap(), expected);
 }
 
 #[test]
@@ -241,35 +253,35 @@ fn a_disk_without_lba48_has_the_sectors_of_lba28() {
 
 #[test]
 fn a_sas_disk_answers_to_inquiry() {
-    let disk = session(&MockDevice::new()).scsi_inquiry(phy(1)).unwrap();
     let expected = ScsiIdentity {
         device_type: 0,
         vendor: "HP".to_owned(),
         product: "EG0300FARTT".to_owned(),
         revision: "HPD6".to_owned(),
     };
-    assert_eq!(disk, expected);
+    assert_eq!(session(&MockDevice::new()).scsi_inquiry(target(1)).unwrap(), expected);
+    assert_eq!(session(&MockDevice::new()).scsi_inquiry(target(11)).unwrap(), expected);
 }
 
 #[test]
 fn an_error_of_a_disk_keeps_what_the_disk_has_said() {
     let mut session = session(&MockDevice::with_fault(Fault::DiskError));
-    assert!(matches!(session.sat_identify(phy(0)), Err(ClientError::Ata { status: 0x51, error: 0x04 })));
-    let error = session.scsi_inquiry(phy(1)).unwrap_err();
+    assert!(matches!(session.sat_identify(target(0)), Err(ClientError::Ata { status: 0x51, error: 0x04 })));
+    let error = session.scsi_inquiry(target(1)).unwrap_err();
     assert!(matches!(&error, ClientError::Scsi { status: 2, sense } if *sense == [0x72, 0x05, 0x20, 0x00]), "{error}");
 }
 
 #[test]
 fn a_phy_without_the_disk_and_damaged_data_are_errors() {
     let mut healthy = session(&MockDevice::new());
-    for error in [healthy.sat_identify(phy(2)).unwrap_err(), healthy.scsi_inquiry(phy(0)).unwrap_err()] {
+    for error in [healthy.sat_identify(target(2)).unwrap_err(), healthy.scsi_inquiry(target(0)).unwrap_err()] {
         assert!(error.to_string().contains("LinkDown"), "{error}");
     }
     let mut short = session(&MockDevice::with_fault(Fault::ShortData));
-    assert!(matches!(short.sat_identify(phy(0)), Err(ClientError::ShortData { missing: 4 })));
-    assert!(matches!(short.scsi_inquiry(phy(1)), Err(ClientError::ShortData { missing: 4 })));
+    assert!(matches!(short.sat_identify(target(0)), Err(ClientError::ShortData { missing: 4 })));
+    assert!(matches!(short.scsi_inquiry(target(1)), Err(ClientError::ShortData { missing: 4 })));
     let mut damaged = session(&MockDevice::with_fault(Fault::IdentifyChecksum));
-    assert!(matches!(damaged.sat_identify(phy(0)), Err(ClientError::IdentifyChecksum)));
+    assert!(matches!(damaged.sat_identify(target(0)), Err(ClientError::IdentifyChecksum)));
 }
 
 #[test]
@@ -281,13 +293,51 @@ fn a_command_without_its_capability_is_not_sent() {
         session.echo_dma(16).unwrap_err(),
         session.phy_info().unwrap_err(),
         session.phy_control(phy(0), PhyAction::LinkReset, 0).unwrap_err(),
-        session.sat_identify(phy(0)).unwrap_err(),
-        session.scsi_inquiry(phy(1)).unwrap_err(),
+        session.target_list().unwrap_err(),
+        session.target_reset(handle(8), TargetResetAction::LinkReset).unwrap_err(),
+        session.sat_identify(target(0)).unwrap_err(),
+        session.scsi_inquiry(target(1)).unwrap_err(),
     ];
     for error in errors {
         assert!(matches!(error, ClientError::Unsupported(_)), "{error}");
     }
     assert!(device.card().commands.is_empty());
+}
+
+#[test]
+fn target_list_and_target_reset_work_when_expander_capability_is_present() {
+    let device = MockDevice::with_expander();
+    let mut sess = session(&device);
+    let list = sess.target_list().unwrap();
+    assert_eq!((list.header.generation, list.header.count, list.entries.len()), (3, 3, 3));
+    assert_eq!(list.entries[0].itct_handle, 10);
+    assert_eq!(list.entries[1].itct_handle, 11);
+    assert_eq!(list.entries[2].itct_handle, 12);
+
+    sess.target_reset(handle(11), TargetResetAction::HardReset).unwrap();
+    let card = device.card();
+    let reset_sqe = card.commands.last().unwrap();
+    assert_eq!((reset_sqe.opcode, reset_sqe.target_id, reset_sqe.cmd[0]), (Opcode::TargetReset as u16, 11, 2));
+
+    // Short target list buffer is refused cleanly.
+    assert!(matches!(TargetList::parse(&[0; 15]), Err(ClientError::ShortData { missing: 1 })));
+    let mut truncated = [0_u8; 20];
+    truncated[0] = 1; // claims count=1 (needs 16 + 32 = 48 bytes)
+    assert!(matches!(TargetList::parse(&truncated), Err(ClientError::ShortData { missing: 28 })));
+}
+
+#[test]
+fn target_handle_and_target_id_enforce_their_ranges() {
+    assert_eq!(TargetHandle::new(7), None);
+    assert_eq!(TargetHandle::new(8).map(|h| h.raw()), Some(8));
+    assert_eq!(TargetHandle::new(255).map(|h| h.raw()), Some(255));
+    assert_eq!(TargetHandle::new(256), None);
+
+    assert_eq!(TargetId::new(0).map(|t| (t.raw(), t.is_phy())), Some((0, true)));
+    assert_eq!(TargetId::new(7).map(|t| (t.raw(), t.is_phy())), Some((7, true)));
+    assert_eq!(TargetId::new(8).map(|t| (t.raw(), t.is_phy())), Some((8, false)));
+    assert_eq!(TargetId::new(255).map(|t| (t.raw(), t.is_phy())), Some((255, false)));
+    assert_eq!(TargetId::new(256), None);
 }
 
 /// Returns a card that runs from the bank 2, has the emergency switch and has stopped because its DMA does not end.

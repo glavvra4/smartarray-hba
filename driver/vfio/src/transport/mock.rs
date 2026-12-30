@@ -8,12 +8,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use pm8011_image::checksum::sum8;
-use pm8011_proto::cfg::{CfgTable, IdentifyData, QueueDesc, SIGNATURE};
+use pm8011_proto::cfg::{Capabilities, CfgTable, IdentifyData, QueueDesc, SIGNATURE};
 use pm8011_proto::crc32::crc32;
 use pm8011_proto::flash::{EmergencySwitchError, FlashBank, FlashInfoData, FlashRwParams, FlashSwitchParams};
 use pm8011_proto::queue::{CqCursor, Cqe, Opcode, RingState, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::regs::{self, DoorbellWord};
-use pm8011_proto::sas::{PhyControlCmd, PhyInfoEntry, PhyInfoTable, SspExecCmd, StpExecCmd};
+use pm8011_proto::sas::{
+    LinkRate, NO_HANDLE, NO_PORT, PhyControlCmd, PhyInfoEntry, PhyInfoTable, PhyProtocol, SspExecCmd, StpExecCmd,
+    TargetEntry, TargetListDetail, TargetListHeader, TargetResetCmd,
+};
 
 use super::{BarTransport, DmaBuffer, TransportError};
 use crate::bmic::mock::image;
@@ -138,6 +141,17 @@ impl MockDevice {
             memory: Vec::new(),
             engine: None,
         })))
+    }
+
+    /// Returns a card with protocol 1.3 and `Capabilities::EXPANDER` enabled.
+    pub(crate) fn with_expander() -> Self {
+        let device = Self::new();
+        {
+            let mut card = device.card_mut();
+            card.table.proto_minor = 3;
+            card.table.capabilities |= Capabilities::EXPANDER.raw();
+        }
+        device
     }
 
     /// Returns a card with the version 1.1 of the protocol that has started from the bank and waits for the microcode.
@@ -377,6 +391,13 @@ impl Card {
                 assert_eq!((sqe.flags, sqe.data_len), (0, 0));
                 (StatusCode::Ok, 0, 0)
             }
+            Some(Opcode::TargetList) => self.run_target_list(sqe),
+            Some(Opcode::TargetReset) => {
+                assert!(TargetResetCmd::from_bytes(&sqe.cmd).is_valid());
+                assert_eq!((sqe.flags, sqe.data_len), (0, 0));
+                assert!((8..=255).contains(&sqe.target_id), "invalid target handle {}", sqe.target_id);
+                (StatusCode::Ok, 0, 0)
+            }
             Some(Opcode::StpExec) => self.run_sata(sqe),
             Some(Opcode::SspExec) => self.run_sas(sqe),
             Some(Opcode::LoadWcs) => {
@@ -469,12 +490,75 @@ impl Card {
         crc
     }
 
+    fn run_target_list(&mut self, sqe: &Sqe) -> (StatusCode, u32, u32) {
+        assert_eq!(sqe.flags, 2);
+        assert!(sqe.data_len as usize >= TargetListHeader::SIZE);
+        let entries = [
+            TargetEntry {
+                itct_handle: 10,
+                protocol: PhyProtocol::SasExpander as u8,
+                link_rate: LinkRate::Gen3 as u8,
+                port_id: 0,
+                parent_phy_mask: 0x0f,
+                expander_phy_id: 0,
+                flags: TargetEntry::DIRECT_ATTACH,
+                sas_addr: 0x5001_4380_aaaa_bbbb,
+                parent_sas_addr: 0,
+                parent_handle: NO_HANDLE,
+                reserved: [0; 6],
+            },
+            TargetEntry {
+                itct_handle: 11,
+                protocol: PhyProtocol::SasSsp as u8,
+                link_rate: LinkRate::Gen2 as u8,
+                port_id: 0,
+                parent_phy_mask: 0x0f,
+                expander_phy_id: 7,
+                flags: TargetEntry::BEHIND_EXPANDER,
+                sas_addr: 0x5000_c500_1234_5678,
+                parent_sas_addr: 0x5001_4380_aaaa_bbbb,
+                parent_handle: 10,
+                reserved: [0; 6],
+            },
+            TargetEntry {
+                itct_handle: 12,
+                protocol: PhyProtocol::Sata as u8,
+                link_rate: LinkRate::Gen3 as u8,
+                port_id: 0,
+                parent_phy_mask: 0x0f,
+                expander_phy_id: 8,
+                flags: TargetEntry::BEHIND_EXPANDER | TargetEntry::NCQ_CAPABLE,
+                sas_addr: 0x5001_4380_aaaa_bb08,
+                parent_sas_addr: 0x5001_4380_aaaa_bbbb,
+                parent_handle: 10,
+                reserved: [0; 6],
+            },
+        ];
+        let hdr = TargetListHeader {
+            count: entries.len() as u16,
+            total_targets: entries.len() as u16,
+            generation: 3,
+            flags: 0,
+            reserved: 0,
+        };
+        let mut raw = Vec::with_capacity(TargetListHeader::SIZE + entries.len() * TargetEntry::SIZE);
+        raw.extend_from_slice(&hdr.to_bytes());
+        for entry in &entries {
+            raw.extend_from_slice(&entry.to_bytes());
+        }
+        let written = raw.len().min(sqe.data_len as usize);
+        self.store(sqe.sgl_addr, &raw[..written]);
+        let residual = if self.fault == Fault::ShortData { sqe.data_len } else { sqe.data_len - written as u32 };
+        let detail = TargetListDetail { count: hdr.count, total_targets: hdr.total_targets }.to_raw();
+        (StatusCode::Ok, residual, detail)
+    }
+
     fn run_sata(&mut self, sqe: &Sqe) -> (StatusCode, u32, u32) {
         let cmd = StpExecCmd::from_bytes(&sqe.cmd);
         assert!(cmd.is_valid());
         assert_eq!((sqe.flags, sqe.data_len, cmd.protocol), (2, 512, 5));
         assert_eq!(cmd.fis[..3], [0x27, 0x80, 0xec]);
-        if sqe.target_id != 0 {
+        if !matches!(sqe.target_id, 0 | 12) {
             return (StatusCode::LinkDown, 0, 0);
         }
         if self.fault == Fault::DiskError {
@@ -495,7 +579,7 @@ impl Card {
         assert!(cmd.is_valid());
         assert_eq!((sqe.flags, sqe.data_len, cmd.aux_len), (2, 36, 256));
         assert_eq!((cmd.lun, cmd.cdb_len, &cmd.cdb[..6]), ([0; 8], 6, &[0x12, 0, 0, 0, 36, 0][..]));
-        if sqe.target_id != 1 {
+        if !matches!(sqe.target_id, 1 | 11) {
             return (StatusCode::LinkDown, 0, 0);
         }
         if self.fault == Fault::DiskError {
@@ -540,12 +624,15 @@ fn phys() -> PhyInfoTable {
         entry.link_state = 1;
         entry.flags = PhyInfoEntry::PRESENT | PhyInfoEntry::ENABLED;
         entry.itct_handle = 0xffff;
+        entry.port_id = NO_PORT;
     }
     let sata = &mut table.entries[0];
     (sata.link_state, sata.link_rate, sata.protocol, sata.itct_handle) = (2, 0x0a, 1, 8);
+    (sata.port_id, sata.port_phy_mask) = (0, 0x01);
     sata.invalid_dword_count = 3;
     let sas = &mut table.entries[1];
     (sas.link_state, sas.link_rate, sas.protocol, sas.itct_handle) = (2, 9, 2, 9);
+    (sas.port_id, sas.port_phy_mask) = (1, 0x02);
     sas.attached_sas_addr = 0x5000_c500_1234_5678;
     table
 }

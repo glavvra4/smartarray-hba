@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use pm8011_proto::flash::FlashBank;
-use pm8011_proto::sas::{PhyAction, PhyControlCmd};
+use pm8011_proto::sas::{PhyAction, PhyControlCmd, TargetResetAction};
 
 use crate::bmic::{EmbeddedPolicy, IlaPolicy};
-use crate::client::{FlashRange, PhyId};
+use crate::client::{FlashRange, PhyId, TargetHandle, TargetId};
 
 /// The text about the usage, printed after an error of the command line.
 pub(crate) const USAGE: &str = "\
@@ -44,8 +44,13 @@ Commands for a card running PM8011-HBA firmware via vfio-pci:
   phy-reset <phy>      HARD_RESET device on PHY (alias for phy-control <phy> hard-reset)
   phy-control <phy> <enable|disable|link-reset|hard-reset|clear-counters> [--rate 1.5g|3g|6g]
                        control PHY action and optional comma-separated rate mask
-  sat-identify <phy>   ATA IDENTIFY DEVICE to a SATA disk
-  scsi-inquiry <phy>   SCSI INQUIRY to a SAS disk
+  target-list          list all targets (direct-attach and behind SAS expanders) with ITCT handles
+  target-reset <handle> <link|hard>
+                       reset a single target by ITCT handle (8..255) without resetting the expander uplink
+  sat-identify <target>
+                       ATA IDENTIFY DEVICE to a SATA disk (PHY 0..7 or target handle 8..255)
+  scsi-inquiry <target>
+                       SCSI INQUIRY to a SAS disk (PHY 0..7 or target handle 8..255)
   read-log             read-only: firmware log ring, including after a halt/fault
   load-wcs <file>      load SAS PHY microcode (2048 B) to enable disk links
   flash-info           flash chip, banks and their image status
@@ -138,10 +143,14 @@ pub(crate) enum Action {
     PhyReset(PhyId),
     /// `PHY_CONTROL` with any action and optional rate mask.
     PhyControl { phy: PhyId, action: PhyAction, rate_mask: u8 },
+    /// `TARGET_LIST`.
+    TargetList,
+    /// `TARGET_RESET` for one target handle.
+    TargetReset { handle: TargetHandle, action: TargetResetAction },
     /// `STP_EXEC` with IDENTIFY DEVICE.
-    SatIdentify(PhyId),
+    SatIdentify(TargetId),
     /// `SSP_EXEC` with INQUIRY.
-    ScsiInquiry(PhyId),
+    ScsiInquiry(TargetId),
     /// `FLASH_INFO`.
     FlashInfo,
 }
@@ -216,10 +225,14 @@ pub(crate) enum KernelCardCommand {
     PhyReset(PhyId),
     /// Controls a PHY with any action and optional rate mask.
     PhyControl { phy: PhyId, action: PhyAction, rate_mask: u8 },
-    /// Asks a SATA disk who it is.
-    SatIdentify(PhyId),
-    /// Asks a SAS disk who it is.
-    ScsiInquiry(PhyId),
+    /// Lists all direct-attach and expander targets.
+    TargetList,
+    /// Resets one target by ITCT handle.
+    TargetReset { handle: TargetHandle, action: TargetResetAction },
+    /// Asks a SATA disk who it is (by PHY or ITCT handle).
+    SatIdentify(TargetId),
+    /// Asks a SAS disk who it is (by PHY or ITCT handle).
+    ScsiInquiry(TargetId),
     /// Loads the microcode of the SAS block from the file.
     LoadWcs(PathBuf),
     /// Chooses the bank without the queues.
@@ -244,8 +257,14 @@ impl KernelCardCommand {
                 }
                 Self::PhyControl { phy, action, rate_mask }
             }
-            "sat-identify" => Self::SatIdentify(parse_phy(args.next())?),
-            "scsi-inquiry" => Self::ScsiInquiry(parse_phy(args.next())?),
+            "target-list" => Self::TargetList,
+            "target-reset" => {
+                let handle = parse_target_handle(args.next())?;
+                let action = parse_target_reset_action(args.next())?;
+                Self::TargetReset { handle, action }
+            }
+            "sat-identify" => Self::SatIdentify(parse_target_id(args.next())?),
+            "scsi-inquiry" => Self::ScsiInquiry(parse_target_id(args.next())?),
             "load-wcs" => Self::LoadWcs(parse_path("microcode file", args.next())?),
             "emergency-switch-bank" => Self::EmergencySwitchBank(parse_bank(args.next())?),
             _ => return Err(ArgsError::Invalid("command", name)),
@@ -412,8 +431,14 @@ impl Args {
                 let (phy, action, rate_mask) = parse_phy_control(&mut args)?;
                 Command::Run(Action::PhyControl { phy, action, rate_mask })
             }
-            "sat-identify" => Command::Run(Action::SatIdentify(parse_phy(args.next())?)),
-            "scsi-inquiry" => Command::Run(Action::ScsiInquiry(parse_phy(args.next())?)),
+            "target-list" => Command::Run(Action::TargetList),
+            "target-reset" => {
+                let handle = parse_target_handle(args.next())?;
+                let action = parse_target_reset_action(args.next())?;
+                Command::Run(Action::TargetReset { handle, action })
+            }
+            "sat-identify" => Command::Run(Action::SatIdentify(parse_target_id(args.next())?)),
+            "scsi-inquiry" => Command::Run(Action::ScsiInquiry(parse_target_id(args.next())?)),
             "load-wcs" => Command::LoadWcs(parse_path("microcode file", args.next())?),
             "flash-info" => Command::Run(Action::FlashInfo),
             "flash-read" => {
@@ -568,6 +593,36 @@ fn parse_phy(arg: Option<OsString>) -> Result<PhyId, ArgsError> {
     PhyId::new(number).ok_or_else(|| ArgsError::Invalid(NAME, number.to_string()))
 }
 
+fn parse_u16_dec_or_hex(name: &'static str, arg: Option<OsString>) -> Result<u16, ArgsError> {
+    let text = parse_text(name, arg)?;
+    let (digits, radix) =
+        text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).map_or((text.as_str(), 10), |digits| (digits, 16));
+    let number = if digits.starts_with('+') { None } else { u16::from_str_radix(digits, radix).ok() };
+    number.ok_or(ArgsError::Invalid(name, text))
+}
+
+fn parse_target_handle(arg: Option<OsString>) -> Result<TargetHandle, ArgsError> {
+    const NAME: &str = "target handle (8 to 255)";
+    let number = parse_u16_dec_or_hex(NAME, arg)?;
+    TargetHandle::new(number).ok_or_else(|| ArgsError::Invalid(NAME, number.to_string()))
+}
+
+fn parse_target_id(arg: Option<OsString>) -> Result<TargetId, ArgsError> {
+    const NAME: &str = "PHY number (0..7) or target handle (8..255)";
+    let number = parse_u16_dec_or_hex(NAME, arg)?;
+    TargetId::new(number).ok_or_else(|| ArgsError::Invalid(NAME, number.to_string()))
+}
+
+fn parse_target_reset_action(arg: Option<OsString>) -> Result<TargetResetAction, ArgsError> {
+    const NAME: &str = "target reset action (link or hard)";
+    let text = parse_text(NAME, arg)?;
+    match text.as_str() {
+        "link" => Ok(TargetResetAction::LinkReset),
+        "hard" => Ok(TargetResetAction::HardReset),
+        _ => Err(ArgsError::Invalid(NAME, text)),
+    }
+}
+
 fn parse_echo_len(arg: Option<OsString>) -> Result<u32, ArgsError> {
     const NAME: &str = "length in bytes";
     if arg.is_none() {
@@ -588,8 +643,8 @@ mod tests {
         KernelFlashCommand, PciAddress,
     };
     use crate::bmic::{EmbeddedPolicy, IlaPolicy};
-    use crate::client::{FlashRange, PhyId};
-    use pm8011_proto::sas::{PhyAction, PhyControlCmd};
+    use crate::client::{FlashRange, PhyId, TargetHandle, TargetId};
+    use pm8011_proto::sas::{PhyAction, PhyControlCmd, TargetResetAction};
 
     fn parse(line: &str) -> Result<Args, ArgsError> {
         Args::parse(line.split_whitespace().map(Into::into))
@@ -723,6 +778,8 @@ mod tests {
     #[test]
     fn drv_takes_the_commands_of_the_card() {
         let phy = |number| PhyId::new(number).unwrap();
+        let target = |number| TargetId::new(number).unwrap();
+        let handle = |number| TargetHandle::new(number).unwrap();
         for (line, command) in [
             ("probe", KernelCardCommand::Probe),
             ("read-log", KernelCardCommand::ReadLog),
@@ -730,8 +787,19 @@ mod tests {
             ("echo-dma 512", KernelCardCommand::EchoDma(512)),
             ("phy-info", KernelCardCommand::PhyInfo),
             ("phy-reset 7", KernelCardCommand::PhyReset(phy(7))),
-            ("sat-identify 0", KernelCardCommand::SatIdentify(phy(0))),
-            ("scsi-inquiry 3", KernelCardCommand::ScsiInquiry(phy(3))),
+            ("target-list", KernelCardCommand::TargetList),
+            (
+                "target-reset 12 hard",
+                KernelCardCommand::TargetReset { handle: handle(12), action: TargetResetAction::HardReset },
+            ),
+            (
+                "target-reset 0x10 link",
+                KernelCardCommand::TargetReset { handle: handle(16), action: TargetResetAction::LinkReset },
+            ),
+            ("sat-identify 0", KernelCardCommand::SatIdentify(target(0))),
+            ("sat-identify 18", KernelCardCommand::SatIdentify(target(18))),
+            ("scsi-inquiry 3", KernelCardCommand::ScsiInquiry(target(3))),
+            ("scsi-inquiry 0x20", KernelCardCommand::ScsiInquiry(target(32))),
             ("load-wcs a.bin", KernelCardCommand::LoadWcs("a.bin".into())),
             ("emergency-switch-bank 2", KernelCardCommand::EmergencySwitchBank(FlashBank::Second)),
         ] {
@@ -785,14 +853,24 @@ mod tests {
     #[test]
     fn every_command_has_its_name_and_arguments() {
         let phy = |number| PhyId::new(number).unwrap();
+        let target = |number| TargetId::new(number).unwrap();
+        let handle = |number| TargetHandle::new(number).unwrap();
         for (line, action) in [
             ("identify", Action::Identify),
             ("echo-dma", Action::EchoDma(4096)),
             ("echo-dma 65537", Action::EchoDma(65537)),
             ("phy-info", Action::PhyInfo),
             ("phy-reset 0", Action::PhyReset(phy(0))),
-            ("sat-identify 3", Action::SatIdentify(phy(3))),
-            ("scsi-inquiry 7", Action::ScsiInquiry(phy(7))),
+            ("target-list", Action::TargetList),
+            ("target-reset 8 link", Action::TargetReset { handle: handle(8), action: TargetResetAction::LinkReset }),
+            (
+                "target-reset 255 hard",
+                Action::TargetReset { handle: handle(255), action: TargetResetAction::HardReset },
+            ),
+            ("sat-identify 3", Action::SatIdentify(target(3))),
+            ("sat-identify 12", Action::SatIdentify(target(12))),
+            ("scsi-inquiry 7", Action::ScsiInquiry(target(7))),
+            ("scsi-inquiry 255", Action::ScsiInquiry(target(255))),
             ("flash-info", Action::FlashInfo),
         ] {
             let args = parse(&format!("1 0000:01:00.0 {line}")).unwrap();
@@ -858,8 +936,10 @@ mod tests {
             ("1", "PCI address"),
             ("1 0000:01:00.0", "command"),
             ("1 0000:01:00.0 phy-reset", "PHY number (0 to 7)"),
-            ("1 0000:01:00.0 sat-identify", "PHY number (0 to 7)"),
-            ("1 0000:01:00.0 scsi-inquiry", "PHY number (0 to 7)"),
+            ("1 0000:01:00.0 target-reset", "target handle (8 to 255)"),
+            ("1 0000:01:00.0 target-reset 8", "target reset action (link or hard)"),
+            ("1 0000:01:00.0 sat-identify", "PHY number (0..7) or target handle (8..255)"),
+            ("1 0000:01:00.0 scsi-inquiry", "PHY number (0..7) or target handle (8..255)"),
             ("1 0000:01:00.0 load-wcs", "microcode file"),
             ("1 0000:01:00.0 flash-read", "flash offset"),
             ("1 0000:01:00.0 flash-read 0", "length in bytes"),
@@ -881,6 +961,11 @@ mod tests {
             ("1 0000:01:00.0 reset", "command", "reset"),
             ("1 0000:01:00.0 phy-reset 8", "PHY number (0 to 7)", "8"),
             ("1 0000:01:00.0 phy-reset -1", "PHY number (0 to 7)", "-1"),
+            ("1 0000:01:00.0 target-reset 7 link", "target handle (8 to 255)", "7"),
+            ("1 0000:01:00.0 target-reset 256 hard", "target handle (8 to 255)", "256"),
+            ("1 0000:01:00.0 target-reset 8 soft", "target reset action (link or hard)", "soft"),
+            ("1 0000:01:00.0 sat-identify 256", "PHY number (0..7) or target handle (8..255)", "256"),
+            ("1 0000:01:00.0 scsi-inquiry 256", "PHY number (0..7) or target handle (8..255)", "256"),
             ("1 0000:01:00.0 echo-dma 0", "length in bytes", "0"),
             ("1 0000:01:00.0 echo-dma 4k", "length in bytes", "4k"),
             ("1 0000:01:00.0 flash-read 400000h 1 a", "flash offset", "400000h"),

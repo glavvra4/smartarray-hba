@@ -508,9 +508,11 @@ static void test_emergency_switch(void)
 /* The values are those of the enums and the constants in driver/protocol/src/{cfg,flash,queue,sas}.rs. */
 static void test_codes_of_version_1_2(void)
 {
-	CHECK(PM8011_PROTO_MAJOR == 1 && PM8011_PROTO_MINOR == 2);
+	CHECK(PM8011_PROTO_MAJOR == 1 && PM8011_PROTO_MINOR == 3);
 	CHECK(PM8011_CAP_LOG_RING == 0x80 && PM8011_CAP_LOAD_WCS == 0x100 && PM8011_CAP_FLASH_OPS == 0x200);
 	CHECK(PM8011_CAP_AEN == 0x800 && PM8011_OP_ASYNC_EVENT == 0x05);
+	CHECK(PM8011_CAP_EXPANDER == 0x1000 && PM8011_OP_TARGET_LIST == 0x12 && PM8011_OP_TARGET_RESET == 0x13);
+	CHECK(PM8011_MAX_TARGETS == 248 && PM8011_NO_PORT == 0xffu);
 	CHECK(PM8011_LOG_FLAG_WRAPPED == 0x04);
 	CHECK(PM8011_AEN_EVENT_PHY_CHANGE == 0x01 && PM8011_AEN_EVENT_BROADCAST == 0x02);
 	CHECK(pm8011_aen_phy_mask(0x000300a5u) == 0x00a5u && pm8011_aen_event_flags(0x000300a5u) == 0x03u);
@@ -684,6 +686,51 @@ static void test_ring(void)
 	CHECK(!pm8011_ring_head_valid(14, 2, 0xffff, 16));
 }
 
+static void test_target_list_and_reset_images(void)
+{
+	static const struct part hdr_parts[] = {
+		PART(0x00, "\x0c\x00\x0f\x00\x44\x33\x22\x11\x01\x00\x00\x00"),
+	};
+	const struct pm8011_target_list_header hdr = {
+		.count = htole16(0x000c),
+		.total_targets = htole16(0x000f),
+		.generation = htole32(0x11223344),
+		.flags = htole32(PM8011_TARGET_LIST_DISCOVERY_IN_PROGRESS),
+	};
+	static const struct part entry_parts[] = {
+		PART(0x00, "\x12\x00\x02\x09\x00\x0f\x07\x01"),
+		PART(0x08, "\x78\x56\x34\x12\x00\xc5\x00\x50"),
+		PART(0x10, "\xbb\xbb\xaa\xaa\x80\x43\x01\x50"),
+		PART(0x18, "\x08\x00"),
+	};
+	const struct pm8011_target_entry entry = {
+		.itct_handle = htole16(0x0012),
+		.protocol = PM8011_PHY_PROTO_SAS_SSP,
+		.link_rate = PM8011_RATE_3_0_GBPS,
+		.port_id = 0,
+		.parent_phy_mask = 0x0f,
+		.expander_phy_id = 7,
+		.flags = PM8011_TARGET_FLAG_BEHIND_EXPANDER,
+		.sas_addr = htole64(0x5000c50012345678ULL),
+		.parent_sas_addr = htole64(0x50014380aaaabbbbULL),
+		.parent_handle = htole16(8),
+	};
+	static const struct part reset_parts[] = {
+		PART(0x00, "\x02"),
+	};
+	const struct pm8011_target_reset_cmd reset = {
+		.action = PM8011_TARGET_HARD_RESET,
+	};
+
+	CHECK(has_image(&hdr, sizeof(hdr), hdr_parts, ARRAY_SIZE(hdr_parts)));
+	CHECK(has_image(&entry, sizeof(entry), entry_parts, ARRAY_SIZE(entry_parts)));
+	CHECK(has_image(&reset, sizeof(reset), reset_parts, ARRAY_SIZE(reset_parts)));
+	CHECK(pm8011_target_list_count(0x000f000cu) == 12);
+	CHECK(pm8011_target_list_total(0x000f000cu) == 15);
+	CHECK(PM8011_IOC_TARGET_LIST == 0xc018500eu);
+	CHECK(PM8011_IOC_TARGET_RESET == 0xc010500fu);
+}
+
 int main(void)
 {
 	test_cfg_table_image();
@@ -699,6 +746,7 @@ int main(void)
 	test_ssp_exec_image();
 	test_ssp_tmf_image();
 	test_smp_exec_image();
+	test_target_list_and_reset_images();
 	test_log_ring_header_image();
 	test_extract_log();
 	test_flash_info_image();

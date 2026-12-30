@@ -13,11 +13,12 @@ use pm8011_image::{BOOTBLOCK_SIZE, FirmwareImage, verify_checksums};
 use pm8011_proto::flash::{
     BANK_DATA, FlashBank, FlashInfoData, MX29LV640EB_DEVICE, MX29LV640EB_MANUFACTURER, SECTOR_SIZE,
 };
-use pm8011_proto::sas::WCS_SIZE;
+use pm8011_proto::sas::{LinkRate, MAX_PHYS, NO_PORT, PhyProtocol, TargetEntry, TargetListHeader, WCS_SIZE};
 
 use crate::bmic::EmbeddedPolicy;
 use crate::client::{
-    Client, ClientError, FlashBackend, FlashRange, Session, printable, read_flash_range, switch_bank_checked,
+    Client, ClientError, FlashBackend, FlashRange, Session, TargetList, printable, read_flash_range,
+    switch_bank_checked,
 };
 use crate::transport::{BarTransport, TransportError};
 
@@ -215,6 +216,66 @@ pub(crate) fn update_inactive_with<B: FlashBackend>(
     }
     switch_bank_checked(&mut backend, target, embedded)?;
     print(out, &format!("Sectors written: {total}. Bank {number} selected for next start\n"))
+}
+
+/// Formats the response of `TARGET_LIST`: header metadata and a table of all direct-attach and expander targets.
+pub(crate) fn describe_target_list(list: &TargetList) -> String {
+    let discovery = if list.header.flags & TargetListHeader::DISCOVERY_IN_PROGRESS != 0 { "yes" } else { "no" };
+    let mut text = format!(
+        "generation: {}, total_targets: {}, discovery_in_progress: {discovery}\n\
+         handle proto    rate port phy_mask exp_phy flags        sas_addr         parent_sas_addr\n",
+        list.header.generation, list.header.total_targets
+    );
+    for entry in &list.entries {
+        let proto = match PhyProtocol::from_raw(entry.protocol) {
+            Some(PhyProtocol::None) => "-",
+            Some(PhyProtocol::Sata) => "sata",
+            Some(PhyProtocol::SasSsp) => "sas",
+            Some(PhyProtocol::SasExpander) => "expander",
+            None => "?",
+        };
+        let rate = match LinkRate::from_raw(entry.link_rate) {
+            Some(LinkRate::Unknown) => "-",
+            Some(LinkRate::Gen1) => "1.5G",
+            Some(LinkRate::Gen2) => "3.0G",
+            Some(LinkRate::Gen3) => "6.0G",
+            None => "?",
+        };
+        let port = if entry.port_id != NO_PORT && usize::from(entry.port_id) < MAX_PHYS {
+            entry.port_id.to_string()
+        } else {
+            "-".to_owned()
+        };
+        let phy_mask = format!("0x{:02x}", entry.parent_phy_mask);
+        let flags = format_target_flags(entry.flags);
+        text += &format!(
+            "{:<6} {:<8} {:<4} {:<4} {:<8} {:<7} {:<12} {:016x} {:016x}\n",
+            entry.itct_handle,
+            proto,
+            rate,
+            port,
+            phy_mask,
+            entry.expander_phy_id,
+            flags,
+            entry.sas_addr,
+            entry.parent_sas_addr
+        );
+    }
+    text
+}
+
+fn format_target_flags(raw: u8) -> String {
+    let mut parts = Vec::new();
+    if raw & TargetEntry::DIRECT_ATTACH != 0 {
+        parts.push("direct");
+    }
+    if raw & TargetEntry::BEHIND_EXPANDER != 0 {
+        parts.push("exp");
+    }
+    if raw & TargetEntry::NCQ_CAPABLE != 0 {
+        parts.push("ncq");
+    }
+    if parts.is_empty() { "-".to_owned() } else { parts.join(",") }
 }
 
 /// Returns the lines about the chip and both banks.
@@ -491,5 +552,84 @@ mod tests {
         let backend = OverflowGeometryBackend { ila: img[..0x1_0000].to_vec() };
         let error = update_inactive_with(|| Ok(backend), &file.0, EmbeddedPolicy::Refuse, &mut Vec::new()).unwrap_err();
         assert!(matches!(error, CardError::UnsupportedGeometry { bank_size: 0x8000_0000, .. }), "{error}");
+    }
+
+    #[test]
+    fn describe_target_list_formats_header_and_direct_and_expander_rows() {
+        use pm8011_proto::sas::{LinkRate, NO_HANDLE, NO_PORT, PhyProtocol, TargetEntry, TargetListHeader};
+
+        use super::describe_target_list;
+        use crate::client::TargetList;
+
+        let list = TargetList {
+            header: TargetListHeader {
+                count: 3,
+                total_targets: 4,
+                generation: 7,
+                flags: TargetListHeader::DISCOVERY_IN_PROGRESS,
+                reserved: 0,
+            },
+            entries: vec![
+                TargetEntry {
+                    itct_handle: 8,
+                    protocol: PhyProtocol::SasExpander as u8,
+                    link_rate: LinkRate::Gen3 as u8,
+                    port_id: 0,
+                    parent_phy_mask: 0x0f,
+                    expander_phy_id: 0,
+                    flags: TargetEntry::DIRECT_ATTACH,
+                    sas_addr: 0x5001_4380_aaaa_bbbb,
+                    parent_sas_addr: 0,
+                    parent_handle: NO_HANDLE,
+                    reserved: [0; 6],
+                },
+                TargetEntry {
+                    itct_handle: 11,
+                    protocol: PhyProtocol::SasSsp as u8,
+                    link_rate: LinkRate::Gen2 as u8,
+                    port_id: 0,
+                    parent_phy_mask: 0x0f,
+                    expander_phy_id: 7,
+                    flags: TargetEntry::BEHIND_EXPANDER,
+                    sas_addr: 0x5000_c500_1234_5678,
+                    parent_sas_addr: 0x5001_4380_aaaa_bbbb,
+                    parent_handle: 8,
+                    reserved: [0; 6],
+                },
+                TargetEntry {
+                    itct_handle: 12,
+                    protocol: PhyProtocol::Sata as u8,
+                    link_rate: LinkRate::Gen3 as u8,
+                    port_id: NO_PORT,
+                    parent_phy_mask: 0x0f,
+                    expander_phy_id: 8,
+                    flags: TargetEntry::BEHIND_EXPANDER | TargetEntry::NCQ_CAPABLE,
+                    sas_addr: 0x5001_4380_aaaa_bb08,
+                    parent_sas_addr: 0x5001_4380_aaaa_bbbb,
+                    parent_handle: 8,
+                    reserved: [0; 6],
+                },
+            ],
+        };
+        let text = describe_target_list(&list);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "generation: 7, total_targets: 4, discovery_in_progress: yes");
+        assert_eq!(
+            lines[1],
+            "handle proto    rate port phy_mask exp_phy flags        sas_addr         parent_sas_addr"
+        );
+        assert_eq!(
+            lines[2],
+            "8      expander 6.0G 0    0x0f     0       direct       50014380aaaabbbb 0000000000000000"
+        );
+        assert_eq!(
+            lines[3],
+            "11     sas      3.0G 0    0x0f     7       exp          5000c50012345678 50014380aaaabbbb"
+        );
+        assert_eq!(
+            lines[4],
+            "12     sata     6.0G -    0x0f     8       exp,ncq      50014380aaaabb08 50014380aaaabbbb"
+        );
     }
 }

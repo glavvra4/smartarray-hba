@@ -27,6 +27,13 @@ struct pm8011_cdev;
 struct pm8011_hba;
 struct scsi_cmnd;
 
+/* Valid ITCT handle range assigned by firmware (8..255). */
+#define PM8011_MIN_HANDLE		PM8011_MAX_PHYS
+#define PM8011_MAX_HANDLE		255
+
+/* Coherent DMA buffer size for PM8011_OP_TARGET_LIST (16 + 248 * 32 = 7952 B). */
+#define PM8011_TARGET_LIST_BUF_SIZE	8192
+
 /* The slots of a queue that the SCSI host leaves for commands with a waiting caller, the error handling among them */
 #define PM8011_SYNC_SLOTS		8
 
@@ -101,8 +108,8 @@ enum pm8011_target_kind {
 };
 
 /*
- * The bits of pm8011_phy_state.ata_busy: the tags of NCQ, a command that is not queued, a SCSI command that waits for
- * the queued ones to end, and the number of callers in pm8011_wait_claim_unqueued(). While somebody waits, no new
+ * The bits of pm8011_target_state.ata_busy: the tags of NCQ, a command that is not queued, a SCSI command that waits
+ * for the queued ones to end, and the number of callers in pm8011_wait_claim_unqueued(). While somebody waits, no new
  * queued command starts, or a busy disk would never get to the one that is not queued.
  */
 #define PM8011_ATA_TAGS_MASK		0xffffffffULL
@@ -112,21 +119,37 @@ enum pm8011_target_kind {
 #define PM8011_ATA_WANT_UNQUEUED	BIT_ULL(62)
 #define PM8011_ATA_UNQUEUED		BIT_ULL(63)
 
-/* A PHY and the disk on it, which is the SCSI target with the number of the PHY */
-struct pm8011_phy_state {
-	/*
-	 * Read without a lock by the commands, so it is written last, with release. The fields below change only while
-	 * it is PM8011_TARGET_NONE; @handle, @ident.write_cache and the atomics are exceptions.
-	 */
+/*
+ * A SCSI target (direct-attach on scsi_id 0..7, or behind a SAS expander on scsi_id 8..247).
+ *
+ * @kind is read without a lock by queuecommand(), so it is written last with smp_store_release(). Other fields
+ * change only while @kind is PM8011_TARGET_NONE, except @handle, @return_deadline, @ident.write_cache, topology metadata
+ * and atomics.
+ *
+ * A reset takes @handle away, and the disk gets another one when it is found again. Until then its commands have to wait
+ * and not to fail: while @resetting is not 0, or before @return_deadline.
+ */
+struct pm8011_target_state {
+	bool in_use;
+	bool behind_expander;
+	u8 port_id;
+	u8 parent_phy_mask;
+	u8 expander_phy_id;
+	u8 link_rate;
+	u8 flags;
+	u8 probe_retries;		/* consecutive SAS probes without an answer (BUSY/TIMEOUT/ABORTED) */
 	enum pm8011_target_kind kind;
-	u16 handle;
+	u16 handle;			/* ITCT handle (8..255), or 0 when reset/removed */
+	u16 parent_handle;
 	u64 sas_addr;
-	struct pm8011_ata_ident ident;	/* SATA */
+	u64 parent_sas_addr;
+	struct pm8011_ata_ident ident;	/* SATA/STP (direct or behind expander) */
 	atomic64_t ata_busy;		/* a SATA disk takes either queued commands or a single other one */
 	unsigned long want_unqueued_at;	/* jiffies when PM8011_ATA_WANT_UNQUEUED was set, to avoid stale lock */
 	atomic_t inflight;		/* SCSI commands the controller has */
-	atomic_t resetting;		/* resets that wait for the disk to come back: a rescan leaves the PHY alone */
-	atomic_t resets;		/* resets that have ended: a table of the PHYs from before one is out of date */
+	atomic_t resetting;		/* resets waiting for the disk to come back: rescan leaves the target alone */
+	atomic_t resets;		/* resets that have ended: a snapshot from before one is out of date */
+	unsigned long return_deadline;	/* jiffies until which link_work may bring the disk back after a reset, or 0 */
 };
 
 /* The values are those of enum pm8011_uapi_state. */
@@ -178,11 +201,16 @@ struct pm8011_hba {
 	/* pm8011_scsi.c; NULL and zeros when the firmware has no SAS */
 	struct Scsi_Host *shost;
 	bool scsi_ready;		/* the fields below are valid; read by pm8011_disks_ready() */
+	bool discovery_in_progress;	/* last TARGET_LIST reported expander discovery in progress */
+	bool probes_pending;		/* a SAS target waits for another probe, or a disk is not back after a reset yet */
 	struct mutex rescan_lock;	/* taken before SCSI commands: never by the error handling */
 	struct mutex phy_info_lock;	/* @phy_info */
 	struct pm8011_phy_info_table *phy_info;
 	dma_addr_t phy_info_dma;
-	struct pm8011_phy_state phys[PM8011_MAX_PHYS];
+	struct mutex target_list_lock;	/* @target_list_buf */
+	void *target_list_buf;
+	dma_addr_t target_list_dma;
+	struct pm8011_target_state *targets;	/* PM8011_MAX_TARGETS entries */
 	struct delayed_work link_work;	/* looks for disks until @link_deadline */
 	unsigned long link_deadline;
 };
@@ -196,6 +224,11 @@ static inline bool pm8011_has_cap(const struct pm8011_hba *hba, u64 caps)
 static inline bool pm8011_has_disks(const struct pm8011_hba *hba)
 {
 	return pm8011_has_cap(hba, PM8011_CAP_SAS_STP | PM8011_CAP_SAS_SSP);
+}
+
+static inline bool pm8011_has_expander(const struct pm8011_hba *hba)
+{
+	return pm8011_has_cap(hba, PM8011_CAP_EXPANDER);
 }
 
 static inline bool pm8011_is_live(const struct pm8011_hba *hba)
@@ -257,6 +290,13 @@ int pm8011_slot_issue(struct pm8011_queue *q, struct pm8011_cmd_slot *slot, cons
  */
 int pm8011_exec_cqe(struct pm8011_queue *q, const struct pm8011_sqe *sqe, struct pm8011_cqe *cqe);
 
+/*
+ * pm8011_exec_cqe() for STP_EXEC, SSP_EXEC and SMP_EXEC with another limit of time than that of a disk that spins up.
+ * After @timeout_ms the target is reset, and the command usually ends with PM8011_SC_ABORTED in @cqe.
+ */
+int pm8011_exec_disk_cqe(struct pm8011_queue *q, const struct pm8011_sqe *sqe, unsigned int timeout_ms,
+			 struct pm8011_cqe *cqe);
+
 /**
  * pm8011_exec() - runs a command and waits for its success
  * @q: the queue
@@ -280,6 +320,19 @@ int pm8011_phy_control(struct pm8011_hba *hba, u16 phy_id, u8 action);
 int pm8011_phy_control_cqe(struct pm8011_hba *hba, u16 phy_id, u8 action, u8 rate_mask, struct pm8011_cqe *cqe);
 
 /*
+ * Reads PM8011_OP_TARGET_LIST into @buf (@len in 16..8192 bytes) using an 8192 B coherent DMA buffer.
+ * Leaves the completion status to the caller; on PM8011_SC_OK sets *@written (when non-NULL) to bytes copied.
+ * May sleep.
+ */
+int pm8011_cmd_target_list(struct pm8011_hba *hba, void *buf, size_t len, struct pm8011_cqe *cqe, u32 *written);
+
+/*
+ * Issues PM8011_OP_TARGET_RESET for ITCT @handle with @action (enum pm8011_target_reset_action).
+ * Leaves the completion status to the caller. May sleep.
+ */
+int pm8011_cmd_target_reset(struct pm8011_hba *hba, u16 handle, u8 action, struct pm8011_cqe *cqe);
+
+/*
  * Sends @len bytes to the controller and back. When the status of @cqe is a success, checks every byte and the CRC-32
  * the controller has counted from @seed, the CRC-32 of the data before; returns -EIO for a difference. May sleep.
  */
@@ -301,7 +354,8 @@ void pm8011_aen_arm(struct pm8011_hba *hba);
  * pm8011_reset_controller() - ends every command with -ECANCELED and starts the queues again
  * @hba: the controller, LIVE or FAULTED
  *
- * May sleep. After a failure the controller is FAULTED, and another reset may be tried.
+ * May sleep. After a failure the controller is FAULTED, and another reset may be tried. After success the commands of the
+ * disks wait until pm8011_link_work() finds the disks again or their time is over.
  */
 int pm8011_reset_controller(struct pm8011_hba *hba);
 
@@ -346,6 +400,9 @@ void pm8011_link_work(struct work_struct *work);
 /* Follows the links for some time in the background. Does nothing without a SCSI host. Any process context. */
 void pm8011_scsi_await_links(struct pm8011_hba *hba);
 
+/* Refreshes links immediately via link_work and keeps polling until the deadline. Any process context. */
+void pm8011_scsi_await_links_now(struct pm8011_hba *hba);
+
 /* Whether SCSI has any device of the controller. May sleep. */
 bool pm8011_scsi_has_devices(struct pm8011_hba *hba);
 
@@ -356,30 +413,42 @@ bool pm8011_scsi_has_devices(struct pm8011_hba *hba);
 int pm8011_scsi_phy_control(struct pm8011_hba *hba, u16 phy_id, u8 action, u8 rate_mask, struct pm8011_cqe *cqe);
 
 /*
- * Asks the disk on a PHY who it is: IDENTIFY DEVICE for PM8011_PHY_PROTO_SATA, INQUIRY for PM8011_PHY_PROTO_SAS_SSP.
- * @data has PM8011_ATA_IDENT_SIZE bytes and gets @resp_len of them; after an error of a SAS disk they are its sense
- * data. The status is left to the caller. May sleep.
+ * pm8011_cmd_target_reset() for the administrator: synchronizes with rescan, waits for the target after reset and
+ * rescans if needed. May sleep.
  */
-int pm8011_scsi_probe_disk(struct pm8011_hba *hba, u16 phy_id, enum pm8011_phy_protocol protocol, u8 *data,
+int pm8011_scsi_target_reset(struct pm8011_hba *hba, u16 handle, u8 action, struct pm8011_cqe *cqe);
+
+/*
+ * Asks the disk on a direct PHY (0..7) or ITCT handle (8..255) who it is: IDENTIFY DEVICE for PM8011_PHY_PROTO_SATA,
+ * INQUIRY for PM8011_PHY_PROTO_SAS_SSP. @data has PM8011_ATA_IDENT_SIZE bytes and gets @resp_len of them; after an
+ * error of a SAS disk they are its sense data. The status is left to the caller. May sleep.
+ */
+int pm8011_scsi_probe_disk(struct pm8011_hba *hba, u16 target_arg, enum pm8011_phy_protocol protocol, u8 *data,
 			   u32 *resp_len, struct pm8011_cqe *cqe);
 
 /* Takes the disks away; the queues must still work, so that the caches of the disks are flushed. May sleep. */
 void pm8011_scsi_remove(struct pm8011_hba *hba);
 
 /*
- * Completes the command of a slot in the state PM8011_SLOT_DONE and returns its PHY; the caller frees the slot and
- * then decrements phy->inflight. Any context, no locks.
+ * Completes the command of a slot in the state PM8011_SLOT_DONE and returns its target; the caller frees the slot and
+ * then decrements target->inflight. Any context, no locks.
  */
-struct pm8011_phy_state *pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot);
+struct pm8011_target_state *pm8011_scsi_complete(struct pm8011_hba *hba, struct pm8011_cmd_slot *slot);
 
-/* Compares the disks with what the PHYs report now, removes the lost ones and adds the new ones. May sleep. */
+/* Compares the disks with what the controller reports now, removes lost ones and adds new ones. May sleep. */
 int pm8011_scsi_rescan(struct pm8011_hba *hba);
 
-/* Synchronizes a PHY hard reset issued outside pm8011_scsi.c with rescan_phy(). */
-void pm8011_scsi_reset_begin(struct pm8011_hba *hba, u16 phy_id);
-void pm8011_scsi_reset_end(struct pm8011_hba *hba, u16 phy_id);
+/*
+ * Synchronizes a reset issued outside pm8011_scsi.c with rescan. In between, and with @is_returning for some time after,
+ * the commands of the target wait for its new handle; the caller then calls pm8011_scsi_await_links(). Any context.
+ */
+void pm8011_scsi_reset_begin(struct pm8011_hba *hba, u16 target_id);
+void pm8011_scsi_reset_end(struct pm8011_hba *hba, u16 target_id, bool is_returning);
 
 /* Prints the table of the PHYs to a page of sysfs. May sleep. */
 ssize_t pm8011_scsi_show_phys(struct pm8011_hba *hba, char *buf);
+
+/* Prints the table of known targets to a page of sysfs. May sleep. */
+ssize_t pm8011_scsi_show_targets(struct pm8011_hba *hba, char *buf);
 
 #endif /* PM8011_HBA_H */

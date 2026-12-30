@@ -166,6 +166,21 @@ struct pm8011_ioc_emergency_switch {
 	__u32 _pad;
 };
 
+struct pm8011_ioc_target_list {
+	__u64 buf_ptr;				/* userspace buffer for pm8011_target_list_header + entries */
+	__u32 buf_len;				/* >= 16, <= 8192 */
+	__u32 written_len;			/* bytes copied to buf_ptr */
+	__u32 fw_status;
+	__u32 fw_detail;
+};
+
+struct pm8011_ioc_target_reset {
+	__u32 target_handle;			/* ITCT handle (8..255) */
+	__u32 action;				/* enum pm8011_target_reset_action (1=link, 2=hard) */
+	__u32 fw_status;
+	__u32 fw_detail;
+};
+
 #define PM8011_IOC_GET_INFO		_IOR(PM8011_IOC_MAGIC, 0x05, struct pm8011_ioc_info)
 #define PM8011_IOC_READ_LOG		_IOWR(PM8011_IOC_MAGIC, 0x06, struct pm8011_ioc_log)
 #define PM8011_IOC_IDENTIFY		_IOR(PM8011_IOC_MAGIC, 0x07, struct pm8011_ioc_identify)
@@ -175,6 +190,8 @@ struct pm8011_ioc_emergency_switch {
 #define PM8011_IOC_LOAD_WCS		_IOWR(PM8011_IOC_MAGIC, 0x0b, struct pm8011_ioc_load_wcs)
 #define PM8011_IOC_PHY_PROBE_DISK	_IOWR(PM8011_IOC_MAGIC, 0x0c, struct pm8011_ioc_phy_probe)
 #define PM8011_IOC_EMERGENCY_SWITCH_BANK _IOWR(PM8011_IOC_MAGIC, 0x0d, struct pm8011_ioc_emergency_switch)
+#define PM8011_IOC_TARGET_LIST		_IOWR(PM8011_IOC_MAGIC, 0x0e, struct pm8011_ioc_target_list)
+#define PM8011_IOC_TARGET_RESET		_IOWR(PM8011_IOC_MAGIC, 0x0f, struct pm8011_ioc_target_reset)
 
 #define PM8011_IOC_FLASH_INFO		_IOR(PM8011_IOC_MAGIC, 0x01, struct pm8011_ioc_flash_info)
 #define PM8011_IOC_FLASH_READ		_IOWR(PM8011_IOC_MAGIC, 0x02, struct pm8011_ioc_flash_rw)
@@ -242,5 +259,18 @@ PM8011_UAPI_ASSERT_SIZE(pm8011_ioc_emergency_switch, 16);
 PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_emergency_switch, magic, 1);
 PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_emergency_switch, last_error, 4);
 PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_emergency_switch, fw_state, 8);
+
+PM8011_UAPI_ASSERT_SIZE(pm8011_ioc_target_list, 24);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_list, buf_ptr, 0);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_list, buf_len, 8);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_list, written_len, 12);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_list, fw_status, 16);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_list, fw_detail, 20);
+
+PM8011_UAPI_ASSERT_SIZE(pm8011_ioc_target_reset, 16);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_reset, target_handle, 0);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_reset, action, 4);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_reset, fw_status, 8);
+PM8011_UAPI_ASSERT_OFFSET(pm8011_ioc_target_reset, fw_detail, 12);
 
 #endif /* PM8011_UAPI_H */

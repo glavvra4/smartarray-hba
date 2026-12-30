@@ -8,9 +8,12 @@ use std::path::Path;
 use pm8011_proto::cfg::IdentifyData;
 use pm8011_proto::flash::{FlashBank, SWITCH_MAGIC};
 use pm8011_proto::queue::{Opcode, StatusCode};
-use pm8011_proto::sas::{PhyAction, PhyInfoTable, WCS_SIZE};
+use pm8011_proto::sas::{PhyAction, PhyInfoTable, TargetResetAction, WCS_SIZE};
 
-use crate::client::{AtaIdentity, ClientError, EchoReport, FirmwareLog, PhyId, ScsiIdentity, WcsReport};
+use crate::client::{
+    AtaIdentity, ClientError, EchoReport, FirmwareLog, PhyId, ScsiIdentity, TARGET_LIST_BUF_SIZE, TargetHandle,
+    TargetId, TargetList, WcsReport,
+};
 use crate::sys::{self, IocInfo};
 use crate::transport::{TransportError, failed};
 
@@ -35,6 +38,8 @@ pub(crate) trait KernelCardIo {
     fn probe_disk(&self, phy_id: u32, protocol: u32) -> io::Result<((u32, u32), [u8; 512], u32)>;
     fn load_wcs(&self, microcode: &[u8; WCS_SIZE]) -> io::Result<((u32, u32), u32, u32)>;
     fn emergency_switch(&self, bank: u8, magic: [u8; 3]) -> io::Result<(u32, u32)>;
+    fn target_list(&self, out: &mut [u8]) -> io::Result<((u32, u32), usize)>;
+    fn target_reset(&self, target_handle: u32, action: u32) -> io::Result<(u32, u32)>;
 }
 
 impl KernelCardIo for File {
@@ -72,6 +77,14 @@ impl KernelCardIo for File {
 
     fn emergency_switch(&self, bank: u8, magic: [u8; 3]) -> io::Result<(u32, u32)> {
         sys::emergency_switch_ioctl(self, bank, magic)
+    }
+
+    fn target_list(&self, out: &mut [u8]) -> io::Result<((u32, u32), usize)> {
+        sys::target_list_ioctl(self, out)
+    }
+
+    fn target_reset(&self, target_handle: u32, action: u32) -> io::Result<(u32, u32)> {
+        sys::target_reset_ioctl(self, target_handle, action)
     }
 }
 
@@ -168,22 +181,44 @@ impl<I: KernelCardIo> KernelCard<I> {
         check_status(opcode, status)
     }
 
-    /// Asks a SATA disk who it is.
-    pub(crate) fn sat_identify(&self, phy: PhyId) -> Result<AtaIdentity, ClientError> {
-        AtaIdentity::parse(&self.probe_disk(Opcode::StpExec, phy, PROBE_SATA_IDENTIFY, 512)?)
+    /// Asks a SATA disk who it is (by HBA PHY `0..=7` or ITCT handle `8..=255`).
+    pub(crate) fn sat_identify(&self, target: TargetId) -> Result<AtaIdentity, ClientError> {
+        AtaIdentity::parse(&self.probe_disk(Opcode::StpExec, target, PROBE_SATA_IDENTIFY, 512)?)
     }
 
-    /// Asks a SAS disk who it is.
-    pub(crate) fn scsi_inquiry(&self, phy: PhyId) -> Result<ScsiIdentity, ClientError> {
-        let data = self.probe_disk(Opcode::SspExec, phy, PROBE_SAS_INQUIRY, 36)?;
+    /// Asks a SAS disk who it is (by HBA PHY `0..=7` or ITCT handle `8..=255`).
+    pub(crate) fn scsi_inquiry(&self, target: TargetId) -> Result<ScsiIdentity, ClientError> {
+        let data = self.probe_disk(Opcode::SspExec, target, PROBE_SAS_INQUIRY, 36)?;
         data.first_chunk().map(ScsiIdentity::parse).ok_or(ClientError::ShortData { missing: 36 })
     }
 
     /// Returns the answer of a disk, which must have at least `needed` bytes.
-    fn probe_disk(&self, opcode: Opcode, phy: PhyId, protocol: u32, needed: u32) -> Result<[u8; 512], ClientError> {
-        let (status, data, len) = self.0.probe_disk(phy.number(), protocol).map_err(request_failed(opcode))?;
+    fn probe_disk(
+        &self,
+        opcode: Opcode,
+        target: TargetId,
+        protocol: u32,
+        needed: u32,
+    ) -> Result<[u8; 512], ClientError> {
+        let (status, data, len) = self.0.probe_disk(target.number(), protocol).map_err(request_failed(opcode))?;
         check_status(opcode, status)?;
         if len < needed { Err(ClientError::ShortData { missing: needed - len }) } else { Ok(data) }
+    }
+
+    /// Runs `TARGET_LIST`.
+    pub(crate) fn target_list(&self) -> Result<TargetList, ClientError> {
+        let opcode = Opcode::TargetList;
+        let mut buf = vec![0_u8; TARGET_LIST_BUF_SIZE];
+        let (status, written) = self.0.target_list(&mut buf).map_err(request_failed(opcode))?;
+        check_status(opcode, status)?;
+        TargetList::parse(&buf[..written])
+    }
+
+    /// Runs `TARGET_RESET` on one target identified by ITCT handle (`8..=255`).
+    pub(crate) fn target_reset(&self, handle: TargetHandle, action: TargetResetAction) -> Result<(), ClientError> {
+        let opcode = Opcode::TargetReset;
+        let status = self.0.target_reset(handle.number(), action as u32).map_err(request_failed(opcode))?;
+        check_status(opcode, status)
     }
 
     /// Runs `LOAD_WCS`; the module then starts the disks.
@@ -211,15 +246,20 @@ mod tests {
     use pm8011_proto::cfg::IdentifyData;
     use pm8011_proto::flash::FlashBank;
     use pm8011_proto::queue::{Opcode, StatusCode};
-    use pm8011_proto::sas::{PhyAction, PhyControlCmd, PhyInfoTable, WCS_SIZE};
+    use pm8011_proto::sas::{
+        LinkRate, PhyAction, PhyControlCmd, PhyInfoTable, PhyProtocol, TargetEntry, TargetListHeader,
+        TargetResetAction, WCS_SIZE,
+    };
 
     use super::{KernelCard, KernelCardIo, check_status, request_failed, switch_failed};
-    use crate::client::{ClientError, PhyId};
+    use crate::client::{ClientError, PhyId, TargetHandle, TargetId};
     use crate::sys::IocInfo;
 
     struct MockCardIo {
         log: &'static [u8],
         phy_control_call: RefCell<Option<(u32, u32, u32)>>,
+        target_reset_call: RefCell<Option<(u32, u32)>>,
+        probe_target_call: RefCell<Option<(u32, u32)>>,
         emergency_result: (u32, u32),
         fail_errno: Option<i32>,
     }
@@ -229,6 +269,8 @@ mod tests {
             Self {
                 log: b"hello\n",
                 phy_control_call: RefCell::new(None),
+                target_reset_call: RefCell::new(None),
+                probe_target_call: RefCell::new(None),
                 emergency_result: (0, 0x504d_0002),
                 fail_errno: None,
             }
@@ -280,8 +322,9 @@ mod tests {
             Ok((0, 0))
         }
 
-        fn probe_disk(&self, _phy_id: u32, protocol: u32) -> io::Result<((u32, u32), [u8; 512], u32)> {
+        fn probe_disk(&self, phy_id: u32, protocol: u32) -> io::Result<((u32, u32), [u8; 512], u32)> {
             self.maybe_fail()?;
+            *self.probe_target_call.borrow_mut() = Some((phy_id, protocol));
             let mut data = [0_u8; 512];
             if protocol == 2 {
                 data[8..16].copy_from_slice(b"HP      ");
@@ -301,6 +344,33 @@ mod tests {
         fn emergency_switch(&self, _bank: u8, _magic: [u8; 3]) -> io::Result<(u32, u32)> {
             self.maybe_fail()?;
             Ok(self.emergency_result)
+        }
+
+        fn target_list(&self, out: &mut [u8]) -> io::Result<((u32, u32), usize)> {
+            self.maybe_fail()?;
+            let hdr = TargetListHeader { count: 1, total_targets: 1, generation: 5, flags: 0, reserved: 0 };
+            let entry = TargetEntry {
+                itct_handle: 11,
+                protocol: PhyProtocol::SasSsp as u8,
+                link_rate: LinkRate::Gen3 as u8,
+                port_id: 0,
+                parent_phy_mask: 0x0f,
+                expander_phy_id: 7,
+                flags: TargetEntry::BEHIND_EXPANDER,
+                sas_addr: 0x5000_c500_1234_5678,
+                parent_sas_addr: 0x5001_4380_aaaa_bbbb,
+                parent_handle: 10,
+                reserved: [0; 6],
+            };
+            out[..TargetListHeader::SIZE].copy_from_slice(&hdr.to_bytes());
+            out[TargetListHeader::SIZE..TargetListHeader::SIZE + TargetEntry::SIZE].copy_from_slice(&entry.to_bytes());
+            Ok(((0, 0), TargetListHeader::SIZE + TargetEntry::SIZE))
+        }
+
+        fn target_reset(&self, target_handle: u32, action: u32) -> io::Result<(u32, u32)> {
+            self.maybe_fail()?;
+            *self.target_reset_call.borrow_mut() = Some((target_handle, action));
+            Ok((0, 0))
         }
     }
 
@@ -338,8 +408,15 @@ mod tests {
             *card.0.phy_control_call.borrow(),
             Some((3, PhyAction::Enable as u32, u32::from(PhyControlCmd::RATE_GEN3)))
         );
-        assert_eq!(card.scsi_inquiry(phy).unwrap().product, "EG0300FARTT");
-        assert_eq!(card.sat_identify(phy).unwrap().sectors, 0);
+        assert_eq!(card.scsi_inquiry(TargetId::from(phy)).unwrap().product, "EG0300FARTT");
+        assert_eq!(*card.0.probe_target_call.borrow(), Some((3, 2)));
+        let handle = TargetHandle::new(11).unwrap();
+        assert_eq!(card.sat_identify(TargetId::from(handle)).unwrap().sectors, 0);
+        assert_eq!(*card.0.probe_target_call.borrow(), Some((11, 1)));
+        let list = card.target_list().unwrap();
+        assert_eq!((list.header.generation, list.entries.len(), list.entries[0].itct_handle), (5, 1, 11));
+        card.target_reset(handle, TargetResetAction::HardReset).unwrap();
+        assert_eq!(*card.0.target_reset_call.borrow(), Some((11, TargetResetAction::HardReset as u32)));
         assert_eq!(card.load_wcs(&[0; WCS_SIZE]).unwrap().crc, 0x9abc_28a7);
         assert_eq!(card.emergency_switch_bank(FlashBank::First).unwrap(), 0x504d_0002);
     }
@@ -349,6 +426,11 @@ mod tests {
         let card = KernelCard::with_io(MockCardIo { fail_errno: Some(95), ..MockCardIo::default() });
         assert!(matches!(card.read_log(), Err(ClientError::NoLog)));
         assert!(matches!(card.echo_dma(64), Err(ClientError::Unsupported(Opcode::EchoDma))));
+        assert!(matches!(card.target_list(), Err(ClientError::Unsupported(Opcode::TargetList))));
+        assert!(matches!(
+            card.target_reset(TargetHandle::new(8).unwrap(), TargetResetAction::LinkReset),
+            Err(ClientError::Unsupported(Opcode::TargetReset))
+        ));
         assert!(matches!(card.emergency_switch_bank(FlashBank::First), Err(ClientError::NoEmergencySwitch)));
 
         let card = KernelCard::with_io(MockCardIo { emergency_result: (0x22, 0x504d_0002), ..MockCardIo::default() });

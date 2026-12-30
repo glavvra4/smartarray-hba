@@ -30,7 +30,7 @@ typedef uint64_t __le64;
 #endif
 
 #define PM8011_PROTO_MAJOR		1
-#define PM8011_PROTO_MINOR		2
+#define PM8011_PROTO_MINOR		3
 
 #define PM8011_MAX_QUEUES		16
 #define PM8011_MIN_QUEUE_DEPTH		16
@@ -93,6 +93,7 @@ typedef uint64_t __le64;
 #define PM8011_CAP_FLASH_OPS		(1ULL << 9)
 #define PM8011_CAP_EMERGENCY_BANK_SWITCH	(1ULL << 10)
 #define PM8011_CAP_AEN			(1ULL << 11)
+#define PM8011_CAP_EXPANDER		(1ULL << 12)
 
 /* pm8011_cfg_table.host_features; neither bit: one vector, MSI or INTx */
 #define PM8011_FEAT_MSIX		(1ULL << 0)
@@ -252,6 +253,8 @@ enum pm8011_opcode {
 	PM8011_OP_ASYNC_EVENT		= 0x0005,
 	PM8011_OP_PHY_INFO		= 0x0010,
 	PM8011_OP_PHY_CONTROL		= 0x0011,
+	PM8011_OP_TARGET_LIST		= 0x0012,
+	PM8011_OP_TARGET_RESET		= 0x0013,
 	PM8011_OP_STP_EXEC		= 0x0020,
 	PM8011_OP_SSP_EXEC		= 0x0021,
 	PM8011_OP_SSP_TMF		= 0x0022,
@@ -435,6 +438,13 @@ enum pm8011_phy_protocol {
 #define PM8011_PHY_ENABLED		(1u << 1)
 #define PM8011_PHY_NCQ_CAPABLE		(1u << 2)
 
+#define PM8011_MAX_TARGETS		248
+#define PM8011_NO_PORT			0xffu
+#define PM8011_SMP_MIN_REQUEST_LEN	4
+#define PM8011_SMP_MAX_INLINE_REQUEST	52
+#define PM8011_SMP_MAX_REQUEST_LEN	1028
+#define PM8011_SMP_MAX_RESPONSE_LEN	1028
+
 struct pm8011_phy_info_entry {
 	u8 phy_id;
 	u8 link_state;
@@ -448,7 +458,9 @@ struct pm8011_phy_info_entry {
 	__le32 loss_of_sync_count;
 	__le32 phy_reset_failed_count;
 	u8 sata_sig_fis[PM8011_FIS_SIZE];
-	u8 reserved[12];
+	u8 port_id;
+	u8 port_phy_mask;
+	u8 reserved[10];
 };
 
 /* The data of PHY_INFO */
@@ -566,6 +578,50 @@ enum pm8011_tmf_response {
 struct pm8011_smp_exec_cmd {
 	__le32 resp_len;
 	u8 reserved[28];
+};
+
+/* pm8011_target_list_header.flags */
+#define PM8011_TARGET_LIST_DISCOVERY_IN_PROGRESS	(1u << 0)
+
+/* Header of PM8011_OP_TARGET_LIST DMA response buffer */
+struct pm8011_target_list_header {
+	__le16 count;
+	__le16 total_targets;
+	__le32 generation;
+	__le32 flags;
+	__le32 reserved;
+};
+
+/* pm8011_target_entry.flags */
+#define PM8011_TARGET_FLAG_BEHIND_EXPANDER	(1u << 0)
+#define PM8011_TARGET_FLAG_NCQ_CAPABLE		(1u << 1)
+#define PM8011_TARGET_FLAG_DIRECT_ATTACH	(1u << 2)
+
+/* One target descriptor in PM8011_OP_TARGET_LIST */
+struct pm8011_target_entry {
+	__le16 itct_handle;
+	u8 protocol;
+	u8 link_rate;
+	u8 port_id;
+	u8 parent_phy_mask;
+	u8 expander_phy_id;
+	u8 flags;
+	__le64 sas_addr;
+	__le64 parent_sas_addr;
+	__le16 parent_handle;
+	u8 reserved[6];
+};
+
+/* pm8011_target_reset_cmd.action */
+enum pm8011_target_reset_action {
+	PM8011_TARGET_LINK_RESET	= 1,
+	PM8011_TARGET_HARD_RESET	= 2,
+};
+
+/* pm8011_sqe.cmd of PM8011_OP_TARGET_RESET */
+struct pm8011_target_reset_cmd {
+	u8 action;
+	u8 reserved[31];
 };
 
 #define PM8011_ASSERT_SIZE(type, size) \
@@ -713,7 +769,9 @@ PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, running_disparity_count, 0x14);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, loss_of_sync_count, 0x18);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, phy_reset_failed_count, 0x1c);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, sata_sig_fis, 0x20);
-PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, reserved, 0x34);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, port_id, 0x34);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, port_phy_mask, 0x35);
+PM8011_ASSERT_OFFSET(pm8011_phy_info_entry, reserved, 0x36);
 
 PM8011_ASSERT_SIZE(pm8011_phy_info_table, 512);
 PM8011_ASSERT_OFFSET(pm8011_phy_info_table, entries, 0x00);
@@ -750,6 +808,30 @@ PM8011_ASSERT_OFFSET(pm8011_ssp_tmf_cmd, reserved1, 0x10);
 PM8011_ASSERT_SIZE(pm8011_smp_exec_cmd, 32);
 PM8011_ASSERT_OFFSET(pm8011_smp_exec_cmd, resp_len, 0x00);
 PM8011_ASSERT_OFFSET(pm8011_smp_exec_cmd, reserved, 0x04);
+
+PM8011_ASSERT_SIZE(pm8011_target_list_header, 16);
+PM8011_ASSERT_OFFSET(pm8011_target_list_header, count, 0x00);
+PM8011_ASSERT_OFFSET(pm8011_target_list_header, total_targets, 0x02);
+PM8011_ASSERT_OFFSET(pm8011_target_list_header, generation, 0x04);
+PM8011_ASSERT_OFFSET(pm8011_target_list_header, flags, 0x08);
+PM8011_ASSERT_OFFSET(pm8011_target_list_header, reserved, 0x0c);
+
+PM8011_ASSERT_SIZE(pm8011_target_entry, 32);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, itct_handle, 0x00);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, protocol, 0x02);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, link_rate, 0x03);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, port_id, 0x04);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, parent_phy_mask, 0x05);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, expander_phy_id, 0x06);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, flags, 0x07);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, sas_addr, 0x08);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, parent_sas_addr, 0x10);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, parent_handle, 0x18);
+PM8011_ASSERT_OFFSET(pm8011_target_entry, reserved, 0x1a);
+
+PM8011_ASSERT_SIZE(pm8011_target_reset_cmd, 32);
+PM8011_ASSERT_OFFSET(pm8011_target_reset_cmd, action, 0x00);
+PM8011_ASSERT_OFFSET(pm8011_target_reset_cmd, reserved, 0x01);
 
 /* The helpers below take and return values in the byte order of the CPU. */
 
@@ -850,6 +932,16 @@ static inline u16 pm8011_aen_phy_mask(u32 detail)
 static inline u8 pm8011_aen_event_flags(u32 detail)
 {
 	return (u8)((detail >> 16) & 0xffu);
+}
+
+static inline u16 pm8011_target_list_count(u32 detail)
+{
+	return (u16)(detail & 0xffffu);
+}
+
+static inline u16 pm8011_target_list_total(u32 detail)
+{
+	return (u16)((detail >> 16) & 0xffffu);
 }
 
 /* The slot after @index; @depth is a power of two here and below */

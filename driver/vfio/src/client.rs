@@ -16,8 +16,9 @@ use pm8011_proto::flash::{EmergencySwitchError, FlashBank, FlashFault};
 use pm8011_proto::queue::{CqCursor, Cqe, Direction, Opcode, QueueDepth, RingState, Sqe, SqeFlags, StatusCode};
 use pm8011_proto::regs::{self, DoorbellWord, FwState};
 use pm8011_proto::sas::{
-    FIS_REG_H2D, FIS_SIZE, MAX_PHYS, MAX_SENSE_SIZE, PhyAction, PhyControlCmd, PhyInfoTable, SspDetail, SspExecCmd,
-    StpDetail, StpExecCmd, StpProtocol, TaskAttribute, WCS_SIZE,
+    FIS_REG_H2D, FIS_SIZE, MAX_PHYS, MAX_SENSE_SIZE, MAX_TARGETS, PhyAction, PhyControlCmd, PhyInfoTable, SspDetail,
+    SspExecCmd, StpDetail, StpExecCmd, StpProtocol, TargetEntry, TargetListHeader, TargetResetAction, TargetResetCmd,
+    TaskAttribute, WCS_SIZE,
 };
 use pm8011_proto::{MIN_QUEUE_DEPTH, PROTO_MAJOR, PROTO_MINOR};
 
@@ -49,6 +50,12 @@ const ATA_IDENTIFY_SIZE: usize = 512;
 const SCSI_CMD_INQUIRY: u8 = 0x12;
 /// The length of the standard INQUIRY data that every device has.
 const INQUIRY_SIZE: usize = 36;
+/// The lowest ITCT target handle (`0..=7` are HBA PHY IDs).
+const MIN_TARGET_HANDLE: u16 = MAX_PHYS as u16;
+/// The highest ITCT target handle (`8..=255`, 248 targets).
+const MAX_TARGET_HANDLE: u16 = MIN_TARGET_HANDLE + MAX_TARGETS as u16 - 1;
+/// Buffer size large enough for `TargetListHeader` plus all [`MAX_TARGETS`] [`TargetEntry`] records (`<= 8192`).
+pub(crate) const TARGET_LIST_BUF_SIZE: usize = TargetListHeader::SIZE + MAX_TARGETS * TargetEntry::SIZE;
 
 /// Why the bench has not got what it asked for.
 #[derive(Debug)]
@@ -226,6 +233,102 @@ impl PhyId {
 impl fmt::Display for PhyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// An ITCT target handle (`8..=255`), identifying a direct-attach or expander-attached target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TargetHandle(u16);
+
+impl TargetHandle {
+    /// Returns the handle when `number` is within `8..=255`.
+    pub(crate) fn new(number: u16) -> Option<Self> {
+        (MIN_TARGET_HANDLE..=MAX_TARGET_HANDLE).contains(&number).then_some(Self(number))
+    }
+
+    /// Returns the handle as a wire `u16`.
+    pub(crate) const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Returns the handle as a `u32` for ioctl requests.
+    pub(crate) const fn number(self) -> u32 {
+        self.0 as u32
+    }
+}
+
+impl fmt::Display for TargetHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A disk target specifier: either an HBA PHY ID (`0..=7`) or an ITCT target handle (`8..=255`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TargetId(u16);
+
+impl TargetId {
+    /// Returns the target ID when `number` is within `0..=255`.
+    pub(crate) fn new(number: u16) -> Option<Self> {
+        (number <= MAX_TARGET_HANDLE).then_some(Self(number))
+    }
+
+    /// Returns whether this target refers to an HBA PHY (`0..=7`) rather than an ITCT handle (`8..=255`).
+    pub(crate) const fn is_phy(self) -> bool {
+        (self.0 as usize) < MAX_PHYS
+    }
+
+    /// Returns the raw `Sqe::target_id` value.
+    pub(crate) const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Returns the value as a `u32` for ioctl requests.
+    pub(crate) const fn number(self) -> u32 {
+        self.0 as u32
+    }
+}
+
+impl From<PhyId> for TargetId {
+    fn from(phy: PhyId) -> Self {
+        Self(u16::from(phy.0))
+    }
+}
+
+impl From<TargetHandle> for TargetId {
+    fn from(handle: TargetHandle) -> Self {
+        Self(handle.0)
+    }
+}
+
+impl fmt::Display for TargetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Parsed response of `TARGET_LIST`: header metadata followed by all returned [`TargetEntry`] descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetList {
+    pub(crate) header: TargetListHeader,
+    pub(crate) entries: Vec<TargetEntry>,
+}
+
+impl TargetList {
+    /// Parses a `TARGET_LIST` buffer (`TargetListHeader` followed by `header.count` [`TargetEntry`] records).
+    pub(crate) fn parse(raw: &[u8]) -> Result<Self, ClientError> {
+        let Some(hdr_bytes) = raw.first_chunk::<{ TargetListHeader::SIZE }>() else {
+            return Err(ClientError::ShortData { missing: (TargetListHeader::SIZE - raw.len()) as u32 });
+        };
+        let header = TargetListHeader::from_bytes(hdr_bytes);
+        let count = usize::from(header.count);
+        let needed = TargetListHeader::SIZE + count * TargetEntry::SIZE;
+        if raw.len() < needed {
+            return Err(ClientError::ShortData { missing: (needed - raw.len()) as u32 });
+        }
+        let (chunks, _) = raw[TargetListHeader::SIZE..needed].as_chunks::<{ TargetEntry::SIZE }>();
+        let entries = chunks.iter().map(TargetEntry::from_bytes).collect();
+        Ok(Self { header, entries })
     }
 }
 
@@ -635,13 +738,44 @@ impl<T: BarTransport> Session<T> {
         Ok(())
     }
 
-    /// Runs IDENTIFY DEVICE on the SATA disk of the PHY.
-    pub(crate) fn sat_identify(&mut self, phy: PhyId) -> Result<AtaIdentity, ClientError> {
+    /// Runs `TARGET_LIST` and returns all direct-attach and expander-attached targets known to the firmware.
+    pub(crate) fn target_list(&mut self) -> Result<TargetList, ClientError> {
+        self.require(Capabilities::EXPANDER, Opcode::TargetList)?;
+        let buffer = self.client.transport.alloc_dma(TARGET_LIST_BUF_SIZE)?;
+        let sqe = Sqe {
+            flags: SqeFlags::new(Direction::FromDevice).raw(),
+            data_len: TARGET_LIST_BUF_SIZE as u32,
+            sgl_addr: buffer.iova(),
+            ..Sqe::zeroed()
+        };
+        let cqe = self.run(sqe, Opcode::TargetList)?;
+        let written = TARGET_LIST_BUF_SIZE.saturating_sub(cqe.residual as usize);
+        let mut raw = vec![0; written];
+        self.client.transport.read_dma(buffer, 0, &mut raw);
+        TargetList::parse(&raw)
+    }
+
+    /// Runs `TARGET_RESET` on one target identified by its ITCT handle (`8..=255`).
+    pub(crate) fn target_reset(&mut self, handle: TargetHandle, action: TargetResetAction) -> Result<(), ClientError> {
+        self.require(Capabilities::EXPANDER, Opcode::TargetReset)?;
+        let cmd = TargetResetCmd { action: action as u8, ..TargetResetCmd::zeroed() };
+        let sqe = Sqe {
+            flags: SqeFlags::new(Direction::None).raw(),
+            target_id: handle.raw(),
+            cmd: cmd.to_bytes(),
+            ..Sqe::zeroed()
+        };
+        self.run(sqe, Opcode::TargetReset)?;
+        Ok(())
+    }
+
+    /// Runs IDENTIFY DEVICE on the SATA disk at `target` (HBA PHY `0..=7` or ITCT handle `8..=255`).
+    pub(crate) fn sat_identify(&mut self, target: TargetId) -> Result<AtaIdentity, ClientError> {
         self.require(Capabilities::SAS_STP, Opcode::StpExec)?;
         let mut cmd = StpExecCmd { protocol: StpProtocol::Pio as u8, ..StpExecCmd::zeroed() };
         cmd.aux_len = FIS_SIZE as u16;
         cmd.fis[..3].copy_from_slice(&[FIS_REG_H2D, FIS_COMMAND, ATA_CMD_IDENTIFY_DEVICE]);
-        let (cqe, code, data, _) = self.read_from_disk(phy, Opcode::StpExec, cmd.to_bytes(), FIS_SIZE)?;
+        let (cqe, code, data, _) = self.read_from_disk(target, Opcode::StpExec, cmd.to_bytes(), FIS_SIZE)?;
         if code == StatusCode::DeviceError {
             let detail = StpDetail::from_raw(cqe.detail);
             return Err(ClientError::Ata { status: detail.status, error: detail.error });
@@ -650,8 +784,8 @@ impl<T: BarTransport> Session<T> {
         AtaIdentity::parse(&data)
     }
 
-    /// Runs INQUIRY on the unit 0 of the SAS disk of the PHY.
-    pub(crate) fn scsi_inquiry(&mut self, phy: PhyId) -> Result<ScsiIdentity, ClientError> {
+    /// Runs INQUIRY on unit 0 of the SAS disk at `target` (HBA PHY `0..=7` or ITCT handle `8..=255`).
+    pub(crate) fn scsi_inquiry(&mut self, target: TargetId) -> Result<ScsiIdentity, ClientError> {
         self.require(Capabilities::SAS_SSP, Opcode::SspExec)?;
         let mut cmd = SspExecCmd {
             task_attr: TaskAttribute::Simple as u8,
@@ -662,7 +796,7 @@ impl<T: BarTransport> Session<T> {
         cmd.cdb[0] = SCSI_CMD_INQUIRY;
         cmd.cdb[4] = INQUIRY_SIZE as u8;
         let aux_len = usize::from(MAX_SENSE_SIZE);
-        let (cqe, code, data, aux) = self.read_from_disk(phy, Opcode::SspExec, cmd.to_bytes(), aux_len)?;
+        let (cqe, code, data, aux) = self.read_from_disk(target, Opcode::SspExec, cmd.to_bytes(), aux_len)?;
         if code == StatusCode::DeviceError {
             let detail = SspDetail::from_raw(cqe.detail);
             let mut sense = vec![0; usize::from(detail.sense_len)];
@@ -700,7 +834,7 @@ impl<T: BarTransport> Session<T> {
     /// Runs a command of a disk that reads `N` bytes. Returns the completion, its code, the data and the second buffer.
     fn read_from_disk<const N: usize>(
         &mut self,
-        phy: PhyId,
+        target: TargetId,
         opcode: Opcode,
         cmd: [u8; 32],
         aux_len: usize,
@@ -709,7 +843,7 @@ impl<T: BarTransport> Session<T> {
         let aux = self.client.transport.alloc_dma(aux_len)?;
         let sqe = Sqe {
             flags: SqeFlags::new(Direction::FromDevice).raw(),
-            target_id: u16::from(phy.0),
+            target_id: target.raw(),
             data_len: N as u32,
             sgl_addr: buffer.iova(),
             aux_addr: aux.iova(),

@@ -80,6 +80,8 @@ const PM8011_IOC_PHY_CONTROL: c_ulong = iowr::<IocPhyControl>(0x0a);
 const PM8011_IOC_LOAD_WCS: c_ulong = iowr::<IocLoadWcs>(0x0b);
 const PM8011_IOC_PHY_PROBE_DISK: c_ulong = iowr::<IocPhyProbe>(0x0c);
 const PM8011_IOC_EMERGENCY_SWITCH_BANK: c_ulong = iowr::<IocEmergencySwitch>(0x0d);
+const PM8011_IOC_TARGET_LIST: c_ulong = iowr::<IocTargetList>(0x0e);
+const PM8011_IOC_TARGET_RESET: c_ulong = iowr::<IocTargetReset>(0x0f);
 
 // The values that driver/linux/tests/test_proto_abi.c checks on the side of C.
 const _: () = {
@@ -90,6 +92,7 @@ const _: () = {
     assert!(PM8011_IOC_PHY_INFO == 0x8208_5009 && PM8011_IOC_PHY_CONTROL == 0xc018_500a);
     assert!(PM8011_IOC_LOAD_WCS == 0xc020_500b && PM8011_IOC_PHY_PROBE_DISK == 0xc218_500c);
     assert!(PM8011_IOC_EMERGENCY_SWITCH_BANK == 0xc010_500d);
+    assert!(PM8011_IOC_TARGET_LIST == 0xc018_500e && PM8011_IOC_TARGET_RESET == 0xc010_500f);
 
     assert!(offset_of!(IocInfo, pci_bus) == 24 && offset_of!(IocInfo, cfg_table) == 32);
     assert!(offset_of!(IocLog, flags) == 16 && offset_of!(IocLog, text_len) == 28);
@@ -97,12 +100,18 @@ const _: () = {
     assert!(offset_of!(IocPhyControl, fw_status) == 12 && offset_of!(IocLoadWcs, fw_status) == 12);
     assert!(offset_of!(IocLoadWcs, capabilities) == 24 && offset_of!(IocPhyProbe, data) == 24);
     assert!(offset_of!(IocEmergencySwitch, last_error) == 4 && offset_of!(IocEmergencySwitch, fw_state) == 8);
+    assert!(offset_of!(IocTargetList, buf_ptr) == 0 && offset_of!(IocTargetList, buf_len) == 8);
+    assert!(offset_of!(IocTargetList, written_len) == 12 && offset_of!(IocTargetList, fw_status) == 16);
+    assert!(offset_of!(IocTargetList, fw_detail) == 20);
+    assert!(offset_of!(IocTargetReset, target_handle) == 0 && offset_of!(IocTargetReset, action) == 4);
+    assert!(offset_of!(IocTargetReset, fw_status) == 8 && offset_of!(IocTargetReset, fw_detail) == 12);
 
     // Explicit size assertions for every UAPI v1/v2 structure, matching driver/linux/pm8011_uapi.h.
     assert!(size_of::<IocFlashInfo>() == 72 && size_of::<IocFlashRw>() == 24 && size_of::<IocFlashSwitch>() == 16);
     assert!(size_of::<IocInfo>() == 288 && size_of::<IocLog>() == 40 && size_of::<IocAnswer<256>>() == 264);
     assert!(size_of::<IocEcho>() == 24 && size_of::<IocAnswer<512>>() == 520 && size_of::<IocPhyControl>() == 24);
     assert!(size_of::<IocLoadWcs>() == 32 && size_of::<IocPhyProbe>() == 536 && size_of::<IocEmergencySwitch>() == 16);
+    assert!(size_of::<IocTargetList>() == 24 && size_of::<IocTargetReset>() == 16);
 };
 
 /// `struct pm8011_ioc_info`.
@@ -224,6 +233,27 @@ struct IocEmergencySwitch {
     last_error: u32,
     fw_state: u32,
     pad: u32,
+}
+
+/// `struct pm8011_ioc_target_list`.
+#[derive(Debug, Default)]
+#[repr(C)]
+struct IocTargetList {
+    buf_ptr: u64,
+    buf_len: u32,
+    written_len: u32,
+    fw_status: u32,
+    fw_detail: u32,
+}
+
+/// `struct pm8011_ioc_target_reset`.
+#[derive(Debug, Default)]
+#[repr(C)]
+struct IocTargetReset {
+    target_handle: u32,
+    action: u32,
+    fw_status: u32,
+    fw_detail: u32,
 }
 
 const PROT_READ: c_int = 1;
@@ -671,6 +701,26 @@ pub(crate) fn emergency_switch_ioctl(file: &File, bank: u8, magic: [u8; 3]) -> i
     Ok((request.last_error, request.fw_state))
 }
 
+/// Runs `TARGET_LIST` and fills `out` with `TargetListHeader` followed by `TargetEntry` records.
+///
+/// Returns `((fw_status, fw_detail), written_len)`.
+pub(crate) fn target_list_ioctl(file: &File, out: &mut [u8]) -> io::Result<((u32, u32), usize)> {
+    let buf_len = u32::try_from(out.len()).map_err(io::Error::other)?;
+    let mut request = IocTargetList { buf_ptr: out.as_mut_ptr() as u64, buf_len, ..IocTargetList::default() };
+    // SAFETY: besides the structure the request writes at most `buf_len` bytes at `buf_ptr`, and `out` has them.
+    unsafe { ioctl_pointer(file, PM8011_IOC_TARGET_LIST, &mut request) }?;
+    let written = out.len().min(request.written_len as usize);
+    Ok(((request.fw_status, request.fw_detail), written))
+}
+
+/// Runs `TARGET_RESET` on an ITCT handle (`8..=255`). Returns `(fw_status, fw_detail)`.
+pub(crate) fn target_reset_ioctl(file: &File, target_handle: u32, action: u32) -> io::Result<(u32, u32)> {
+    let mut request = IocTargetReset { target_handle, action, ..IocTargetReset::default() };
+    // SAFETY: the request takes the structure, whose size is in its number, and does not write past it.
+    unsafe { ioctl_pointer(file, PM8011_IOC_TARGET_RESET, &mut request) }?;
+    Ok((request.fw_status, request.fw_detail))
+}
+
 /// Memory shared with the device: a BAR or a buffer of DMA. Every access is volatile and within the bounds, and a write
 /// to a read-only mapping panics.
 #[derive(Debug)]
@@ -777,7 +827,7 @@ mod tests {
 
     use super::{
         Mapping, SgDirection, flash_info_ioctl, flash_read_ioctl, flash_switch_bank_ioctl, flash_write_sector_ioctl,
-        sg_io,
+        sg_io, target_list_ioctl, target_reset_ioctl,
     };
 
     const ENOTTY: i32 = 25;
@@ -786,14 +836,18 @@ mod tests {
     fn a_file_that_is_no_device_of_the_module_takes_no_command_of_the_flash() {
         let file = File::open("/dev/null").unwrap();
         let mut data = [0x5a; 4];
+        let mut target_buf = [0xa5; 16];
         let errors = [
             flash_info_ioctl(&file).unwrap_err(),
             flash_read_ioctl(&file, 0, &mut data).unwrap_err(),
             flash_write_sector_ioctl(&file, 0x1_0000, &[0; 0x1_0000]).unwrap_err(),
             flash_switch_bank_ioctl(&file, 1, *b"SWB").unwrap_err(),
+            target_list_ioctl(&file, &mut target_buf).unwrap_err(),
+            target_reset_ioctl(&file, 8, 2).unwrap_err(),
         ];
-        assert_eq!(errors.map(|error| error.raw_os_error()), [Some(ENOTTY); 4]);
+        assert_eq!(errors.map(|error| error.raw_os_error()), [Some(ENOTTY); 6]);
         assert_eq!(data, [0x5a; 4]);
+        assert_eq!(target_buf, [0xa5; 16]);
     }
 
     #[test]
