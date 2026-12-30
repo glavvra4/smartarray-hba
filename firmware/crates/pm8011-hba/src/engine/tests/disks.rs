@@ -124,15 +124,20 @@ impl RxSlot {
         Self { head, prefix: *prefix, inline: vec![0xee; 28], buffer: rest.to_vec() }
     }
 
-    /// Returns an SMP response, which is split as a FIS is.
-    fn smp(response: &[u8]) -> Self {
-        let slot = Self::sata(response);
+    /// Returns what an expander sends: an SMP response or a FIS of a disk behind it. Both are split as a FIS is, and
+    /// the bit 16 says that the link is a SAS one.
+    fn expander(frame: &[u8]) -> Self {
+        let slot = Self::sata(frame);
         Self { head: [slot.head[0] | (1 << 16), slot.head[1]], ..slot }
     }
 
     /// Returns the answer to a command: a FIS by its first byte, or the response of a SAS device.
-    fn answer(frame: &[u8]) -> Self {
-        if matches!(frame.first(), Some(0x34 | 0xa1)) { Self::sata(frame) } else { Self::ssp(frame) }
+    fn answer(frame: &[u8], is_behind_expander: bool) -> Self {
+        match frame.first() {
+            Some(0x34 | 0xa1) if is_behind_expander => Self::expander(frame),
+            Some(0x34 | 0xa1) => Self::sata(frame),
+            _ => Self::ssp(frame),
+        }
     }
 }
 
@@ -553,14 +558,16 @@ impl Disks {
     /// Lets the engine see the result of a command: the opcode 0, the PHY, the number of the command and the frame.
     fn answer(&mut self, phy: u32, iost: u32, status: u32, frame: &[u8]) {
         let has_frame = if frame.is_empty() { 0 } else { 1 << 31 };
-        self.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::answer(frame));
+        // Only a device attached directly has its tag in the registers of the PHY.
+        let is_behind_expander = self.chip.borrow().sata_itct[phy as usize] == 0;
+        self.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::answer(frame, is_behind_expander));
         self.event([phy << 8, iost << 16, status | has_frame, 0x47_8060]);
     }
 
     /// Delivers an SMP response via hardware `hdr+0x2c` (first 4 bytes) + `0x7f` buffer (remaining bytes) with IMQ
     /// `opcode == 3` and `status == 0x8001_0040`.
     fn smp_answer(&mut self, phy: u32, itct: u32, iost: u32, response: &[u8]) {
-        self.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::smp(response));
+        self.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::expander(response));
         self.event([(3 << 1) | (phy << 8), (iost << 16) | itct, IMQ_SMP_RESPONSE_STATUS, 0x47_8060]);
     }
 
@@ -1424,6 +1431,66 @@ fn a_fis_that_the_host_asks_for_comes_whole() {
 }
 
 #[test]
+fn a_disk_behind_an_expander_answers_with_a_whole_fis_or_its_command_fails() {
+    const ABORTED: [u8; 20] = [0x34, 0, 0x51, 4, 1, 2, 3, 0x40, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    let mut disks = setup_wide_port_expander();
+    // The handle 12 is the first SATA disk behind the expander.
+    let mut sqe = Sqe { target_id: 12, aux_addr: ANSWER, ..ata(4, 0x40) };
+    (sqe.cmd[0x16], sqe.cmd[0x18]) = (20, 1);
+    for (code, fis, status, detail, written) in [
+        (0x200, &SIGNATURE[..], StatusCode::Ok, 0x0014_0150, SIGNATURE),
+        (0x100, &ABORTED[..], StatusCode::DeviceError, 0x0014_0451, ABORTED),
+        // A success without the FIS that the host has asked for.
+        (0x200, &[][..], StatusCode::DmaError, 0x200, [0; 20]),
+    ] {
+        disks.rig.bus().write(ANSWER, &[0; 20]);
+        disks.submit(&sqe);
+        let iost = disks.last_sent().1[1] >> 16;
+        disks.chip.borrow_mut().transfers.clear();
+        disks.answer(2, iost, code, fis);
+        assert_eq!(disks.result(), (0x40, status, 0, detail), "{code:#x} {fis:x?}");
+        assert_eq!(disks.rig.bus().bytes(ANSWER, 20), written, "{code:#x} {fis:x?}");
+        // The command has ended by itself: the port does not pause for it.
+        let taken = [Transfers::Take((iost & 0x3fff) as u16)];
+        assert_eq!(disks.chip.borrow().transfers, taken, "{code:#x} {fis:x?}");
+    }
+}
+
+#[test]
+fn pio_data_in_with_return_d2h_succeeds_without_a_trailing_fis() {
+    let mut disks = setup_wide_port_expander();
+    // Handle 12 is the first SATA disk behind the expander; IDENTIFY DEVICE is PIO Data-In with RETURN_D2H_ALWAYS.
+    let mut sqe = Sqe { target_id: 12, aux_addr: ANSWER, ..identify_device() };
+    (sqe.cmd[0x16], sqe.cmd[0x18]) = (20, 1);
+    // Per SATA 3.x §11.7, PIO Data-In has no trailing Register D2H FIS on success: hardware sends IMQ 0x200 without
+    // a frame. Firmware still sets IOST RETURN_FIS (bit 21) and completes with Ok and fis_len = 0.
+    disks.chip.borrow_mut().transferred = 512;
+    disks.submit(&sqe);
+    let iost = disks.last_sent().1[1] >> 16;
+    assert_ne!(disks.chip.borrow().commands[&((iost & 0x3fff) as u16)][0] & (1 << 21), 0);
+    disks.answer(2, iost, 0x200, &[]);
+    assert_eq!(disks.result(), (0x20, StatusCode::Ok, 0, 0));
+
+    // If hardware or a bridge does attach a D2H FIS to PIO Data-In, it is still passed through to the host.
+    disks.rig.bus().write(ANSWER, &[0; 20]);
+    disks.chip.borrow_mut().transferred = 512;
+    disks.submit(&sqe);
+    let iost = disks.last_sent().1[1] >> 16;
+    disks.answer(2, iost, 0x200, &SIGNATURE);
+    assert_eq!(disks.result(), (0x20, StatusCode::Ok, 0, 0x0014_0150));
+    assert_eq!(disks.rig.bus().bytes(ANSWER, 20), SIGNATURE);
+}
+
+#[test]
+fn set_device_bits_from_behind_an_expander_end_the_queue_of_their_disk() {
+    let mut disks = setup_wide_port_expander();
+    disks.submit(&Sqe { target_id: 12, ..read_queued(3, 0) });
+    disks.chip.borrow_mut().frames.insert(0x47_8000, RxSlot::expander(&DEVICE_BITS));
+    disks.event([(3 << 1) | (2 << 8), 0xffff_000c, 0x8800_0000, 0x47_8000]);
+    assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0, 0x0000_4041));
+}
+
+#[test]
 fn a_phy_that_stops_late_loses_its_port_after_its_transport_is_reset() {
     let mut disks = Disks::attached();
     disks.submit(&identify_device());
@@ -1448,7 +1515,7 @@ fn an_error_of_a_queue_ends_the_connections_of_its_disk_on_every_lane() {
     disks.submit(&Sqe { target_id: 12, ..read_queued(3, 0) });
     let tags = disks.last_sent().1[1];
     disks.chip.borrow_mut().link_ops.clear();
-    disks.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::sata(&DEVICE_BITS));
+    disks.chip.borrow_mut().frames.insert(0x47_8060, RxSlot::expander(&DEVICE_BITS));
     disks.event([2 << 8, tags, 0x8000_0100, 0x47_8060]);
     assert_eq!(disks.result(), (0x103, StatusCode::DeviceError, 0x1000, 0x0014_4041));
     let expected = [0, 1, 2, 3].map(|phy| LinkOp::Release { phy, target: 12 });
@@ -2277,6 +2344,17 @@ fn target_reset_aborts_only_target_drive_via_smp_phy_control() {
 }
 
 #[test]
+fn a_link_reset_behind_an_expander_is_a_hard_reset_for_a_sata_disk_only() {
+    // The first SAS disk has the handle 9 and the expander PHY 0, the first SATA disk the handle 12 and the PHY 3.
+    for (handle, exp_phy, phy_op) in [(9, 0, 1), (12, 3, 2)] {
+        let mut disks = setup_wide_port_expander();
+        disks.submit(&target_reset_sqe(handle, TargetResetAction::LinkReset, 0x99));
+        let (_, words) = disks.last_sent();
+        assert_eq!((words[2], words[5]), (0x0091_0024, (phy_op << 16) | (exp_phy << 8)), "the handle {handle}");
+    }
+}
+
+#[test]
 fn a_refused_target_reset_or_one_of_an_expander_keeps_the_handle() {
     let mut disks = setup_wide_port_expander();
     let (_, entries, _, _) = read_target_list(&mut disks, 4096);
@@ -2465,6 +2543,10 @@ fn the_host_sees_how_far_a_receiver_is() {
         assert_eq!(entry[4], flags, "{state:?}");
         assert_eq!(entry[0x36..0x3c], [state as u8, 0x26, 0xff, 17, 9, 0xfd], "{state:?}");
     }
+    // The receiver of a PHY that is switched off keeps its last values, which say nothing any more.
+    assert_eq!(disks.status_after_poll(&phy_control(2, 3)), StatusCode::Ok);
+    let entry = disks.phy_info(2);
+    assert_eq!((entry[4], &entry[0x36..0x3c]), (0x01, &[0, 0, 0, 0xff, 0, 0][..]));
 }
 
 #[test]

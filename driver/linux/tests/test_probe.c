@@ -31,10 +31,37 @@ static const struct probe_case cases[] = {
 	{ "no handle", -ENOLINK, 0, PM8011_PROBE_FAILED, PM8011_PROBE_FAILED },
 };
 
+static const struct {
+	int ret;
+	bool transient;
+} identify_cases[] = {
+	{ -EAGAIN, true },
+	{ -EBUSY, true },
+	{ -ECANCELED, true },
+	{ -ENOMEM, true },
+	/* The link is down for a moment after a reset, and the disk may hang: neither makes it another disk. */
+	{ -ENOLINK, true },
+	{ -ETIMEDOUT, true },
+	{ 0, false },
+	/* What the disk itself has answered, or a request that fails the same way each time */
+	{ -EIO, false },
+	{ -ENODEV, false },
+	{ -EINVAL, false },
+	{ -EOPNOTSUPP, false },
+};
+
 int main(void)
 {
 	unsigned int failures = 0;
 	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(identify_cases); i++) {
+		if (pm8011_is_transient_probe_err(identify_cases[i].ret) != identify_cases[i].transient) {
+			fprintf(stderr, "test_probe: error %d: must %sbe transient\n", identify_cases[i].ret,
+				identify_cases[i].transient ? "" : "not ");
+			failures++;
+		}
+	}
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 		const struct probe_case *c = &cases[i];

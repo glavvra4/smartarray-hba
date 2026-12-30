@@ -15,7 +15,7 @@ use crate::bus::DmaEngine;
 use crate::command::bare;
 use crate::sas::expander::{TargetRecord, smp_phy_control_request};
 use crate::sas::frame::READ_LOG_EXT;
-use crate::sas::iost::{Access, ActiveCommand, AnswerBuffer, CommandKind, Data, IostKind, Place};
+use crate::sas::iost::{Access, ActiveCommand, AnswerBuffer, CommandKind, Data, FisReturn, IostKind, Place};
 use crate::sas::itct::ItctTag;
 use crate::sas::phy::{PhyState, SasHw, StopReason};
 use crate::transport::{CommandId, Finished, Request, TransportOutcome};
@@ -173,6 +173,9 @@ impl<H: SasHw> SasTransport<'_, H> {
     }
 
     /// Resets one target by ITCT handle (or direct PHY `0..7`) without resetting an expander uplink port.
+    ///
+    /// A SATA device behind an expander always gets HARD RESET. LINK RESET keeps the STP affiliation of its expander
+    /// PHY (SAS-2 10.4.3.10), and the next commands hang; HARD RESET clears it and sends the same COMRESET.
     pub(super) fn target_reset(&mut self, request: &Request<'_>) -> Result<Started, TransportOutcome> {
         let sqe = request.sqe;
         let command = TargetResetCmd::from_bytes(&sqe.cmd);
@@ -212,6 +215,7 @@ impl<H: SasHw> SasTransport<'_, H> {
         self.clear_target_ncq_state(target.tag);
         self.resume_port_bdma(paused_mask);
 
+        let action = if target.protocol == PhyProtocol::Sata { TargetResetAction::HardReset } else { action };
         let smp_req = smp_phy_control_request(target.expander_phy_id, action);
         let active = new_command(request, parent.port_id, parent.tag, CommandKind::ResetSmp { target: target.tag });
         match self.launch(parent.tag, active, IostKind::Management, Data::None, &Outgoing::SmpInline(&smp_req)) {
@@ -248,7 +252,14 @@ impl<H: SasHw> SasTransport<'_, H> {
             return Err(BUSY);
         }
         let (data, list) = self.place_data(request, dma)?;
-        let returns_fis = command.stp_flags & StpExecCmd::RETURN_D2H_ALWAYS != 0;
+        let fis_return = if command.stp_flags & StpExecCmd::RETURN_D2H_ALWAYS == 0 {
+            FisReturn::OnError
+        } else if protocol == StpProtocol::Pio && flags.direction() == Direction::FromDevice {
+            // SATA 3.x §11.7: PIO Data-In ends with PIO Setup + Data FIS and no trailing Register D2H FIS on success.
+            FisReturn::BestEffort
+        } else {
+            FisReturn::Required
+        };
         let recovers = command.stp_flags & StpExecCmd::READ_LOG_EXT_RECOVERY != 0;
         // Without the bit C the FIS carries the control register, not a command.
         let is_read_log = command.fis[1] & 0x80 != 0 && command.fis[2] == READ_LOG_EXT;
@@ -256,8 +267,8 @@ impl<H: SasHw> SasTransport<'_, H> {
         let is_srst = matches!(protocol, StpProtocol::SrstAssert | StpProtocol::SrstDeassert);
         let ncq_recovery = reads_error_log || (target.ncq_error_pending && is_srst);
         let resets_device = matches!(protocol, StpProtocol::DeviceReset | StpProtocol::SrstDeassert);
-        let kind = CommandKind::Stp { ncq_tag, returns_fis, recovers, reads_error_log, resets_device };
-        let iost_kind = if returns_fis { IostKind::StpWithFis } else { IostKind::Stp };
+        let kind = CommandKind::Stp { ncq_tag, fis_return, recovers, reads_error_log, resets_device };
+        let iost_kind = if fis_return != FisReturn::OnError { IostKind::StpWithFis } else { IostKind::Stp };
         let active = ActiveCommand { list, answer, ..new_command(request, target.port_id, target.tag, kind) };
         self.launch(target.tag, active, iost_kind, data, &Outgoing::Stp { command: &command, protocol, ncq_recovery })
     }

@@ -139,13 +139,16 @@ struct pm8011_target_state {
 	u8 expander_phy_id;
 	u8 link_rate;
 	u8 flags;
-	u8 probe_retries;		/* consecutive SAS probes without an answer (BUSY/TIMEOUT/ABORTED) */
+	u8 probe_retries;		/* consecutive probes of a new disk with a transient error */
 	/* How often SCSI has refused the disk with @refused_handle in a row; pm8011_remove_target() keeps both. */
 	u8 add_failures;
 	u16 refused_handle;
 	enum pm8011_target_kind kind;
 	u16 handle;			/* ITCT handle (8..255), or 0 when reset/removed */
-	/* The handle IDENTIFY DEVICE goes to now, or 0: @handle may not have it yet, see pm8011_target_phy(). */
+	/*
+	 * The handle IDENTIFY DEVICE goes to now, or 0: @handle may not have it yet, see pm8011_target_phy() and
+	 * pm8011_find_target_for_reset().
+	 */
 	u16 probing_handle;
 	u16 parent_handle;
 	u64 sas_addr;
@@ -210,7 +213,7 @@ struct pm8011_hba {
 	struct Scsi_Host *shost;
 	bool scsi_ready;		/* the fields below are valid; read by pm8011_disks_ready() */
 	bool discovery_in_progress;	/* last TARGET_LIST reported expander discovery in progress */
-	bool probes_pending;		/* a SAS target waits for another probe, or a disk is not back after a reset yet */
+	bool probes_pending;		/* a disk waits for another probe, or is not back after a reset yet */
 	struct mutex rescan_lock;	/* taken before SCSI commands: never by the error handling */
 	struct mutex phy_info_lock;	/* @phy_info */
 	struct pm8011_phy_info_table *phy_info;
@@ -421,6 +424,12 @@ void pm8011_cdev_exit(void);
 
 /* The SCSI target with the ITCT handle, or -1. A disk that is still being attached is no target. Any context. */
 int pm8011_find_target_by_handle(const struct pm8011_hba *hba, u16 handle);
+
+/*
+ * The SCSI target that loses its commands in a reset of the ITCT handle, or -1: also one whose disk is asked with
+ * IDENTIFY DEVICE and has not given the target its handle yet. Any context.
+ */
+int pm8011_find_target_for_reset(const struct pm8011_hba *hba, u16 handle);
 
 /* Finds the disks and registers the SCSI host. May sleep. */
 int pm8011_scsi_init(struct pm8011_hba *hba);

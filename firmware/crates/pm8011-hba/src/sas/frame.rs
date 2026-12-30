@@ -300,8 +300,9 @@ impl Event {
         let has_frame = status & (1 << 31) != 0;
         let code = status & 0x7fff_ffff;
         let kind = match (opcode, code) {
-            // Fast-path SATA GOOD (`0x9c85c4d0`) and STP with returned D2H FIS (`0x8000_0200`, `aap2.mem`
-            // `0x80349540 -> 0x803489a4` when `RETURN_FIS` bit 24 is set in `IOST[0]`).
+            // Fast-path SATA GOOD (`0x9c85c4d0`). With bit 31 set (`0x8000_0200`) it brings the D2H FIS that bit 21 of
+            // `IOST[0]` (`RETURN_FIS`) asks for; bits 5 and 7 below may bring it too. What the slow path tests at
+            // `0x80349540` is another mark: `IOST+0x32 & 0x40` of READ LOG EXT.
             (0, 0x200) => EventKind::Good,
             // Fast-path SSP GOOD (`0x9c85c4a4`) and slow-path GOOD (`0x803496a0`, `0x8034b824`). The stock firmware
             // compares all 32 bits, so none of these codes counts with bit 31 set.
@@ -364,28 +365,6 @@ impl Event {
     pub const fn has_status_bit6(&self) -> bool {
         self.opcode() == 0 && (self.raw_status & 0x40) != 0
     }
-
-    /// Classifies how the `0x7e` header and optional `0x7f` buffer of this event must be parsed.
-    pub const fn rx_frame_kind(&self) -> RxFrameKind {
-        match self.kind {
-            EventKind::SmpResponse => RxFrameKind::SmpResponse,
-            EventKind::Received => RxFrameKind::Unsolicited,
-            EventKind::Good
-            | EventKind::Response
-            | EventKind::AtaError
-            | EventKind::TransferError
-            | EventKind::Deferred
-            | EventKind::ProtocolError { .. }
-            | EventKind::PhyAborted
-            | EventKind::RecoveryAborted
-            | EventKind::RecoveryFailed { .. }
-            | EventKind::DeviceBits { .. }
-            | EventKind::SequencerFault
-            | EventKind::StuckSlot { .. }
-            | EventKind::Ignored
-            | EventKind::Unknown => RxFrameKind::CommandResponse,
-        }
-    }
 }
 
 /// Returns what an event of the opcode 3 says. The stock firmware tests the bits of the status in this order
@@ -434,20 +413,22 @@ const fn received_kind(status: u32) -> EventKind {
     }
 }
 
-/// How an incoming `0x7e` frame header + optional `0x7f` buffer must be interpreted (`aap2.mem` `0x8034aa64..0x8034ab64`,
-/// `0x80348334`, `0x80347f80`, `0x803485a4`).
+/// How an incoming `0x7e` frame header + optional `0x7f` buffer must be interpreted.
 ///
-/// Hardware sets bit 16 of `hdr[0]` on **all** SAS frames (IDENTIFY, SMP responses, and SSP responses) and on no FIS;
-/// `aap2.mem` only treats bit 16 as IDENTIFY inside the unsolicited-frame handler (`opcode == 3`,
-/// `status == 0x8000_0040`).
+/// Bit 16 of `hdr[0]` tells the link and not the frame: hardware sets it on every frame of a SAS link, and so on the
+/// FIS of a SATA device behind an expander. `aap2.mem` tests it only in the unsolicited-frame handler (`0x8034ab1c`);
+/// for all other frames the command or the device decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxFrameKind {
     /// Unsolicited frame (`opcode == 3`, `status == 0x8000_0040`): bit 16 of `hdr[0]` selects inline IDENTIFY vs FIS.
     Unsolicited,
-    /// SMP response (`opcode == 3`, `status == 0x8001_0040`).
+    /// SMP response (`opcode == 3`, `status == 0x8001_0040`, `aap2.mem` `0x80348334`).
     SmpResponse,
-    /// Command response (SSP Response IU / Sense / TMF or SATA FIS): never IDENTIFY.
-    CommandResponse,
+    /// FIS of a SATA device, attached directly or behind an expander (`aap2.mem` `0x80347c0c..0x80347cb4`,
+    /// `0x80348b9c`, `0x80348dd8`).
+    SataFis,
+    /// SSP Response IU of a command or of a task management function (`aap2.mem` `0x803485a4`, `0x80347f80`).
+    SspResponse,
 }
 
 /// Where the payload bytes of a received frame live.
@@ -464,7 +445,8 @@ pub enum FramePayload {
 /// The header of a received frame.
 ///
 /// The first four bytes of a FIS and of an SMP response lie in the header itself, at [`FrameHeader::PREFIX`], and only
-/// the rest is the payload. The information unit of SSP is all payload.
+/// the rest is the payload. Those of a FIS count only with the rest (`aap2.mem` `0x80347c38..0x80347c50`), while an SMP
+/// response may have nothing else. The information unit of SSP is all payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     /// The number of bytes of payload to copy.
@@ -493,20 +475,24 @@ impl FrameHeader {
     /// Splits the first two words of a header (`aap2.mem` `0x8034b7d4..0x8034b804`, `0x8034b9c0`, `0x8034ab0c..0x8034ab34`,
     /// `0x80348334`, `0x80347f80`, `0x803485a4`).
     pub fn parse(words: [u32; 2], kind: RxFrameKind) -> Self {
-        let is_sas = words[0] & (1 << 16) != 0;
         let raw_len = (words[0] & 0xffff) as usize;
         let buffer = (words[1] & (1 << 31) != 0).then_some(words[1] & 0x007f_ffff);
-        if kind == RxFrameKind::Unsolicited && is_sas {
-            // IDENTIFY is always read inline from `hdr+0x10..0x2c` (28 bytes), even if a `0x7f` buffer is attached.
-            let length = if raw_len == 0 { Self::IDENTIFY_FRAME_SIZE } else { raw_len.min(Self::IDENTIFY_FRAME_SIZE) };
-            return Self { length, is_identify: true, has_prefix: false, buffer, payload: FramePayload::Inline };
-        }
-        let is_smp = kind == RxFrameKind::SmpResponse;
-        // The stock firmware takes no more of a FIS than its longest kind has (`0x80347c5c..0x80347cb0`).
-        let limit = if is_smp || is_sas { FRAME_SIZE } else { FIS_SIZE - Self::PREFIX_SIZE };
+        let has_payload = words[1] >> 30 == 0b11;
+        let (has_prefix, limit) = match kind {
+            RxFrameKind::Unsolicited if words[0] & (1 << 16) != 0 => {
+                // IDENTIFY is always read inline from `hdr+0x10..0x2c` (28 bytes), even if a `0x7f` buffer is attached.
+                let length =
+                    if raw_len == 0 { Self::IDENTIFY_FRAME_SIZE } else { raw_len.min(Self::IDENTIFY_FRAME_SIZE) };
+                return Self { length, is_identify: true, has_prefix: false, buffer, payload: FramePayload::Inline };
+            }
+            // The stock firmware takes no more of a FIS than its longest kind has (`0x80347c5c..0x80347cb0`).
+            RxFrameKind::Unsolicited | RxFrameKind::SataFis => (has_payload, FIS_SIZE - Self::PREFIX_SIZE),
+            RxFrameKind::SmpResponse => (true, FRAME_SIZE),
+            RxFrameKind::SspResponse => (false, FRAME_SIZE),
+        };
         let (length, payload) =
-            if words[1] >> 30 == 0b11 { (limit.min(raw_len), FramePayload::Buffer) } else { (0, FramePayload::None) };
-        Self { length, is_identify: false, has_prefix: is_smp || !is_sas, buffer, payload }
+            if has_payload { (raw_len.min(limit), FramePayload::Buffer) } else { (0, FramePayload::None) };
+        Self { length, is_identify: false, has_prefix, buffer, payload }
     }
 }
 
@@ -910,9 +896,9 @@ mod tests {
     }
 
     #[test]
-    fn a_header_tells_sas_from_sata_and_where_the_bytes_are() {
+    fn the_kind_of_a_frame_and_its_header_tell_where_the_bytes_are() {
         use FramePayload::{Buffer, Inline, None as Nothing};
-        use RxFrameKind::{CommandResponse, SmpResponse, Unsolicited};
+        use RxFrameKind::{SataFis, SmpResponse, SspResponse, Unsolicited};
 
         let slot = Some(0x0049_a400);
         for (words, kind, length, is_identify, has_prefix, buffer, payload) in [
@@ -920,21 +906,26 @@ mod tests {
             ([0x0001_001c, 0], Unsolicited, 0x1c, true, false, None, Inline),
             ([0x0001_0000, 0x8049_a400], Unsolicited, 0x1c, true, false, slot, Inline),
             ([0x0001_001c, 0xc049_a400], Unsolicited, 0x1c, true, false, slot, Inline),
-            // The information unit of SSP is all in the buffer.
-            ([0x0001_002a, 0xc049_a400], CommandResponse, 0x2a, false, false, slot, Buffer),
-            ([0x0001_ffff, 0xc049_a400], CommandResponse, 0x400, false, false, slot, Buffer),
-            ([0x0001_002a, 0], CommandResponse, 0, false, false, None, Nothing),
-            // An SMP response and a FIS start in the header.
+            // The information unit of SSP is all in the buffer, whatever the bit 16 says.
+            ([0x0001_002a, 0xc049_a400], SspResponse, 0x2a, false, false, slot, Buffer),
+            ([0x0000_002a, 0xc049_a400], SspResponse, 0x2a, false, false, slot, Buffer),
+            ([0x0001_ffff, 0xc049_a400], SspResponse, 0x400, false, false, slot, Buffer),
+            ([0x0001_002a, 0], SspResponse, 0, false, false, None, Nothing),
+            // An SMP response starts in the header and may end there.
             ([0x0001_0030, 0xc049_a400], SmpResponse, 0x30, false, true, slot, Buffer),
             ([0x0001_0030, 0], SmpResponse, 0, false, true, None, Nothing),
+            // So does a FIS, over a SATA link and with the bit 16 of a SAS link to an expander.
             ([0x0000_0010, 0xc049_a400], Unsolicited, 0x10, false, true, slot, Buffer),
-            ([0x0000_0010, 0xc049_a400], CommandResponse, 0x10, false, true, slot, Buffer),
-            ([0x0000_0004, 0xc049_a400], CommandResponse, 4, false, true, slot, Buffer),
-            ([0x0000_ffff, 0xc049_a400], CommandResponse, 0x10, false, true, slot, Buffer),
-            // A FIS without the bits 31 and 30 has nothing but its start.
-            ([0x0000_0000, 0], CommandResponse, 0, false, true, None, Nothing),
-            ([0x0000_0010, 0x8049_a400], CommandResponse, 0, false, true, slot, Nothing),
-            ([0x0000_0010, 0x4049_a400], CommandResponse, 0, false, true, None, Nothing),
+            ([0x0000_0010, 0xc049_a400], SataFis, 0x10, false, true, slot, Buffer),
+            ([0x0001_0010, 0xc049_a400], SataFis, 0x10, false, true, slot, Buffer),
+            ([0x0001_0004, 0xc049_a400], SataFis, 4, false, true, slot, Buffer),
+            ([0x0001_ffff, 0xc049_a400], SataFis, 0x10, false, true, slot, Buffer),
+            // A FIS without the bits 31 and 30 is no FIS, and a buffer that came with it goes back.
+            ([0x0000_0010, 0], Unsolicited, 0, false, false, None, Nothing),
+            ([0x0000_0010, 0x8049_a400], Unsolicited, 0, false, false, slot, Nothing),
+            ([0x0001_0010, 0], SataFis, 0, false, false, None, Nothing),
+            ([0x0001_0010, 0x8049_a400], SataFis, 0, false, false, slot, Nothing),
+            ([0x0000_0010, 0x4049_a400], SataFis, 0, false, false, None, Nothing),
         ] {
             let expected = FrameHeader { length, is_identify, has_prefix, buffer, payload };
             assert_eq!(FrameHeader::parse(words, kind), expected, "{words:x?}, {kind:?}");
@@ -953,12 +944,12 @@ mod tests {
         let fis = [0x34, 0, 0x50, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         assert_eq!((first.is_identify(), first.fis()), (false, Some(&fis)));
 
-        let bits = take([4, 0xc000_0000], RxFrameKind::CommandResponse, [0xa1, 0, 0x41, 0x40], &[0x20, 0, 0, 0]);
+        let bits = take([0x1_0004, 0xc000_0000], RxFrameKind::SataFis, [0xa1, 0, 0x41, 0x40], &[0x20, 0, 0, 0]);
         assert_eq!(bits.bytes(), [0xa1, 0, 0x41, 0x40, 0x20, 0, 0, 0]);
-        let cut = take([0, 0], RxFrameKind::CommandResponse, [0xa1, 0, 0x41, 0x40], &[]);
-        assert_eq!(cut.bytes(), [0xa1, 0, 0x41, 0x40]);
+        let cut = take([0, 0], RxFrameKind::SataFis, [0xa1, 0, 0x41, 0x40], &[]);
+        assert!(cut.bytes().is_empty());
 
-        let response = take([0x1_0004, 0xc000_0000], RxFrameKind::CommandResponse, [0xee; 4], &[1, 2, 3, 4]);
+        let response = take([0x1_0004, 0xc000_0000], RxFrameKind::SspResponse, [0xee; 4], &[1, 2, 3, 4]);
         assert_eq!(response.bytes(), [1, 2, 3, 4]);
         let identify = take([0x1_0013, 0], RxFrameKind::Unsolicited, [0xee; 4], &[1; 19]);
         assert_eq!((identify.is_identify(), identify.bytes(), identify.fis()), (true, &[1; 19][..], None));

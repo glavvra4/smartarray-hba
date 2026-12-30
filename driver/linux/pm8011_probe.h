@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * What the result of the first INQUIRY of a SAS target means for its probe. It also builds in userspace, for
- * tests/test_probe.c.
+ * What the result of the first INQUIRY of a SAS target or of IDENTIFY DEVICE of a SATA disk means for its probe. It
+ * also builds in userspace, for tests/test_probe.c.
  */
 #ifndef PM8011_PROBE_H
 #define PM8011_PROBE_H
@@ -51,6 +51,25 @@ static inline enum pm8011_probe_result pm8011_classify_probe(int error, u16 code
 		return live ? PM8011_PROBE_RETRY : PM8011_PROBE_STOPPED;
 	default:
 		return PM8011_PROBE_FAILED;
+	}
+}
+
+/*
+ * Whether a probe with the result @ret, 0 or a negative error, says nothing of who the disk is, so that it is to be
+ * asked again: the host or the controller had no place for the command, a reset has ended it, or the link is not back.
+ */
+static inline bool pm8011_is_transient_probe_err(int ret)
+{
+	switch (ret) {
+	case -EAGAIN:
+	case -EBUSY:
+	case -ECANCELED:
+	case -ENOLINK:
+	case -ENOMEM:
+	case -ETIMEDOUT:
+		return true;
+	default:
+		return false;
 	}
 }
 

@@ -8,7 +8,7 @@ use super::log::exp_line;
 use super::{ATA_FAILED, OK, SasTransport};
 use crate::bus::DmaEngine;
 use crate::sas::frame::{Event, EventKind, SspResponse, device_fis};
-use crate::sas::iost::{ActiveCommand, CommandKind, IOST_COUNT, IostTag};
+use crate::sas::iost::{ActiveCommand, CommandKind, FisReturn, IOST_COUNT, IostTag};
 use crate::sas::itct::ItctTag;
 use crate::sas::phy::SasHw;
 use crate::transport::{Finished, TransportOutcome};
@@ -128,7 +128,7 @@ impl<H: SasHw> SasTransport<'_, H> {
         let residual = self.take_residual(tag, command, event.detail)?;
         let bytes = if has_frame { self.frame.bytes() } else { &[] };
         match command.kind {
-            CommandKind::Stp { ncq_tag, returns_fis, .. } => {
+            CommandKind::Stp { ncq_tag, fis_return, .. } => {
                 let fis = device_fis(bytes);
                 if event.kind == EventKind::AtaError || fis.is_some_and(|fis| fis[2] & ATA_FAILED != 0) {
                     let fis = fis.ok_or(failure)?;
@@ -142,9 +142,16 @@ impl<H: SasHw> SasTransport<'_, H> {
                 if event.has_status_bit6() {
                     return Err(failure);
                 }
-                Ok(Answer::done(match fis {
-                    Some(fis) if returns_fis => pass_fis(command, StatusCode::Ok, residual, &fis, dma),
-                    _ => TransportOutcome { residual, ..OK },
+                Ok(Answer::done(match (fis, fis_return) {
+                    (Some(fis), FisReturn::Required | FisReturn::BestEffort) => {
+                        pass_fis(command, StatusCode::Ok, residual, &fis, dma)
+                    }
+                    // The command has ended, so the link stays; for Non-Data/DMA/PIO-Out the host must not take a
+                    // success without the registers it has asked for.
+                    (None, FisReturn::Required) => TransportOutcome { residual, ..failure },
+                    // PIO Data-In has no trailing Register D2H FIS on success (SATA 3.x §11.7; aap2.mem 0x9c85c39c),
+                    // so `Ok` with `fis_len = 0` is expected when hardware sends IMQ 0x200 without a frame.
+                    (_, FisReturn::OnError) | (None, FisReturn::BestEffort) => TransportOutcome { residual, ..OK },
                 }))
             }
             CommandKind::Ssp { .. } if event.kind == EventKind::Good => {

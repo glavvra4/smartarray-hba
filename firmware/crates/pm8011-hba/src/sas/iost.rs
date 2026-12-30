@@ -166,6 +166,20 @@ pub struct AnswerBuffer {
     pub length: u32,
 }
 
+/// Whether a successful `STP_EXEC` command asks for the ending Register D2H FIS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FisReturn {
+    /// Only on `DEVICE_ERROR`.
+    OnError,
+    /// `RETURN_D2H_ALWAYS` on a protocol with a trailing Register D2H FIS (Non-Data, DMA, PIO Data-Out):
+    /// completing without a FIS fails with `DmaError` so missing registers never look like zeros.
+    Required,
+    /// `RETURN_D2H_ALWAYS` on PIO Data-In: per SATA 3.x §11.7 a successful PIO Data-In transfer ends with
+    /// PIO Setup + Data FIS and no trailing Register D2H FIS, so the PM8011 sequencer delivers IMQ `0x200`
+    /// without a frame (matching `aap2.mem` `0x9c85c39c`); return `Ok` with `fis_len = 0` unless a FIS arrives.
+    BestEffort,
+}
+
 /// What a command in work is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
@@ -173,8 +187,8 @@ pub enum CommandKind {
     Stp {
         /// The tag of a queued command.
         ncq_tag: Option<u8>,
-        /// The host wants the FIS after success as well.
-        returns_fis: bool,
+        /// Whether the host wants the FIS after success as well.
+        fis_return: FisReturn,
         /// The host lets the firmware recover from an error of NCQ.
         recovers: bool,
         /// The host itself reads the log of an error of NCQ, after which the device works again.

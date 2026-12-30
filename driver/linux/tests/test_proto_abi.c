@@ -302,12 +302,23 @@ static void test_format_dfe(void)
 		{ { .dfe_state = 6 }, true, "unknown" },
 		/* An amplitude that is not measured is no parameter. */
 		{ { .dfe_dlev = PM8011_NO_DLEV }, true, "idle" },
+		{ { .dfe_state = PM8011_DFE_ARMED_6G, .dfe_dlev = PM8011_NO_DLEV }, true, "armed" },
 		{ { .dfe_state = PM8011_DFE_DONE, .dfe_ctle_gain = 0x0a, .dfe_dlev = PM8011_NO_DLEV }, true,
 		  "done ctle=0x0a pi=0 dlev=- h1=0 h2=0" },
-		{ { .dfe_dlev = 7 }, true, "idle ctle=0x00 pi=0 dlev=7 h1=0 h2=0" },
-		{ { .dfe_pi_offset = -1 }, true, "idle ctle=0x00 pi=-1 dlev=0 h1=0 h2=0" },
-		{ { .dfe_h1 = -32 }, true, "idle ctle=0x00 pi=0 dlev=0 h1=-32 h2=0" },
-		{ { .dfe_h2 = 15 }, true, "idle ctle=0x00 pi=0 dlev=0 h1=0 h2=15" },
+		{ { .dfe_state = PM8011_DFE_DONE, .dfe_ctle_gain = 0x1d, .dfe_pi_offset = -1, .dfe_dlev = 31,
+		    .dfe_h1 = -32, .dfe_h2 = 15 }, true, "done ctle=0x1d pi=-1 dlev=31 h1=-32 h2=15" },
+		/* Each parameter alone brings all of them. */
+		{ { .dfe_state = PM8011_DFE_ARMED_6G, .dfe_dlev = 7 }, true, "armed ctle=0x00 pi=0 dlev=7 h1=0 h2=0" },
+		{ { .dfe_state = PM8011_DFE_ARMED_6G, .dfe_pi_offset = -1 }, true,
+		  "armed ctle=0x00 pi=-1 dlev=0 h1=0 h2=0" },
+		{ { .dfe_state = PM8011_DFE_ARMED_6G, .dfe_h1 = -32 }, true,
+		  "armed ctle=0x00 pi=0 dlev=0 h1=-32 h2=0" },
+		{ { .dfe_state = PM8011_DFE_ARMED_6G, .dfe_h2 = 15 }, true,
+		  "armed ctle=0x00 pi=0 dlev=0 h1=0 h2=15" },
+		/* An idle receiver has no parameters, whatever an old firmware has left in the fields. */
+		{ { .dfe_state = PM8011_DFE_IDLE, .dfe_pi_offset = -7 }, true, "idle" },
+		{ { .dfe_state = PM8011_DFE_IDLE, .dfe_ctle_gain = 0x1d, .dfe_pi_offset = -7, .dfe_dlev = 31,
+		    .dfe_h1 = -32, .dfe_h2 = 15 }, true, "idle" },
 		/* The longest text */
 		{ { .dfe_state = 0xff, .dfe_ctle_gain = 0xff, .dfe_pi_offset = -128, .dfe_dlev = 254, .dfe_h1 = -128,
 		    .dfe_h2 = -128 }, true, "unknown ctle=0xff pi=-128 dlev=254 h1=-128 h2=-128" },

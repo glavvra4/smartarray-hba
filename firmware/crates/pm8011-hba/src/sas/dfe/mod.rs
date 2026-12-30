@@ -215,6 +215,7 @@ const SAVED_FIELDS: [(Register, u32); 5] = [
 /// The receiver of one PHY.
 #[derive(Debug, Clone, Copy)]
 struct Receiver {
+    /// It is [`DfeStatus::IDLE`] as a whole while the state is [`DfeState::Idle`].
     status: DfeStatus,
     gain: CtleGain,
     /// The number of the tick since the first step of the CTLE.
@@ -362,7 +363,7 @@ impl Receiver {
         if self.status.is_adapting() {
             modify(hw, phy, Register::SnwWindow, SNW_WINDOW_MASK, SNW_WINDOW_NORMAL);
         }
-        self.status = DfeStatus { pi_offset: self.status.pi_offset, ..DfeStatus::IDLE };
+        self.status = DfeStatus::IDLE;
         self.tick = 0;
     }
 
@@ -370,7 +371,15 @@ impl Receiver {
         for (value, (register, mask)) in self.saved.into_iter().zip(SAVED_FIELDS) {
             modify(hw, phy, register, mask, value);
         }
-        self.status.pi_offset = self.saved_phase() as i8;
+        self.note_phase(self.saved_phase());
+    }
+
+    /// Records the offset of the phase for the host. That of a receiver which is not adapted is no news: the register
+    /// has it all the same.
+    fn note_phase(&mut self, offset: i32) {
+        if self.status.state != DfeState::Idle {
+            self.status.pi_offset = offset as i8;
+        }
     }
 
     /// Returns the offset of the phase in [`Receiver::saved`]: a sign and three bits.
@@ -384,7 +393,7 @@ impl Receiver {
     fn apply_phase(&mut self, hw: &mut impl DfeHw, phy: PhyId, delta: i32) {
         let field = encode_phase(delta + i32::from(self.phase_correction) + self.saved_phase());
         modify(hw, phy, Register::EyeCapture, PHASE_OFFSET, field);
-        self.status.pi_offset = decode_phase(field) as i8;
+        self.note_phase(decode_phase(field));
     }
 
     fn apply_gain(&mut self, hw: &mut impl DfeHw, phy: PhyId, gain: CtleGain) {
@@ -431,10 +440,11 @@ impl Receiver {
         let Some(rate) = offered.nth(usize::from(self.snw_steps) - 1) else { return };
         if rate & COMMON_6G != 0 {
             modify(hw, phy, Register::SnwWindow, SNW_WINDOW_MASK, SNW_WINDOW_6G_DFE);
-            self.apply_gain(hw, phy, CtleGain::START_6G);
-            modify(hw, phy, Register::Serdes38, 0, SERDES38_6G);
+            // The state goes first: the gain records its phase only for a receiver that is not idle.
             self.status.state = DfeState::Armed6g;
             self.tick = 0;
+            self.apply_gain(hw, phy, CtleGain::START_6G);
+            modify(hw, phy, Register::Serdes38, 0, SERDES38_6G);
         } else if rate & COMMON_3G != 0 {
             self.abort(hw, phy);
             modify(hw, phy, Register::Serdes38, SERDES38_6G, 0);

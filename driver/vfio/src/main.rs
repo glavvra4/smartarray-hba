@@ -327,14 +327,15 @@ fn describe_controller(data: &IdentifyData) -> String {
     .concat()
 }
 
-/// Returns the state of the receiver and its parameters, if it has any: all of them, as a tap of 0 is a value too. The
-/// module prints the same in `phy_info` of sysfs.
+/// Returns the state of the receiver and its parameters, if it has any: all of them, as a tap of 0 is a value too. An
+/// idle receiver has none: what is left in the fields is of an earlier adaptation. The module prints the same in
+/// `phy_info` of sysfs.
 fn describe_dfe(phy: &PhyInfoEntry, has_dfe: bool) -> String {
     if !has_dfe {
         return "-".to_owned();
     }
     let state = match DfeState::from_raw(phy.dfe_state) {
-        Some(DfeState::Idle) => "idle",
+        Some(DfeState::Idle) => return "idle".to_owned(),
         Some(DfeState::Armed6g) => "armed",
         Some(DfeState::CtlePhase) => "ctle",
         Some(DfeState::SatRecovery) => "sat",
@@ -623,10 +624,20 @@ mod tests {
         assert_eq!(describe_dfe(&done, true), "done ctle=0x1d pi=-1 dlev=31 h1=-32 h2=15");
         assert_eq!(describe_dfe(&done, false), "-");
         // An amplitude that is not measured is no parameter.
-        assert_eq!(describe_dfe(&PhyInfoEntry { dfe_dlev: 0xff, ..idle.clone() }, true), "idle");
-        let unmeasured = PhyInfoEntry { dfe_ctle_gain: 0x0a, dfe_dlev: 0xff, ..idle.clone() };
-        assert_eq!(describe_dfe(&unmeasured, true), "idle ctle=0x0a pi=0 dlev=- h1=0 h2=0");
-        let one_tap = PhyInfoEntry { dfe_h2: -1, ..idle };
-        assert_eq!(describe_dfe(&one_tap, true), "idle ctle=0x00 pi=0 dlev=0 h1=0 h2=-1");
+        let armed = PhyInfoEntry { dfe_state: 1, ..idle };
+        assert_eq!(describe_dfe(&PhyInfoEntry { dfe_dlev: 0xff, ..armed.clone() }, true), "armed");
+        let unmeasured = PhyInfoEntry { dfe_ctle_gain: 0x0a, dfe_dlev: 0xff, ..armed.clone() };
+        assert_eq!(describe_dfe(&unmeasured, true), "armed ctle=0x0a pi=0 dlev=- h1=0 h2=0");
+        let one_tap = PhyInfoEntry { dfe_h2: -1, ..armed };
+        assert_eq!(describe_dfe(&one_tap, true), "armed ctle=0x00 pi=0 dlev=0 h1=0 h2=-1");
+    }
+
+    #[test]
+    fn an_idle_receiver_has_no_parameters_whatever_the_firmware_left_in_them() {
+        let offset = PhyInfoEntry { dfe_pi_offset: -7, ..PhyInfoEntry::zeroed() };
+        assert_eq!(describe_dfe(&offset, true), "idle");
+        let all = PhyInfoEntry { dfe_ctle_gain: 0x1d, dfe_dlev: 31, dfe_h1: -32, dfe_h2: 15, ..offset };
+        assert_eq!(describe_dfe(&all, true), "idle");
+        assert_eq!(describe_dfe(&all, false), "-");
     }
 }

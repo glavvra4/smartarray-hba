@@ -439,6 +439,8 @@ impl PhyRuntime {
             PhyState::Up(rate) => (LinkState::Up, rate, NO_PORT),
             PhyState::Attached(rate, port) => (LinkState::Up, rate, port.number()),
         };
+        // A PHY that is down keeps its status: the adaptation runs before the link is up.
+        let receiver = if state == LinkState::Disabled { DfeStatus::IDLE } else { receiver };
         let (protocol, address, signature, itct_handle, port_phy_mask) = match port_rt {
             Some(port) => {
                 let sig = if port.protocol == PhyProtocol::Sata { self.sata_sig_fis } else { [0; FIS_SIZE] };

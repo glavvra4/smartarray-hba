@@ -1234,6 +1234,26 @@ static void test_passthrough_sense(void)
 	CHECK(memcmp(reply.sense, aborted_sense, sizeof(aborted_sense)) == 0);
 	pm8011_satl_complete(&task, fis, &reply);
 	CHECK(reply.status == GOOD && reply.sense_len == 0);
+
+	/* PIO Data-In with CK_COND has no trailing D2H FIS on SATA: synthesized DRDY|DSC (0x50) yields valid return sense. */
+	{
+		static const u8 pio_in_sense[] = {
+			0x72, 0x01, 0x00, 0x1d, 0, 0, 0, 14,
+			0x09, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50,
+		};
+		struct pm8011_satl_task pio_task = {
+			.protocol = PM8011_STP_PIO,
+			.dir = PM8011_SATL_DIR_FROM_DEVICE,
+			.passthrough = true,
+			.ck_cond = true,
+		};
+		u8 synth[PM8011_FIS_SIZE];
+
+		pm8011_satl_make_fis(synth, 0x50, 0x00);
+		pm8011_satl_complete(&pio_task, synth, &reply);
+		CHECK(reply.status == CHECK_CONDITION && reply.sense_len == 22);
+		CHECK(memcmp(reply.sense, pio_in_sense, sizeof(pio_in_sense)) == 0);
+	}
 }
 
 static void test_ata_errors(void)

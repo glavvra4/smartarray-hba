@@ -287,6 +287,10 @@ wire_struct! {
 
 impl StpExecCmd {
     /// The flag that asks for the D2H FIS of a command that succeeded as well.
+    ///
+    /// Per SATA 3.x §11.7, a successful PIO Data-In transfer ends with PIO Setup + Data FIS and no trailing Register
+    /// D2H FIS, so PM8011 delivers IMQ `0x200` without a frame (`fis_len = 0`, `StatusCode::Ok`); Non-Data, DMA and
+    /// PIO Data-Out always deliver the trailing D2H FIS (or fail with `DmaError` if none arrived).
     pub const RETURN_D2H_ALWAYS: u32 = 1 << 0;
     /// The flag that lets the firmware read the log of NCQ errors and bring the device back to work.
     pub const READ_LOG_EXT_RECOVERY: u32 = 1 << 1;
@@ -595,7 +599,8 @@ impl TargetListDetail {
 wire_enum! {
     /// Action of `TARGET_RESET` in [`TargetResetCmd::action`].
     pub enum TargetResetAction {
-        /// Link reset (PHY Link Reset for direct-attach, SMP PHY CONTROL LINK RESET for expander-attached).
+        /// Link reset (PHY Link Reset for direct-attach; SMP PHY CONTROL LINK RESET for expander-attached SAS,
+        /// escalated to HARD RESET for expander-attached SATA to clear STP affiliation).
         LinkReset = 1,
         /// Hard reset (PHY Hard Reset / COMRESET for direct-attach, SMP PHY CONTROL HARD RESET for expander-attached).
         HardReset = 2,

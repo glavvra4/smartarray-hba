@@ -6,7 +6,7 @@ use pm8011_proto::sas::PhyProtocol;
 
 use super::{ATA_FAILED, EVENTS_IN_CHIP, SasTransport, index, port_index};
 use crate::bus::DmaEngine;
-use crate::sas::frame::{Event, EventKind, FIS_SET_DEVICE_BITS, device_fis};
+use crate::sas::frame::{Event, EventKind, FIS_SET_DEVICE_BITS, RxFrameKind, device_fis};
 use crate::sas::iost::{ActiveCommand, CommandKind};
 use crate::sas::itct::ItctTag;
 use crate::sas::phy::{PhyState, SasHw};
@@ -18,8 +18,7 @@ const SLOT_IS_STUCK: u32 = 1;
 impl<H: SasHw> SasTransport<'_, H> {
     pub(super) fn handle(&mut self, words: [u32; 4], now_ms: u64, dma: &mut impl DmaEngine) {
         let event = Event::parse(words);
-        let has_frame =
-            event.header.is_some_and(|header| self.hw.take_frame(header, event.rx_frame_kind(), &mut self.frame));
+        let has_frame = self.take_frame(&event);
         if let Some(name) = event.kind.error_name() {
             if event.kind == EventKind::Unknown {
                 self.log_unknown_error(event.phy, words[0], event.raw_status);
@@ -79,6 +78,39 @@ impl<H: SasHw> SasTransport<'_, H> {
             | EventKind::AtaError
             | EventKind::TransferError
             | EventKind::Unknown => self.complete(&event, has_frame, now_ms, dma),
+        }
+    }
+
+    /// Copies the frame of an event, if it has one, and gives its memory back.
+    fn take_frame(&mut self, event: &Event) -> bool {
+        let kind = self.rx_frame_kind(event);
+        event.header.is_some_and(|header| self.hw.take_frame(header, kind, &mut self.frame))
+    }
+
+    /// Returns how the frame of an event is laid out. When the event itself does not tell, its command or its device
+    /// does: the header of a FIS from behind an expander looks like that of an SSP response.
+    fn rx_frame_kind(&self, event: &Event) -> RxFrameKind {
+        match event.kind {
+            EventKind::SmpResponse => RxFrameKind::SmpResponse,
+            EventKind::Received => RxFrameKind::Unsolicited,
+            EventKind::AtaError | EventKind::DeviceBits { .. } => RxFrameKind::SataFis,
+            EventKind::Response => RxFrameKind::SspResponse,
+            EventKind::Good
+            | EventKind::TransferError
+            | EventKind::Deferred
+            | EventKind::ProtocolError { .. }
+            | EventKind::PhyAborted
+            | EventKind::RecoveryAborted
+            | EventKind::RecoveryFailed { .. }
+            | EventKind::SequencerFault
+            | EventKind::StuckSlot { .. }
+            | EventKind::Ignored
+            | EventKind::Unknown => {
+                let target = event.itct.and_then(|tag| self.memory.targets.get_by_tag(tag));
+                let is_ata = self.command_of(event).is_some_and(ActiveCommand::is_ata)
+                    || target.is_some_and(|target| target.protocol == PhyProtocol::Sata);
+                if is_ata { RxFrameKind::SataFis } else { RxFrameKind::SspResponse }
+            }
         }
     }
 
@@ -180,8 +212,7 @@ impl<H: SasHw> SasTransport<'_, H> {
         for _ in 0..EVENTS_IN_CHIP {
             let Some(words) = self.hw.next_event() else { break };
             let event = Event::parse(words);
-            let has_frame =
-                event.header.is_some_and(|header| self.hw.take_frame(header, event.rx_frame_kind(), &mut self.frame));
+            let has_frame = self.take_frame(&event);
             if let EventKind::StuckSlot { element, .. } = event.kind
                 && let Some(slot) = self.hw.stuck_slot(element)
             {

@@ -250,21 +250,25 @@ fn the_receiver_is_back_on_the_line_after_any_end_of_the_calibration() {
 
 #[test]
 fn the_phase_correction_is_the_way_from_the_phase_to_the_centre_of_the_eye() {
-    for (phase, eye, pi_offset, field) in [
-        (16, [4, 4], 0, 0x000),
-        (16, [8, 2], 3, 0x600),
-        (16, [2, 8], -2, 0x500),
+    // The fields have a sign and three bits.
+    for (phase, eye, field) in [
+        (16, [4, 4], 0x000),
+        (16, [8, 2], 0x600),
+        (16, [2, 8], 0x500),
         // The edges are on both sides of the position 0.
-        (2, [6, 4], 1, 0x200),
+        (2, [6, 4], 0x200),
         // The stock firmware adds 32, not 64, to a negative sum of the edges, so the correction is -15; the field
         // takes three bits of it.
-        (30, [4, 4], -7, 0xf00),
+        (30, [4, 4], 0xf00),
     ] {
         let (mut hw, mut dfe) = (MockDfeHw::new(), DfeController::new());
         (hw.phase, hw.eye) = (phase, eye);
         assert_eq!(dfe.init_phy(&mut hw, PHY), Ok(()));
-        assert_eq!(dfe.status(PHY), DfeStatus { pi_offset, ..DfeStatus::IDLE }, "{phase} {eye:?}");
-        assert_eq!(hw.get(Register::EyeCapture), field, "{phase} {eye:?}");
+        // The register has the correction, but the receiver is not adapted, neither now nor after an OOB.
+        assert_eq!((hw.get(Register::EyeCapture), dfe.status(PHY)), (field, DfeStatus::IDLE), "{phase} {eye:?}");
+        dfe.enable_events(&mut hw, PHY);
+        hw.event(&mut dfe, EVENT_OOB);
+        assert_eq!((hw.get(Register::EyeCapture), dfe.status(PHY)), (field, DfeStatus::IDLE), "{phase} {eye:?}");
     }
 }
 
@@ -311,7 +315,7 @@ fn a_receiver_that_wakes_up_later_keeps_its_correction_and_does_not_touch_the_ot
     assert_eq!(dfe.init_phy(&mut hw, PHY), Ok(()));
     hw.writes.clear();
     assert_eq!(dfe.wake_phy(&mut hw, PHY), Ok(()));
-    assert_eq!(dfe.status(PHY).pi_offset, 3);
+    assert_eq!((hw.get(Register::EyeCapture), dfe.status(PHY)), (0x600, DfeStatus::IDLE));
     assert!(hw.writes.iter().all(|(register, _)| *register != Register::Common908));
 }
 
@@ -477,7 +481,7 @@ fn a_link_that_goes_ends_the_adaptation_and_its_window() {
     hw.tick(&mut dfe);
     hw.registers.insert(Register::LoopControl, 3);
     assert_eq!(dfe.recalibrate(&mut hw, PHY), Ok(()));
-    assert_eq!(dfe.status(PHY).state, DfeState::Idle);
+    assert_eq!(dfe.status(PHY), DfeStatus::IDLE);
     assert_eq!((hw.get(Register::SnwWindow), hw.get(Register::LoopControl)), (0x00c0_2933, 0));
     // The count of the windows starts again, so the first one is at 6 Gbit/s.
     hw.event(&mut dfe, EVENT_STEP);

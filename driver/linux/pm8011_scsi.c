@@ -50,16 +50,23 @@
 #define PM8011_LINK_SCAN_MS		1000
 /* How often to re-poll TARGET_LIST while firmware is running expander discovery */
 #define PM8011_DISCOVERY_POLL_MS	500
-/* Maximum probe attempts for a SAS target whose initial INQUIRY is not answered (BUSY, TIMEOUT or ABORTED) */
-#define PM8011_SAS_PROBE_RETRIES	5
+/* Maximum probe attempts for a target whose first INQUIRY or IDENTIFY DEVICE has a transient error */
+#define PM8011_PROBE_RETRIES		5
 /*
  * A disk answers INQUIRY without the medium, also while it spins up. The limit is the one SCSI has for its own INQUIRY,
  * and it is above the 15 seconds a command may wait behind a sector of the flash. The probe holds hba->rescan_lock for
- * one try only, so a dead target delays the others by this much at a time, PM8011_SAS_PROBE_RETRIES times at most.
+ * one try only, so a dead target delays the others by this much at a time, PM8011_PROBE_RETRIES times at most.
  */
 #define PM8011_INQUIRY_TIMEOUT_MS	20000
 /* How long the commands of a SATA disk may take to make way for IDENTIFY DEVICE */
 #define PM8011_IDLE_WAIT_MS		5000
+/*
+ * How long a SATA disk may take to answer IDENTIFY DEVICE. The rescan sends it under hba->rescan_lock and the error
+ * handling within PM8011_LINK_WAIT_MS, so one hung disk must leave time for the others. When a sector of the flash keeps
+ * the command waiting for longer, the disk pays with a reset and another try, not with its removal.
+ */
+#define PM8011_IDENTIFY_TIMEOUT_MS	5000
+static_assert(PM8011_IDLE_WAIT_MS + PM8011_IDENTIFY_TIMEOUT_MS < PM8011_LINK_WAIT_MS);
 /* How long the commands of a disk wait for link_work to find it after a reset: the link and IDENTIFY DEVICE */
 #define PM8011_RETURN_WAIT_MS		(PM8011_LINK_WAIT_MS + PM8011_IDLE_WAIT_MS)
 /*
@@ -182,6 +189,20 @@ int pm8011_find_target_by_handle(const struct pm8011_hba *hba, u16 handle)
 			return id;
 	}
 	return -1;
+}
+
+int pm8011_find_target_for_reset(const struct pm8011_hba *hba, u16 handle)
+{
+	unsigned int id;
+
+	if (!pm8011_valid_handle(handle))
+		return -1;
+	/* First: a target that still has the same number as its @handle has lost that disk, and a rescan is to find out. */
+	for (id = 0; id < PM8011_MAX_TARGETS; id++) {
+		if (READ_ONCE(hba->targets[id].probing_handle) == handle)
+			return id;
+	}
+	return pm8011_find_target_by_handle(hba, handle);
 }
 
 /*
@@ -402,15 +423,22 @@ static bool pm8011_has_returning(const struct pm8011_hba *hba)
 /* The handle for a command: 0, -ENOLINK while the disk is on its way back after a reset, -ENODEV when it is gone */
 static int pm8011_get_handle(const struct pm8011_hba *hba, const struct pm8011_target_state *target, u16 *handle)
 {
-	/* Pairs with pm8011_reset_begin() and pm8011_remove_target(). */
+	/* Pairs with pm8011_reset_begin(), pm8011_remove_target() and pm8011_publish_handle(). */
 	*handle = smp_load_acquire(&target->handle);
 	if (pm8011_valid_handle(*handle))
 		return 0;
 	if (pm8011_is_returning(hba, target))
 		return -ENOLINK;
-	/* The reset may have ended, and the disk come back, since the first look. */
-	*handle = READ_ONCE(target->handle);
+	/* The reset may have ended, and the disk come back, since the first look. Pairs as above. */
+	*handle = smp_load_acquire(&target->handle);
 	return pm8011_valid_handle(*handle) ? 0 : -ENODEV;
+}
+
+/* Lets the commands go to the disk with the handle. The description of the disk is complete by now. */
+static void pm8011_publish_handle(struct pm8011_target_state *target, u16 handle)
+{
+	/* Pairs with pm8011_get_handle(): who sees the handle sees the description of its disk. */
+	smp_store_release(&target->handle, handle);
 }
 
 void pm8011_scsi_reset_begin(struct pm8011_hba *hba, u16 target_id)
@@ -464,7 +492,7 @@ static int pm8011_exec_identify(struct pm8011_hba *hba, struct pm8011_target_sta
 		/* The claim lets only one caller be here at a time. */
 		WRITE_ONCE(target->probing_handle, handle);
 	}
-	ret = pm8011_exec_cqe(&hba->queues[0], &sqe, cqe);
+	ret = pm8011_exec_disk_cqe(&hba->queues[0], &sqe, PM8011_IDENTIFY_TIMEOUT_MS, cqe);
 	if (target) {
 		WRITE_ONCE(target->probing_handle, 0);
 		pm8011_release_claim(target, PM8011_ATA_UNQUEUED);
@@ -569,28 +597,98 @@ free:
 	return ret;
 }
 
-/* Legacy v1.0-1.2 path: makes a target of the disk on a direct PHY that has none. */
-static void pm8011_attach_phy(struct pm8011_hba *hba, unsigned int id, const struct pm8011_phy_info_entry *entry)
+/* The place and the address by which the probes of a disk that is no target yet are counted */
+struct pm8011_probe_id {
+	u64 sas_addr;
+	u8 phy_id;
+	bool behind_expander;
+};
+
+/* How many probes of the disk in a row have had no answer. Another disk in the slot starts from 0. */
+static u8 pm8011_probe_tries(struct pm8011_target_state *target, const struct pm8011_probe_id *probe)
 {
+	if (target->sas_addr != probe->sas_addr || target->behind_expander != probe->behind_expander ||
+	    target->expander_phy_id != probe->phy_id)
+		WRITE_ONCE(target->probe_retries, 0);
+	return READ_ONCE(target->probe_retries);
+}
+
+/* Counts a probe without an answer. Returns -EAGAIN when another one is due, and -ETIMEDOUT after the last one. */
+static int pm8011_count_probe(struct pm8011_hba *hba, unsigned int id, u16 handle, const char *kind,
+			      const struct pm8011_probe_id *probe)
+{
+	struct pm8011_target_state *target = &hba->targets[id];
+	u8 tries = pm8011_probe_tries(target, probe) + 1;
+	struct device *dev = &hba->pdev->dev;
+
+	WRITE_ONCE(target->probe_retries, tries);
+	target->behind_expander = probe->behind_expander;
+	target->expander_phy_id = probe->phy_id;
+	target->sas_addr = probe->sas_addr;
+	if (tries < PM8011_PROBE_RETRIES) {
+		dev_info(dev, "target %u (handle %u): %s device %016llx busy/not ready, will retry (%u/%u)\n", id, handle,
+			 kind, probe->sas_addr, tries, PM8011_PROBE_RETRIES);
+		return -EAGAIN;
+	}
+	dev_warn(dev, "target %u (handle %u): %s device %016llx did not respond after %u attempts\n", id, handle, kind,
+		 probe->sas_addr, tries);
+	return -ETIMEDOUT;
+}
+
+/*
+ * Reads who the SATA disk of a new target is. Returns -EAGAIN when it has not answered this time and has tries left,
+ * and -ETIMEDOUT when it has none.
+ */
+static int pm8011_probe_sata_disk(struct pm8011_hba *hba, unsigned int id, u16 handle,
+				  const struct pm8011_probe_id *probe)
+{
+	struct pm8011_target_state *target = &hba->targets[id];
+	int ret;
+
+	if (pm8011_probe_tries(target, probe) >= PM8011_PROBE_RETRIES)
+		return -ETIMEDOUT;
+	ret = pm8011_identify_disk(hba, target, id, handle, &target->ident);
+	/* A controller that has stopped tells nothing of the disk. */
+	if (pm8011_is_transient_probe_err(ret) && pm8011_is_live(hba))
+		return pm8011_count_probe(hba, id, handle, "SATA", probe);
+	WRITE_ONCE(target->probe_retries, 0);
+	return ret;
+}
+
+/*
+ * Legacy v1.0-1.2 path: makes a target of the disk on a direct PHY that has none.
+ * Returns -EAGAIN when a SATA disk did not answer the probe and still has retries remaining.
+ */
+static int pm8011_attach_phy(struct pm8011_hba *hba, unsigned int id, const struct pm8011_phy_info_entry *entry)
+{
+	const struct pm8011_probe_id probe = {
+		.sas_addr = le64_to_cpu(entry->attached_sas_addr),
+		.phy_id = (u8)id,
+	};
 	enum pm8011_target_kind kind = pm8011_phy_kind(hba, entry);
 	struct pm8011_target_state *target = &hba->targets[id];
 	u16 handle = le16_to_cpu(entry->itct_handle);
 	struct device *dev = &hba->pdev->dev;
 	u8 flags = PM8011_TARGET_FLAG_DIRECT_ATTACH;
+	int ret;
 
 	if (entry->link_state == PM8011_LINK_UP && entry->protocol == PM8011_PHY_PROTO_SAS_EXPANDER)
 		dev_warn(dev, "PHY %u: expanders require firmware with CAP_EXPANDER\n", id);
 
-	if (kind == PM8011_TARGET_NONE || !pm8011_valid_handle(handle))
-		return;
+	if (kind == PM8011_TARGET_NONE || !pm8011_valid_handle(handle)) {
+		/* The next disk on the PHY has all its tries. */
+		WRITE_ONCE(target->probe_retries, 0);
+		return 0;
+	}
 
 	memset(&target->ident, 0, sizeof(target->ident));
 	switch (kind) {
 	case PM8011_TARGET_NONE:
-		return;
+		return 0;
 	case PM8011_TARGET_SATA:
-		if (pm8011_identify_disk(hba, target, id, handle, &target->ident))
-			return;
+		ret = pm8011_probe_sata_disk(hba, id, handle, &probe);
+		if (ret)
+			return ret;
 		if (le16_to_cpu(entry->flags) & PM8011_PHY_NCQ_CAPABLE)
 			flags |= PM8011_TARGET_FLAG_NCQ_CAPABLE;
 		if (!pm8011_has_cap(hba, PM8011_CAP_NCQ) || !(flags & PM8011_TARGET_FLAG_NCQ_CAPABLE))
@@ -611,17 +709,18 @@ static void pm8011_attach_phy(struct pm8011_hba *hba, unsigned int id, const str
 	target->link_rate = entry->link_rate;
 	target->flags = flags;
 	target->parent_handle = PM8011_NO_HANDLE;
-	target->sas_addr = le64_to_cpu(entry->attached_sas_addr);
+	target->sas_addr = probe.sas_addr;
 	target->parent_sas_addr = 0;
 	atomic64_andnot(PM8011_ATA_WANT_UNQUEUED, &target->ata_busy);
-	WRITE_ONCE(target->handle, handle);
+	pm8011_publish_handle(target, handle);
 	/* Pairs with pm8011_queuecommand(). */
 	smp_store_release(&target->kind, kind);
+	return 0;
 }
 
 /*
  * Protocol v1.3 path: attaches a direct or expander-behind target from TARGET_LIST.
- * Returns -EAGAIN when a SAS target did not answer the probe and still has retries remaining.
+ * Returns -EAGAIN when the target did not answer the probe and still has retries remaining.
  */
 static int pm8011_attach_target_entry(struct pm8011_hba *hba, unsigned int id,
 				      const struct pm8011_target_entry *entry)
@@ -631,31 +730,26 @@ static int pm8011_attach_target_entry(struct pm8011_hba *hba, unsigned int id,
 	u16 handle = le16_to_cpu(entry->itct_handle);
 	u64 sas_addr = le64_to_cpu(entry->sas_addr);
 	bool behind_expander = (entry->flags & PM8011_TARGET_FLAG_BEHIND_EXPANDER) != 0;
+	const struct pm8011_probe_id probe = {
+		.sas_addr = sas_addr,
+		.phy_id = entry->expander_phy_id,
+		.behind_expander = behind_expander,
+	};
 	struct device *dev = &hba->pdev->dev;
-	u8 retries;
 	int ret;
 
 	if (kind == PM8011_TARGET_NONE || !pm8011_valid_handle(handle))
 		return 0;
 	/* Another disk has another handle. */
-	if (READ_ONCE(target->add_failures) >= PM8011_SAS_PROBE_RETRIES && target->refused_handle == handle)
+	if (READ_ONCE(target->add_failures) >= PM8011_PROBE_RETRIES && target->refused_handle == handle)
 		return -ENODEV;
-
-	/* Reset retry state if a different device now maps to this unused slot. */
-	retries = READ_ONCE(target->probe_retries);
-	if (retries && (target->sas_addr != sas_addr || target->behind_expander != behind_expander ||
-			target->expander_phy_id != entry->expander_phy_id)) {
-		retries = 0;
-		WRITE_ONCE(target->probe_retries, 0);
-	}
 
 	memset(&target->ident, 0, sizeof(target->ident));
 	switch (kind) {
 	case PM8011_TARGET_NONE:
 		return 0;
 	case PM8011_TARGET_SATA:
-		WRITE_ONCE(target->probe_retries, 0);
-		ret = pm8011_identify_disk(hba, target, id, handle, &target->ident);
+		ret = pm8011_probe_sata_disk(hba, id, handle, &probe);
 		if (ret)
 			return ret;
 		if (!pm8011_has_cap(hba, PM8011_CAP_NCQ) || !(entry->flags & PM8011_TARGET_FLAG_NCQ_CAPABLE))
@@ -671,25 +765,11 @@ static int pm8011_attach_target_entry(struct pm8011_hba *hba, unsigned int id,
 				 target->ident.queue_depth);
 		break;
 	case PM8011_TARGET_SAS:
-		if (retries >= PM8011_SAS_PROBE_RETRIES)
+		if (pm8011_probe_tries(target, &probe) >= PM8011_PROBE_RETRIES)
 			return -ETIMEDOUT;
 		ret = pm8011_probe_sas_disk(hba, id, handle, sas_addr);
-		if (ret == -EAGAIN) {
-			retries++;
-			WRITE_ONCE(target->probe_retries, retries);
-			target->behind_expander = behind_expander;
-			target->expander_phy_id = entry->expander_phy_id;
-			target->sas_addr = sas_addr;
-			if (retries < PM8011_SAS_PROBE_RETRIES) {
-				dev_info(dev,
-					 "target %u (handle %u): SAS device %016llx busy/not ready, will retry (%u/%u)\n",
-					 id, handle, sas_addr, retries, PM8011_SAS_PROBE_RETRIES);
-				return -EAGAIN;
-			}
-			dev_warn(dev, "target %u (handle %u): SAS device %016llx did not respond after %u attempts\n",
-				 id, handle, sas_addr, retries);
-			return -ETIMEDOUT;
-		}
+		if (ret == -EAGAIN)
+			return pm8011_count_probe(hba, id, handle, "SAS", &probe);
 		if (ret) {
 			WRITE_ONCE(target->probe_retries, 0);
 			return ret;
@@ -709,7 +789,7 @@ static int pm8011_attach_target_entry(struct pm8011_hba *hba, unsigned int id,
 	target->sas_addr = sas_addr;
 	target->parent_sas_addr = le64_to_cpu(entry->parent_sas_addr);
 	atomic64_andnot(PM8011_ATA_WANT_UNQUEUED, &target->ata_busy);
-	WRITE_ONCE(target->handle, handle);
+	pm8011_publish_handle(target, handle);
 	/* Pairs with pm8011_queuecommand(). */
 	smp_store_release(&target->kind, kind);
 	return 0;
@@ -727,6 +807,32 @@ static void pm8011_update_target_meta(struct pm8011_target_state *target, const 
 }
 
 /*
+ * Whether the SATA disk with the handle is that of the target; then the target gets its setting of the cache. Returns 1
+ * for the same disk, 0 for another one, and a negative error when it could not be checked.
+ */
+static int pm8011_is_same_sata_disk(struct pm8011_hba *hba, unsigned int id, u16 handle)
+{
+	struct pm8011_target_state *target = &hba->targets[id];
+	struct pm8011_ata_ident *ident;
+	int ret;
+
+	ident = kmalloc(sizeof(*ident), GFP_NOIO);
+	if (!ident)
+		return -ENOMEM;
+	ret = pm8011_identify_disk(hba, target, id, handle, ident);
+	if (!ret)
+		ret = !strcmp(ident->serial, target->ident.serial) && !strcmp(ident->model, target->ident.model) &&
+		      ident->sectors == target->ident.sectors;
+	else if (!pm8011_is_transient_probe_err(ret) && pm8011_is_live(hba))
+		ret = 0;	/* the disk itself does not answer as it did */
+	/* A reset may bring the disk back with its own setting of the cache. */
+	if (ret > 0)
+		pm8011_ata_ident_set_write_cache(&target->ident, ident->write_cache);
+	kfree(ident);
+	return ret;
+}
+
+/*
  * Legacy PHY_INFO identity check: whether the PHY still has the disk of its target; then the target gets the new
  * handle. Returns 1 for the same disk, 0 for another one or none, and a negative error when it could not be checked.
  */
@@ -734,34 +840,20 @@ static int pm8011_is_same_phy_disk(struct pm8011_hba *hba, unsigned int id, cons
 {
 	struct pm8011_target_state *target = &hba->targets[id];
 	u16 handle = le16_to_cpu(entry->itct_handle);
-	struct pm8011_ata_ident *ident;
-	int ret = 0;
+	int ret;
 
 	if (target->kind == PM8011_TARGET_NONE || pm8011_phy_kind(hba, entry) != target->kind ||
 	    !pm8011_valid_handle(handle))
 		return 0;
-	if (target->kind == PM8011_TARGET_SAS) {
+	if (target->kind == PM8011_TARGET_SAS)
 		ret = le64_to_cpu(entry->attached_sas_addr) == target->sas_addr;
-	} else {
-		ident = kmalloc(sizeof(*ident), GFP_NOIO);
-		if (!ident)
-			return -ENOMEM;
-		ret = pm8011_identify_disk(hba, target, id, handle, ident);
-		if (!ret)
-			ret = !strcmp(ident->serial, target->ident.serial) &&
-			      !strcmp(ident->model, target->ident.model) && ident->sectors == target->ident.sectors;
-		else if (ret != -EBUSY && ret != -ENOMEM && ret != -ECANCELED && ret != -EAGAIN && pm8011_is_live(hba))
-			ret = 0;	/* the disk itself does not answer as it did */
-		/* A reset may bring the disk back with its own setting of the cache. */
-		if (ret > 0)
-			pm8011_ata_ident_set_write_cache(&target->ident, ident->write_cache);
-		kfree(ident);
-	}
+	else
+		ret = pm8011_is_same_sata_disk(hba, id, handle);
 	if (ret > 0) {
 		target->link_rate = entry->link_rate;
 		target->port_id = entry->port_id;
 		target->parent_phy_mask = entry->port_phy_mask ? entry->port_phy_mask : (u8)BIT(id);
-		WRITE_ONCE(target->handle, handle);
+		pm8011_publish_handle(target, handle);
 	}
 	return ret;
 }
@@ -777,8 +869,7 @@ static int pm8011_is_same_target(struct pm8011_hba *hba, unsigned int id, const 
 	bool behind_expander = (entry->flags & PM8011_TARGET_FLAG_BEHIND_EXPANDER) != 0;
 	u16 handle = le16_to_cpu(entry->itct_handle);
 	u64 sas_addr = le64_to_cpu(entry->sas_addr);
-	struct pm8011_ata_ident *ident;
-	int ret = 0;
+	int ret;
 
 	if (!target->in_use || target->kind == PM8011_TARGET_NONE || kind != target->kind ||
 	    target->behind_expander != behind_expander || !pm8011_valid_handle(handle))
@@ -789,22 +880,11 @@ static int pm8011_is_same_target(struct pm8011_hba *hba, unsigned int id, const 
 	} else {
 		if (behind_expander && target->sas_addr && sas_addr != target->sas_addr)
 			return 0;
-		ident = kmalloc(sizeof(*ident), GFP_NOIO);
-		if (!ident)
-			return -ENOMEM;
-		ret = pm8011_identify_disk(hba, target, id, handle, ident);
-		if (!ret)
-			ret = !strcmp(ident->serial, target->ident.serial) &&
-			      !strcmp(ident->model, target->ident.model) && ident->sectors == target->ident.sectors;
-		else if (ret != -EBUSY && ret != -ENOMEM && ret != -ECANCELED && ret != -EAGAIN && pm8011_is_live(hba))
-			ret = 0;
-		if (ret > 0)
-			pm8011_ata_ident_set_write_cache(&target->ident, ident->write_cache);
-		kfree(ident);
+		ret = pm8011_is_same_sata_disk(hba, id, handle);
 	}
 	if (ret > 0) {
 		pm8011_update_target_meta(target, entry);
-		WRITE_ONCE(target->handle, handle);
+		pm8011_publish_handle(target, handle);
 	}
 	return ret;
 }
@@ -1370,11 +1450,23 @@ static void pm8011_decode_sata(struct scsi_cmnd *scmd, const struct pm8011_cmd_s
 	else
 		pm8011_satl_make_fis(fis, pm8011_stp_ata_status(detail), pm8011_stp_ata_error(detail));
 
+	/* The caller has asked for the registers, and zeros in their place would pass for the answer of the disk. */
+	if (success && priv->task.ck_cond && fis[0] != PM8011_FIS_REG_D2H) {
+		/*
+		 * Per SATA 3.x §11.7, a successful PIO Data-In transfer ends with PIO Setup + Data FIS and no trailing
+		 * Register D2H FIS, so PM8011 delivers IMQ 0x200 with fis_len == 0 (matching aap2.mem 0x9c85c39c and
+		 * 0x9c8641c4..0x9c8642b4). Synthesize DRDY|DSC (0x50) so ATA PASS-THROUGH PIO-IN with CK_COND (such as
+		 * udev ata_id IDENTIFY DEVICE) returns a valid ATA Status Return descriptor without failing the I/O.
+		 * Non-Data, DMA and PIO Data-Out always carry a trailing D2H FIS, so missing one stays DID_ERROR.
+		 */
+		if (priv->task.protocol != PM8011_STP_PIO || priv->task.dir != PM8011_SATL_DIR_FROM_DEVICE) {
+			scmd->result = DID_ERROR << 16;
+			return;
+		}
+		pm8011_satl_make_fis(fis, 0x50, 0x00);
+	}
 	pm8011_satl_complete(&priv->task, fis, &reply);
 	pm8011_set_reply(scmd, &reply);
-	/* The caller has asked for the registers, and zeros in their place would pass for the answer of the disk. */
-	if (success && priv->task.ck_cond && fis[0] != PM8011_FIS_REG_D2H)
-		scmd->result = DID_ERROR << 16;
 	if (!success)
 		return;
 	switch (priv->task.update_write_cache) {
@@ -1777,9 +1869,12 @@ static bool pm8011_was_reset(const struct pm8011_target_state *target, int reset
 	return atomic_read_acquire(&target->resetting) || atomic_read(&target->resets) != resets;
 }
 
-/* Legacy PHY_INFO rescan of one direct PHY. @entry was read after target->resets, which was @resets. */
+/*
+ * Legacy PHY_INFO rescan of one direct PHY. @entry was read after target->resets, which was @resets. Sets
+ * @probes_pending when the disk has not answered and another rescan is due.
+ */
 static void pm8011_rescan_phy(struct pm8011_hba *hba, unsigned int id, const struct pm8011_phy_info_entry *entry,
-			      int resets)
+			      int resets, bool *probes_pending)
 {
 	struct pm8011_target_state *target = &hba->targets[id];
 
@@ -1787,6 +1882,8 @@ static void pm8011_rescan_phy(struct pm8011_hba *hba, unsigned int id, const str
 	if (pm8011_was_reset(target, resets))
 		return;
 	if (target->kind != PM8011_TARGET_NONE) {
+		int same;
+
 		if (pm8011_phy_kind(hba, entry) == target->kind &&
 		    le16_to_cpu(entry->itct_handle) == READ_ONCE(target->handle))
 			return;
@@ -1794,13 +1891,17 @@ static void pm8011_rescan_phy(struct pm8011_hba *hba, unsigned int id, const str
 		if (pm8011_phy_kind(hba, entry) == PM8011_TARGET_NONE &&
 		    !pm8011_valid_handle(READ_ONCE(target->handle)) && pm8011_is_returning(hba, target))
 			return;
-		/* An error does not mean another disk. */
-		if (pm8011_is_same_phy_disk(hba, id, entry) || pm8011_was_reset(target, resets))
+		same = pm8011_is_same_phy_disk(hba, id, entry);
+		/* An error does not mean another disk, but the target has no working handle until the check succeeds. */
+		if (same < 0)
+			*probes_pending = true;
+		if (same || pm8011_was_reset(target, resets))
 			return;
 		dev_info(&hba->pdev->dev, "PHY %u: the disk is gone\n", id);
 		pm8011_remove_target(hba, id);
 	}
-	pm8011_attach_phy(hba, id, entry);
+	if (pm8011_attach_phy(hba, id, entry) == -EAGAIN)
+		*probes_pending = true;
 	if (target->kind != PM8011_TARGET_NONE)
 		scsi_scan_target(&hba->shost->shost_gendev, 0, id, SCAN_WILD_CARD, SCSI_SCAN_RESCAN);
 }
@@ -1809,6 +1910,7 @@ static int pm8011_rescan_phys(struct pm8011_hba *hba)
 {
 	struct pm8011_phy_info_table *table;
 	int resets[PM8011_MAX_PHYS];
+	bool probes_pending = false;
 	unsigned int id;
 	int ret;
 
@@ -1821,17 +1923,21 @@ static int pm8011_rescan_phys(struct pm8011_hba *hba)
 		resets[id] = atomic_read(&hba->targets[id].resets);
 	ret = pm8011_read_phy_info(hba, table);
 	for (id = 0; !ret && id < PM8011_MAX_PHYS; id++)
-		pm8011_rescan_phy(hba, id, &table->entries[id], resets[id]);
-	if (!ret)
-		WRITE_ONCE(hba->probes_pending, pm8011_has_returning(hba));
+		pm8011_rescan_phy(hba, id, &table->entries[id], resets[id], &probes_pending);
+	if (!ret) {
+		probes_pending |= pm8011_has_returning(hba);
+		WRITE_ONCE(hba->probes_pending, probes_pending);
+	}
 	mutex_unlock(&hba->rescan_lock);
 	kfree(table);
+	if (!ret && probes_pending && pm8011_disks_ready(hba))
+		mod_delayed_work(system_wq, &hba->link_work, msecs_to_jiffies(PM8011_LINK_SCAN_MS));
 	return ret;
 }
 
 /*
  * Hands a SATA disk that is attached to SCSI. When SCSI refuses it, the target is free again, so that the next rescan
- * starts from the beginning. Returns whether that rescan is due: after PM8011_SAS_PROBE_RETRIES refusals the disk is left
+ * starts from the beginning. Returns whether that rescan is due: after PM8011_PROBE_RETRIES refusals the disk is left
  * alone.
  */
 static bool pm8011_add_sata_device(struct pm8011_hba *hba, unsigned int id, u16 handle)
@@ -1849,9 +1955,9 @@ static bool pm8011_add_sata_device(struct pm8011_hba *hba, unsigned int id, u16 
 	target->refused_handle = handle;
 	WRITE_ONCE(target->add_failures, failures);
 	dev_warn(&hba->pdev->dev, "target %u: scsi_add_device failed: %d (%u/%u)\n", id, ret, failures,
-		 PM8011_SAS_PROBE_RETRIES);
+		 PM8011_PROBE_RETRIES);
 	pm8011_remove_target(hba, id);
-	return failures < PM8011_SAS_PROBE_RETRIES;
+	return failures < PM8011_PROBE_RETRIES;
 }
 
 static void pm8011_reconcile_target(struct pm8011_hba *hba, unsigned int id, const struct pm8011_target_entry *entry,
@@ -1867,14 +1973,20 @@ static void pm8011_reconcile_target(struct pm8011_hba *hba, unsigned int id, con
 		return;
 
 	if (target->in_use && target->kind != PM8011_TARGET_NONE) {
+		int same;
+
 		/* Unchanged target: refresh metadata only, zero disruption to active I/O. */
 		if (target->kind == kind && target->behind_expander == behind_expander &&
 		    READ_ONCE(target->handle) == handle && (!sas_addr || target->sas_addr == sas_addr)) {
 			pm8011_update_target_meta(target, entry);
 			return;
 		}
-		/* Reconnected with new handle (or transient probe error): pm8011_is_same_target updates handle. */
-		if (pm8011_is_same_target(hba, id, entry) || pm8011_was_reset(target, resets))
+		/* Reconnected with new handle: pm8011_is_same_target() updates it. */
+		same = pm8011_is_same_target(hba, id, entry);
+		/* An error does not mean another disk, but the target has no working handle until the check succeeds. */
+		if (same < 0)
+			*probes_pending = true;
+		if (same || pm8011_was_reset(target, resets))
 			return;
 		dev_info(&hba->pdev->dev, "target %u (SAS %016llx): the disk was replaced\n", id, target->sas_addr);
 		pm8011_remove_target(hba, id);
@@ -2115,7 +2227,7 @@ int pm8011_scsi_phy_control(struct pm8011_hba *hba, u16 phy_id, u8 action, u8 ra
 
 int pm8011_scsi_target_reset(struct pm8011_hba *hba, u16 handle, u8 action, struct pm8011_cqe *cqe)
 {
-	int tid = pm8011_find_target_by_handle(hba, handle);
+	int tid = pm8011_find_target_for_reset(hba, handle);
 	DECLARE_BITMAP(targets, PM8011_MAX_TARGETS);
 	bool done;
 	int ret;
@@ -2471,6 +2583,7 @@ int pm8011_scsi_init(struct pm8011_hba *hba)
 	unsigned int max_sgl = le16_to_cpu(hba->table.max_sgl_entries);
 	struct device *dev = &hba->pdev->dev;
 	struct pm8011_phy_info_table *table = NULL;
+	bool probes_pending = false;
 	struct Scsi_Host *shost;
 	unsigned int id;
 	int ret;
@@ -2510,7 +2623,9 @@ int pm8011_scsi_init(struct pm8011_hba *hba)
 		if (ret)
 			goto free;
 		for (id = 0; id < PM8011_MAX_PHYS; id++)
-			pm8011_attach_phy(hba, id, &table->entries[id]);
+			if (pm8011_attach_phy(hba, id, &table->entries[id]) == -EAGAIN)
+				probes_pending = true;
+		WRITE_ONCE(hba->probes_pending, probes_pending);
 		kfree(table);
 		table = NULL;
 	}

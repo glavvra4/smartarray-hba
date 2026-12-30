@@ -920,7 +920,8 @@ static inline const char *pm8011_dfe_state_name(u8 state)
  * @entry: the PHY
  * @has_dfe: whether the firmware has PM8011_CAP_DFE; without it the fields mean nothing, and the text is "-"
  *
- * The parameters follow the state when the firmware has any: all of them, as a tap of 0 is a value too.
+ * The parameters follow the state when the firmware has any: all of them, as a tap of 0 is a value too. An idle receiver
+ * has none: what is left in the fields is of an earlier adaptation.
  */
 static inline void pm8011_format_dfe(char text[PM8011_DFE_TEXT_SIZE], const struct pm8011_phy_info_entry *entry,
 				     bool has_dfe)
@@ -929,8 +930,9 @@ static inline void pm8011_format_dfe(char text[PM8011_DFE_TEXT_SIZE], const stru
 	bool measured = entry->dfe_dlev != PM8011_NO_DLEV;
 	char dlev[4] = "-";
 
-	if (!has_dfe || !(entry->dfe_ctle_gain || entry->dfe_pi_offset || (measured && entry->dfe_dlev) ||
-			  entry->dfe_h1 || entry->dfe_h2)) {
+	if (!has_dfe || entry->dfe_state == PM8011_DFE_IDLE ||
+	    !(entry->dfe_ctle_gain || entry->dfe_pi_offset || (measured && entry->dfe_dlev) || entry->dfe_h1 ||
+	      entry->dfe_h2)) {
 		snprintf(text, PM8011_DFE_TEXT_SIZE, "%s", state);
 		return;
 	}
