@@ -60,7 +60,7 @@ fn names(directory: &Path) -> Vec<String> {
 
 const INSPECTED: &str = "\
 Size:         4194304 B
-SHA-256:      31947ae9b79a57033d27b8e79c4b09cb5a05bdf4291ec07dbef73fe73c774b71
+SHA-256:      f31f64a68cd427a8efc1f9e51384c14a9ec69a217d365901c0410082aadf8c4e
 ILA checksum: 0x00 (0x010000..0x390000, expected 0x00)
 
 SANDMAN
@@ -95,6 +95,7 @@ boot_cfg ATU
 
 boot_cfg: tables
   GSM        queue 9: depth 0x400, 3 of 128 rings active
+  unpack     AAP1 0x804a0000+0x50000, AAP2 and IOP 0x804a0000+0x160000
   ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
   initstring 4 records, keys: 0x01 0x06 0xf0
   CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
@@ -128,28 +129,30 @@ fn inspect_describes_the_image() {
 
 const INSPECTED_DUMP: &str = "\
 Size:          8388608 B (flash dump, 2 x 4 MiB banks)
-SHA-256:       9ef0c7fab1a479340518d8b8307468037a98aa4d2b41ea3e55d1edd1abf60680
+SHA-256:       e6a9f36f44dd30667e0f3ccc3357498fe2c6c37c0fbdd2e640342f25d14a9a90
 Bank selector: 0x02 (bank 2) @ 0x400000
 
 Bank 1 @ 0x000000
-  SHA-256    31947ae9b79a57033d27b8e79c4b09cb5a05bdf4291ec07dbef73fe73c774b71
+  SHA-256    f31f64a68cd427a8efc1f9e51384c14a9ec69a217d365901c0410082aadf8c4e
   ILA sum    0x00 (expected 0x00)
   CRC-32     valid for all slots (6)
   SANDMAN    BB=2.00 FW=6.63
   subsystem 103c:3241 (HPE Smart Array P212) (boot_cfg default; ILA overrides actual ID)
   GSM        queue 9: depth 0x400, 3 of 128 rings active
+  unpack     AAP1 0x804a0000+0x50000, AAP2 and IOP 0x804a0000+0x160000
   ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
   initstring 4 records, keys: 0x01 0x06 0xf0
   CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
   CPQ_LZH containers: 8
 
 Bank 2 @ 0x400000
-  SHA-256    aa24dae845bb2abeb2d2e33ca9897622d2ba1bc411bf9a22f65630c34ac70c98
+  SHA-256    be1414810e37abc37c92638c787b6aedec22be8fc0783e5149c973bfc634b414
   ILA sum    0x1a (expected 0x00)
   CRC-32     valid for all slots (6)
   SANDMAN    BB=2.00 FW=6.64
   subsystem 103c:3245 (HPE Smart Array P410i) (boot_cfg default; ILA overrides actual ID)
   GSM        queue 9: depth 0x400, 3 of 128 rings active
+  unpack     AAP1 0x804a0000+0x50000, AAP2 and IOP 0x804a0000+0x160000
   ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
   initstring 4 records, keys: 0x01 0x06 0xf0
   CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
@@ -299,6 +302,13 @@ fn verify_checks_the_tables_of_boot_cfg_and_the_programs_as_the_ila_does() {
         );
         assert_eq!(failures(name, &bytes), [line]);
     }
+    // `boot_cfg` gives the buffer of AAP1 0x1000 bytes in place of 0x50000.
+    let mut short = with(0x28_1005, 0);
+    short[0x28_1006] = 0x10;
+    recalculate_checksum8(&mut short).unwrap();
+    let line = "[FAIL] aap1.mem: cannot be loaded by ILA: ELF size is 4112 B, ILA unpack buffer is 4096 B; \
+                strip unused sections";
+    assert_eq!(failures("buffer.bin", &short), [line]);
 }
 
 /// Optional test against the proprietary HPE stock 6.64 firmware image.
@@ -326,13 +336,14 @@ fn live_dump() -> (Vec<u8>, Vec<u8>) {
 
 const INSPECTED_LIVE_DUMP: &str = "  \
   image without ILA: selector sector occupies its space
-  SHA-256    82580469d78cbfc8cab61beb3fe77dfd92996061e2a7e2acd4909217635945e6 (0x410000..0x78ffff)
+  SHA-256    d80ee669f5fe33f88da8f0a398ca2ff345ba4cde2fe221ed435c763c763b7499 (0x410000..0x78ffff)
   ILA sum    0x00 (expected 0x00)
   CRC-32     valid for all slots (6)
   SANDMAN    BB=2.00 FW=6.63
   SANDMAN    none (tail @ 0x7f0000)
   subsystem 103c:3241 (HPE Smart Array P212) (boot_cfg default; ILA overrides actual ID)
   GSM        queue 9: depth 0x400, 3 of 128 rings active
+  unpack     AAP1 0x804a0000+0x50000, AAP2 and IOP 0x804a0000+0x160000
   ILA slots  0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
   initstring 4 records, keys: 0x01 0x06 0xf0
   CLD        SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
@@ -382,7 +393,7 @@ fn extract_bank_writes_an_image_that_verify_accepts_and_overwrites_nothing() {
 ILA:     0x000000..0x00ffff of dump, from bank 1
 Bank 2:  0x410000..0x7fffff of dump
 SANDMAN: bank 2 @ 0x7f0000 is erased, copied header from @ 0x010000 to @ 0x3f0000
-SHA-256: 613195730ca089242e73aeec3707b06a01fc6e19e58efd507995bd5de959b93d
+SHA-256: 0f811713b451cfdbac64e72b39332deab934fdb1bb5bb5d9175040baa0ccde23
 ";
     assert_eq!(fwtool(&args("2".as_ref())), (Some(0), expected.to_owned(), String::new()));
     assert!(fs::read(&output).unwrap() == second);
@@ -395,7 +406,7 @@ SHA-256: 613195730ca089242e73aeec3707b06a01fc6e19e58efd507995bd5de959b93d
     fs::remove_file(&output).unwrap();
     let expected = "\
 Bank 1:  0x000000..0x3fffff of dump unchanged
-SHA-256: 31947ae9b79a57033d27b8e79c4b09cb5a05bdf4291ec07dbef73fe73c774b71
+SHA-256: f31f64a68cd427a8efc1f9e51384c14a9ec69a217d365901c0410082aadf8c4e
 ";
     assert_eq!(fwtool(&args("1".as_ref())), (Some(0), expected.to_owned(), String::new()));
     assert!(fs::read(&output).unwrap() == common::synthetic_image());
@@ -428,12 +439,13 @@ fn extract_bank_refuses_a_damaged_bank_and_writes_nothing() {
 }
 
 const COMPARED_BANKS: &str = "\
-[!] SHA-256 of full 4 MiB: 31947ae9b79a57033d27b8e79c4b09cb5a05bdf4291ec07dbef73fe73c774b71 -> 4ea77e962711aa170831d1df49e681fd798c9fca38928e11bcaee85a5aeb9d21
-[!] SHA-256 0x010000..0x38ffff: ef6d22955e78520609b00bc6bc29e7cd9aa9022db3500a47027ae52598b6f1e7 -> 82580469d78cbfc8cab61beb3fe77dfd92996061e2a7e2acd4909217635945e6
+[!] SHA-256 of full 4 MiB: f31f64a68cd427a8efc1f9e51384c14a9ec69a217d365901c0410082aadf8c4e -> 92703553da6028ab182db94b757a1177e82bee884afc7cf9d624772df58d97c5
+[!] SHA-256 0x010000..0x38ffff: 68d05ef0341eef51dad56c6743c8e1ccd13dec7798a62c344419e10c2445bab5 -> d80ee669f5fe33f88da8f0a398ca2ff345ba4cde2fe221ed435c763c763b7499
 [=] SANDMAN: BB=2.00 FW=6.63
 [!] ILA: SHA-256 581f9b1e6dd42dee4af2643be701375eb422a356846d59da9b3cf31a2680bf9f -> none, selector sector occupies its space
 [=] boot_cfg PCIe: subsystem 103c:3241 (HPE Smart Array P212), class 73:74:75
 [=] boot_cfg GSM: queue 9: depth 0x400, 3 of 128 rings active
+[=] boot_cfg unpack buffers: AAP1 0x804a0000+0x50000, AAP2 and IOP 0x804a0000+0x160000
 [=] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, firmware.stp)
 [=] boot_cfg initstring: 4 records, keys: 0x01 0x06 0xf0
 [=] CLD: SATA G1 (LE), SATA G2 (LE), SAS G2 (LE), SAS G3 (LE)
@@ -647,7 +659,7 @@ fn patch_ila_checksum_writes_a_copy_with_a_zero_sum_and_overwrites_nothing() {
     let input = dir.file("input.bin", &bad);
     let output = dir.0.join("output.bin");
     let args = ["patch-ila-checksum".as_ref(), input.as_os_str(), output.as_os_str()];
-    let expected = "ILA checksum: 0x7d -> 0x00\nByte 0x38ffff: 0x97 -> 0x1a\n";
+    let expected = "ILA checksum: 0x3c -> 0x00\nByte 0x38ffff: 0x97 -> 0x5b\n";
     assert_eq!(fwtool(&args), (Some(0), expected.to_owned(), String::new()));
     let written = fs::read(&output).unwrap();
     assert!(written[..0x38_ffff] == bad[..0x38_ffff] && written[0x38_ffff..] == good[0x38_ffff..]);
@@ -692,7 +704,7 @@ fn patch_bootblock_writes_a_copy_with_the_block_and_a_zero_sum_and_overwrites_no
     let block = dir.file("boot.bin", b"boot");
     let output = dir.0.join("output.bin");
     let args = ["patch-bootblock".as_ref(), base.as_os_str(), block.as_os_str(), output.as_os_str()];
-    let expected = "Bootblock:    4 B of 65536 B, remainder erased\nILA checksum: 0x7d -> 0x00\n";
+    let expected = "Bootblock:    4 B of 65536 B, remainder erased\nILA checksum: 0x3c -> 0x00\n";
     assert_eq!(fwtool(&args), (Some(0), expected.to_owned(), BOOTBLOCK_WARNING.to_owned()));
     let written = fs::read(&output).unwrap();
     assert!(written[..4] == *b"boot" && written[4..0x1_0000].iter().all(|byte| *byte == 0xff));
@@ -733,7 +745,7 @@ fn replace_container_writes_a_copy_that_verify_accepts_and_overwrites_nothing() 
 Container:     aap1.mem @ 0x290000, 4112 B -> 195 B
 Slot:          195 / 65007 B (64812 B free)
 Slot CRC-32:   0x20d91663
-Byte 0x38ffff: 0x1a -> 0xcb
+Byte 0x38ffff: 0x5b -> 0x0c
 ";
     assert_eq!(fwtool(&args("aap1.mem".as_ref())), (Some(0), expected.to_owned(), String::new()));
     assert!(fs::read(&base).unwrap() == base_bytes);
@@ -775,6 +787,55 @@ ILA checks for AAP1 (aap1.mem) passed
     );
     let args = ["check-elf".as_ref(), elf.as_os_str(), "aap2".as_ref()];
     assert_eq!(fwtool(&args), (Some(1), String::new(), error));
+
+    // An aligned address does not help when the offset in the file has another remainder.
+    let mut bytes = build_mips_park_elf(0x8018_0000);
+    bytes[0x38..0x3c].copy_from_slice(&0x10_u32.to_le_bytes());
+    bytes[0x50..0x54].copy_from_slice(&0x40_u32.to_le_bytes());
+    let elf = dir.file("offset.elf", &bytes);
+    let error = format!(
+        "pm8011-fwtool: {elf:?} cannot be loaded by ILA: ILA will reject segment 0: p_vaddr 0x80180000 and p_offset \
+         0x10 are not congruent modulo p_align 0x40 (0xaa000016)\n"
+    );
+    assert_eq!(fwtool(&["check-elf".as_ref(), elf.as_os_str()]), (Some(1), String::new(), error));
+}
+
+#[test]
+fn check_elf_marks_a_program_that_needs_a_longer_unpack_buffer() {
+    let dir = Workdir::new("check-large-elf");
+    let check = |name: &str, vaddr, size| {
+        let mut bytes = build_mips_park_elf(vaddr);
+        bytes.resize(size, 0);
+        let elf = dir.file(name, &bytes);
+        let result = fwtool(&["check-elf".as_ref(), elf.as_os_str()]);
+        (elf, result)
+    };
+    let expected = "\
+Entry point: 0x80180000
+Size:        1441792 B, ILA unpack buffer is 1441792 B
+WARNING:     ELF exceeds stock buffer 327680 B: build-hba-image will expand it at boot_cfg + 0x1004 (unless --aap1-slot keep; verified against ILA 02.31 code, not yet tested on hardware)
+
+PT_LOAD
+  0x80180000  filesz      16 B  memsz      16 B  align 0x1000  R-X
+
+ILA checks for AAP1 (aap1.mem) passed
+";
+    assert_eq!(check("large.elf", 0x8018_0000, 0x16_0000).1, (Some(0), expected.to_owned(), String::new()));
+
+    // The same address is free beside the stock buffer.
+    assert_eq!(check("free.elf", 0x8050_0000, 0x5_0000).1.0, Some(0));
+    let (elf, result) = check("inside.elf", 0x8050_0000, 0x5_0001);
+    let error = format!(
+        "pm8011-fwtool: {elf:?} cannot be loaded by ILA: ILA will reject segment 0: 0x10 B at 0x80500000 overlaps \
+         ILA memory 0x004a0000..0x005fffff\n"
+    );
+    assert_eq!(result, (Some(1), String::new(), error));
+    let (elf, result) = check("too-large.elf", 0x8018_0000, 0x16_0001);
+    let error = format!(
+        "pm8011-fwtool: {elf:?} cannot be loaded by ILA: ELF size is 1441793 B, ILA unpack buffer is 1441792 B; \
+         strip unused sections\n"
+    );
+    assert_eq!(result, (Some(1), String::new(), error));
 }
 
 #[test]
@@ -793,8 +854,9 @@ aap2.mem: 195 / 261615 B (261420 B free)
   @ 0x200000, ELF 4112 B, slot CRC-32 0xcb0d257f
 firmware.stp: 195 / 654575 B (654380 B free)
   @ 0x010100, ELF 4112 B, slot CRC-32 0xbb9748e7
+aap1.mem slot: 0x290000, boot_cfg slot table unchanged from base image
 ILA checksum: 0x00
-SHA-256:      268e3bdcb36747749e1e4c943136a5599b6eb1222c1371f064d9138b71de431c
+SHA-256:      eafce6fce9b6418d796b2d2212993a09e85780183d63314468f174a8a39916e6
 ";
     assert_eq!(fwtool(&args(elf.as_os_str())), (Some(0), expected.to_owned(), String::new()));
     assert!(fs::read(&output).unwrap() == build_hba_image(&base_bytes, &program).unwrap().image);
@@ -811,6 +873,93 @@ SHA-256:      268e3bdcb36747749e1e4c943136a5599b6eb1222c1371f064d9138b71de431c
     );
     assert_eq!(fwtool(&args(base.as_os_str())), (Some(1), String::new(), error));
     assert!(!output.exists());
+}
+
+#[test]
+fn build_hba_image_exchanges_the_aap_slots_and_verify_and_diff_see_it() {
+    let dir = Workdir::new("aap1-slot");
+    let base = dir.file("base.bin", &common::synthetic_image());
+    let elf = dir.file("hba.elf", &build_mips_park_elf(0x8018_0000));
+    let output = dir.0.join("output.bin");
+    let args = [
+        "build-hba-image".as_ref(),
+        base.as_os_str(),
+        elf.as_os_str(),
+        output.as_os_str(),
+        "--aap1-slot".as_ref(),
+        "wide".as_ref(),
+    ];
+    let (code, stdout, stderr) = fwtool(&args);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let line = "aap1.mem slot: 0x200000, aap1.mem and aap2.mem entries swapped in boot_cfg \
+                (verified against ILA 02.31 code, not yet tested on hardware)";
+    assert_eq!(stdout.lines().find(|line| line.starts_with("aap1.mem slot:")), Some(line));
+
+    let (code, stdout, stderr) = fwtool(&["verify".as_ref(), output.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+
+    let (code, stdout, stderr) = fwtool(&["diff".as_ref(), base.as_os_str(), output.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let line = "[!] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, \
+                aap2.mem, firmware.stp) -> 0xb8200000+0x40000, 0xb8290000+0x10000, 0xb8010100+0x9ff00 (aap1.mem, \
+                aap2.mem, firmware.stp)";
+    assert_eq!(stdout.lines().find(|line| line.contains("boot_cfg ILA slots")), Some(line));
+}
+
+#[test]
+fn build_hba_image_gives_a_large_program_the_longest_slot_and_buffer() {
+    let dir = Workdir::new("aap1-max");
+    let base = dir.file("base.bin", &common::synthetic_image());
+    let mut program = build_mips_park_elf(0x8018_0000);
+    program.resize(350 << 10, 0);
+    let elf = dir.file("hba.elf", &program);
+    let output = dir.0.join("output.bin");
+    let run = |placement: &str| {
+        fwtool(&[
+            "build-hba-image".as_ref(),
+            base.as_os_str(),
+            elf.as_os_str(),
+            output.as_os_str(),
+            "--aap1-slot".as_ref(),
+            placement.as_ref(),
+        ])
+    };
+    let error = format!(
+        "pm8011-fwtool: {elf:?} cannot be loaded by ILA: ELF size is 358400 B, ILA unpack buffer is 327680 B; \
+         strip unused sections\n"
+    );
+    assert_eq!(run("keep"), (Some(1), String::new(), error));
+    assert!(!output.exists());
+
+    let (code, stdout, stderr) = run("max");
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let expected = [
+        "aap1.mem slot: 0x010100, aap1.mem and firmware.stp entries swapped in boot_cfg \
+         (verified against ILA 02.31 code, not yet tested on hardware)",
+        "aap1.mem unpack buffer: 327680 B -> 1441792 B at boot_cfg + 0x1004 \
+         (verified against ILA 02.31 code, not yet tested on hardware)",
+    ];
+    let changes: Vec<_> = stdout.lines().filter(|line| line.contains("boot_cfg")).collect();
+    assert_eq!(changes, expected);
+
+    let (code, stdout, stderr) = fwtool(&["verify".as_ref(), output.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+
+    let (_, stdout, _) = fwtool(&["inspect".as_ref(), output.as_os_str()]);
+    let line = "  unpack     AAP1 0x804a0000+0x160000, AAP2 and IOP 0x804a0000+0x160000";
+    assert_eq!(stdout.lines().find(|line| line.starts_with("  unpack")), Some(line));
+
+    let (code, stdout, stderr) = fwtool(&["diff".as_ref(), base.as_os_str(), output.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let expected = [
+        "[!] boot_cfg unpack buffers: AAP1 0x804a0000+0x50000, AAP2 and IOP 0x804a0000+0x160000 -> \
+         AAP1 0x804a0000+0x160000, AAP2 and IOP 0x804a0000+0x160000",
+        "[!] boot_cfg ILA slots: 0xb8290000+0x10000, 0xb8200000+0x40000, 0xb8010100+0x9ff00 (aap1.mem, aap2.mem, \
+         firmware.stp) -> 0xb8010100+0x9ff00, 0xb8200000+0x40000, 0xb8290000+0x10000 (aap1.mem, aap2.mem, \
+         firmware.stp)",
+    ];
+    let changes: Vec<_> = stdout.lines().filter(|line| line.starts_with("[!] boot_cfg")).collect();
+    assert_eq!(changes, expected);
 }
 
 #[test]

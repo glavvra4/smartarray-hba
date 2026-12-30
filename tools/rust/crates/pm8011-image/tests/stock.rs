@@ -7,9 +7,10 @@ use std::fs;
 
 use pm8011_image::checksum::ila_image_checksum8;
 use pm8011_image::{
-    CodeType, ContainerName, CpqLzhContainer, EfiMachine, Error, FIRMWARE_SLOTS, FirmwareImage, InboundAtuWindow,
-    OptionRomImage, OutboundAtuWindow, PcieConfig, SlotCrcReport, SlotLayout, build_hba_image, build_mips_park_elf,
-    replace_container, sha256, verify_checksums, verify_slot_crc,
+    Aap1SlotPlacement, CodeType, ContainerName, CpqLzhContainer, EfiMachine, Error, FIRMWARE_SLOTS, FirmwareImage,
+    HbaBuildOptions, InboundAtuWindow, OptionRomImage, OutboundAtuWindow, PcieConfig, SlotCrcReport, SlotLayout,
+    UnpackBuffer, build_hba_image, build_hba_image_with_options, build_mips_park_elf, replace_container, sha256,
+    verify_checksums, verify_slot_crc,
 };
 
 #[path = "common/stock.rs"]
@@ -113,6 +114,37 @@ fn an_hba_image_over_the_stock_one_keeps_the_ila_and_passes_every_checksum() {
     let parsed = FirmwareImage::parse(&image).unwrap();
     let container = parsed.container(&ContainerName::new("aap1.mem").unwrap()).unwrap();
     assert!(container.offset() == 0x29_0000 && container.decompress().unwrap().0 == elf);
+}
+
+#[test]
+fn an_hba_image_over_the_stock_one_may_have_the_slots_exchanged() {
+    let Some(bytes) = stock_image() else { return };
+    let boot_cfg_slots =
+        |image: &[u8]| FirmwareImage::parse(image).unwrap().boot_cfg().slots.map(|slot| (slot.flash_addr, slot.size));
+    let (aap1, aap2, iop) = ((0xb829_0000, 0x1_0000), (0xb820_0000, 0x4_0000), (0xb801_0100, 0x9_ff00));
+    assert_eq!(boot_cfg_slots(&bytes), [aap1, aap2, iop]);
+
+    // The second program is longer than the 320 KiB of the stock unpack buffer.
+    let short = build_mips_park_elf(0x8018_0000);
+    let mut long = short.clone();
+    long.resize(350 << 10, 0);
+    let cases = [
+        (Aap1SlotPlacement::PreferWide, &short, [aap2, aap1, iop], 0x20_0000, 0x5_0000),
+        (Aap1SlotPlacement::PreferMax, &short, [iop, aap2, aap1], 0x01_0100, 0x5_0000),
+        (Aap1SlotPlacement::PreferMax, &long, [iop, aap2, aap1], 0x01_0100, 0x16_0000),
+    ];
+    for (aap1_slot, elf, records, offset, unpack_size) in cases {
+        let options = HbaBuildOptions { aap1_slot, ..HbaBuildOptions::default() };
+        let image = build_hba_image_with_options(&bytes, elf, options).unwrap().image;
+        assert_eq!(verify_checksums(&image), Ok(()), "{aap1_slot:?}");
+        assert_eq!(boot_cfg_slots(&image), records);
+        assert!(image[..0x1_0000] == bytes[..0x1_0000], "{aap1_slot:?}");
+        let parsed = FirmwareImage::parse(&image).unwrap();
+        let buffers = [unpack_size, 0x16_0000].map(|size| UnpackBuffer { addr: 0x804a_0000, size });
+        assert_eq!(parsed.boot_cfg().unpack_buffers, buffers, "{aap1_slot:?}");
+        let container = parsed.container(&ContainerName::new("aap1.mem").unwrap()).unwrap();
+        assert!(container.offset() == offset && container.decompress().unwrap().0 == *elf, "{aap1_slot:?}");
+    }
 }
 
 #[test]

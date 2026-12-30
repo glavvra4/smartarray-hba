@@ -113,10 +113,11 @@ pub(crate) fn format_pci_class_pcir(code: [u8; 3]) -> String {
 }
 
 /// Returns a line about each table of `boot_cfg` apart from the PCIe one.
-pub(crate) fn boot_cfg_tables(summary: &Summary<'_, '_>) -> [String; 4] {
+pub(crate) fn boot_cfg_tables(summary: &Summary<'_, '_>) -> [String; 5] {
     let boot_cfg = summary.boot_cfg;
     [
         format!("  GSM        {}", gsm(boot_cfg)),
+        format!("  unpack     {}", unpack_buffers(boot_cfg)),
         format!("  ILA slots  {}", slots(summary)),
         format!("  initstring {}", initstring(boot_cfg)),
         format!("  CLD        {}", cld(boot_cfg)),
@@ -127,6 +128,12 @@ pub(crate) fn gsm(boot_cfg: &BootCfg<'_>) -> String {
     let depths = &boot_cfg.gsm_queue_depths;
     let active = depths.iter().filter(|depth| **depth != 0).count();
     format!("queue {HOST_QUEUE}: depth {:#x}, {active} of {} rings active", depths[HOST_QUEUE], depths.len())
+}
+
+/// Returns the buffers the ILA unpacks to, as recorded in `boot_cfg + 0x1000..0x1010`.
+pub(crate) fn unpack_buffers(boot_cfg: &BootCfg<'_>) -> String {
+    let [aap1, others] = boot_cfg.unpack_buffers;
+    format!("AAP1 {aap1}, AAP2 and IOP {others}")
 }
 
 pub(crate) fn slots(summary: &Summary<'_, '_>) -> String {

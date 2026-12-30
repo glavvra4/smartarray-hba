@@ -1,17 +1,30 @@
 //! The programs the ILA loads: the check of an ELF file and the image with `pm8011-hba`.
 
 use pm8011_image::checksum::ila_image_checksum8;
-use pm8011_image::{FLASH_WCS_OFFSET, HbaImage, IlaCore, IlaElfReport, OptionRomImage, SlotUsage, sha256};
+use pm8011_image::{
+    FLASH_WCS_OFFSET, HbaImage, IlaCore, IlaElfReport, OptionRomImage, SlotUsage, UnpackBuffer, sha256,
+};
 
 use crate::inspect::{self, hex};
 
-/// Returns the text about a file that has passed the checks.
-pub(crate) fn describe_elf(report: &IlaElfReport, core: IlaCore) -> String {
+/// What is known about the changes of `boot_cfg` (`re/firmware-layout/stock-6.64-layout.md`, 3.2).
+const UNPROVEN: &str = "verified against ILA 02.31 code, not yet tested on hardware";
+
+/// Returns the text about a file that has passed the checks with the buffer.
+pub(crate) fn describe_elf(report: &IlaElfReport, core: IlaCore, unpack: UnpackBuffer) -> String {
     let mut lines = vec![
         format!("Entry point: {:#010x}", report.entry),
-        format!("Size:        {} B, ILA unpack buffer is {} B", report.unpacked_size, core.unpack_capacity()),
-        "\nPT_LOAD".to_owned(),
+        format!("Size:        {} B, ILA unpack buffer is {} B", report.unpacked_size, unpack.size),
     ];
+    let stock = core.default_unpack_buffer();
+    if unpack != stock {
+        lines.push(format!(
+            "WARNING:     ELF exceeds stock buffer {} B: build-hba-image will expand it at boot_cfg + 0x1004 \
+             (unless --aap1-slot keep; {UNPROVEN})",
+            stock.size
+        ));
+    }
+    lines.push("\nPT_LOAD".to_owned());
     for segment in &report.segments {
         let flag = |bit, letter| if segment.flags & bit == 0 { '-' } else { letter };
         lines.push(format!(
@@ -30,8 +43,11 @@ pub(crate) fn describe_elf(report: &IlaElfReport, core: IlaCore) -> String {
 }
 
 /// Returns the text about an image with custom programs for all three cores.
+///
+/// `base_unpack` is the unpack buffer of AAP1 in the base.
 pub(crate) fn describe_image(
-    HbaImage { image, slots, flash_wcs }: &HbaImage,
+    HbaImage { image, slots, swapped_with, aap1_unpack_buffer, is_aap1_unpack_expanded, flash_wcs }: &HbaImage,
+    base_unpack: UnpackBuffer,
     replaced_option_rom: Option<&[OptionRomImage]>,
 ) -> String {
     let mut lines = Vec::new();
@@ -39,6 +55,16 @@ pub(crate) fn describe_image(
         lines.push(format!("{}: {}", usage.name, fill(usage)));
         let (offset, size, crc) = (usage.offset, usage.unpacked_len, slot_crc(usage));
         lines.push(format!("  @ {offset:#08x}, ELF {size} B, slot CRC-32 {crc}"));
+    }
+    let [aap1, ..] = slots;
+    let table = match swapped_with {
+        Some(other) => format!("aap1.mem and {} entries swapped in boot_cfg ({UNPROVEN})", other.container()),
+        None => "boot_cfg slot table unchanged from base image".to_owned(),
+    };
+    lines.push(format!("aap1.mem slot: {:#08x}, {table}", aap1.offset));
+    if *is_aap1_unpack_expanded {
+        let (old, new) = (base_unpack.size, aap1_unpack_buffer.size);
+        lines.push(format!("aap1.mem unpack buffer: {old} B -> {new} B at boot_cfg + 0x1004 ({UNPROVEN})"));
     }
     if let Some(wcs) = flash_wcs {
         lines.push(format!("Flash WCS: {} @ {FLASH_WCS_OFFSET:#08x}", inspect::format_flash_wcs(*wcs)));

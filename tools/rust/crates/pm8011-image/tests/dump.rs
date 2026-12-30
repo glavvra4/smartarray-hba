@@ -2,8 +2,9 @@
 
 use pm8011_image::checksum::recalculate_checksum8;
 use pm8011_image::{
-    Bank, BankSelector, BankState, BoardModel, Error, FIRMWARE_SLOTS, FLASH_DUMP_SIZE, FLASH_WCS_OFFSET,
-    FLASH_WCS_PACKAGE_SIZE, FlashDump, IMAGE_SIZE, encode_flash_wcs, extract_wcs_from_aap2_elf, replace_container,
+    Aap1SlotPlacement, Bank, BankSelector, BankState, BoardModel, Error, FIRMWARE_SLOTS, FLASH_DUMP_SIZE,
+    FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FlashDump, HbaBuildOptions, IMAGE_SIZE, build_hba_image_with_options,
+    build_mips_park_elf, encode_flash_wcs, extract_wcs_from_aap2_elf, replace_container, verify_checksums,
     verify_slot_crc,
 };
 
@@ -128,6 +129,20 @@ fn an_extracted_second_bank_is_an_image_with_the_ila_of_the_first() {
 
     let extracted = FlashDump::extract_bank(&dump, Bank::First).unwrap();
     assert!(!extracted.is_tail_header_copied && extracted.bytes == first);
+}
+
+#[test]
+fn a_second_bank_may_have_the_aap_slots_exchanged_beside_the_stock_first_one() {
+    let first = common::synthetic_image();
+    let options = HbaBuildOptions { aap1_slot: Aap1SlotPlacement::PreferWide, ..HbaBuildOptions::default() };
+    let second = build_hba_image_with_options(&first, &build_mips_park_elf(0x8018_0000), options).unwrap().image;
+    let bytes = live::dump(&first, &second, 2);
+    let expected = [Summary::Board(BoardModel::P212), Summary::WithoutIla(BoardModel::P212, 8, None)];
+    assert_eq!(summaries(&FlashDump::parse(&bytes).unwrap()), expected);
+
+    let extracted = FlashDump::extract_bank(&bytes, Bank::Second).unwrap().bytes;
+    assert!(extracted == second);
+    assert_eq!(verify_checksums(&extracted), Ok(()));
 }
 
 #[test]

@@ -10,8 +10,14 @@ readonly FIRMWARE_TARGET=mipsel-unknown-none
 readonly UEFI_TARGET=x86_64-unknown-uefi
 # The boot block of the flash.
 readonly BOOT_MAX_BYTES=65536
-# The 16-bit Legacy BIOS Option ROM budget.
-readonly LEGACY_ROM_MAX_BYTES=16384
+# What a CPQ_LZH container may take in the 64 KiB slot of aap1.mem, in the 256 KiB slot of aap2.mem, and in the
+# 639 KiB slot of firmware.stp.
+readonly AAP1_SLOT_BYTES=65007
+readonly AAP2_SLOT_BYTES=261615
+readonly IOP_SLOT_BYTES=654575
+# The 16-bit Legacy BIOS Option ROM budget during POST. The runtime image kept in shadow RAM after DDIM shrink
+# (<= 16 KiB) is enforced by rom.ld and fixrom.py.
+readonly LEGACY_ROM_MAX_BYTES=32768
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$script_dir/../.." && pwd -P)
@@ -41,7 +47,7 @@ Builds the release artifact bundle from repository sources:
   pm8011-hba-<version>.elf, .stripped.elf    HBA firmware with and without debug symbols
   pm8011-boot-<version>.bin                  ila-boot bootloader block
   pm8011-payload-<version>.elf               pm8011-boot payload for ILA boot (ila-payload)
-  pm8011-legacy-<version>.rom                16-bit Legacy BIOS Option ROM (INT 13h, <= 16 KiB)
+  pm8011-legacy-<version>.rom                16-bit Legacy BIOS Option ROM (INT 13h, <= 32 KiB POST, <= 16 KiB runtime)
   pm8011-uefi-<version>.efi                  UEFI x86_64 Boot Service Driver (PE32+)
   pm8011-option-rom-<version>.bin            combined PCI Option ROM (Legacy + UEFI x64)
   pm8011-fwtool-<version>-linux-<arch>, pm8011-vfio-<version>-linux-<arch>
@@ -271,6 +277,43 @@ run_cargo() {
         cargo "$@" "${cargo_args[@]}")
 }
 
+# Builds pm8011-fwtool for this machine; cargo does nothing when it is up to date.
+fwtool=$build_dir/tools/release/pm8011-fwtool
+ensure_fwtool() {
+    check_toolchain "$repo_root/tools/rust"
+    run_cargo "$repo_root/tools/rust" tools build -p pm8011-fwtool
+}
+
+# report_sizes <elf>: prints the sizes of the firmware, its ELF sections, and its CPQ_LZH container for flash.
+# The container is measured only and never included in the release bundle.
+report_sizes() {
+    local elf=$1 container=$work/aap1.cpq packed name size
+    "$fwtool" pack-lzh aap1.mem "$elf" "$container" >/dev/null
+    packed=$(stat -c %s -- "$container")
+
+    step "sizes of ${elf##*/}"
+    printf '  %-12s %7d B\n' ELF "$(stat -c %s -- "$elf")" >&2
+    if command -v readelf >/dev/null; then
+        # Columns after the section number in brackets: name, type, address, offset, size.
+        while read -r name _ _ _ size _; do
+            case $name in
+                .payload | .text | .rodata | .data | .bss) printf '  %-12s %7d B\n' "$name" "$((16#$size))" >&2 ;;
+            esac
+        done < <(readelf -SW -- "$elf" | sed -nE 's/^ *\[ *[0-9]+\] +//p')
+    fi
+    printf '  %-12s %7d / %d B (64 KiB slot), %d / %d B (256 KiB slot), %d / %d B (639 KiB slot)\n' \
+        CPQ_LZH "$packed" "$AAP1_SLOT_BYTES" "$packed" "$AAP2_SLOT_BYTES" "$packed" "$IOP_SLOT_BYTES" >&2
+    if ((packed > IOP_SLOT_BYTES)); then
+        die "compressed aap1.mem is $packed B, exceeding even the 639 KiB slot ($IOP_SLOT_BYTES B)"
+    elif ((packed > AAP2_SLOT_BYTES)); then
+        warn "compressed aap1.mem exceeds the 256 KiB slot by $((packed - AAP2_SLOT_BYTES)) B:" \
+            "build-hba-image --aap1-slot auto will swap aap1.mem and firmware.stp slots in boot_cfg (639 KiB)"
+    elif ((packed > AAP1_SLOT_BYTES)); then
+        warn "compressed aap1.mem exceeds the 64 KiB slot by $((packed - AAP1_SLOT_BYTES)) B:" \
+            "build-hba-image --aap1-slot auto will swap aap1.mem and aap2.mem slots in boot_cfg (256 KiB)"
+    fi
+}
+
 build_firmware() {
     local release=$build_dir/firmware/$FIRMWARE_TARGET/release size
     local build=(
@@ -281,8 +324,8 @@ build_firmware() {
     check_toolchain "$repo_root/tools/rust"
     # build-std and the MIPS assembler are unstable, and the toolchain is a stable release.
     export RUSTC_BOOTSTRAP=1
-    # A panic becomes a trap at once: no message, no #[panic_handler] and no core::fmt behind them. This keeps the packed
-    # pm8011-hba well below the size of its slot in the flash.
+    # A panic becomes a trap at once: no message, no #[panic_handler] and no core::fmt behind them. The packed
+    # pm8011-hba must fit its flash slot.
     extra_rustflags=(-Zunstable-options -Cpanic=immediate-abort)
 
     step 'firmware pm8011-hba'
@@ -311,9 +354,10 @@ build_firmware() {
     extra_rustflags=()
 
     step 'checking ELF compatibility with ILA loader (pm8011-fwtool check-elf)'
-    run_cargo "$repo_root/tools/rust" tools build -p pm8011-fwtool
-    "$build_dir/tools/release/pm8011-fwtool" check-elf "$stage/$stem.stripped.elf" >&2 ||
+    ensure_fwtool
+    "$fwtool" check-elf "$stage/$stem.stripped.elf" >&2 ||
         die "$stem.stripped.elf: ELF rejected by ILA compatibility check"
+    report_sizes "$stage/$stem.stripped.elf"
 }
 
 # build_tool <workspace> <state> <package> <architecture>
@@ -350,7 +394,7 @@ build_tool() {
 }
 
 build_option_rom() {
-    local legacy_work=$work/legacy-rom uefi_bin fwtool size
+    local legacy_work=$work/legacy-rom uefi_bin size
     step 'Legacy BIOS Option ROM (16-bit x86)'
     cp -a -- "$repo_root/option-rom/legacy" "$legacy_work"
     make -C "$legacy_work" clean >/dev/null
@@ -369,11 +413,7 @@ build_option_rom() {
     install -m 0644 -- "$uefi_bin" "$stage/pm8011-uefi-$version.efi"
 
     step 'combined PCI Option ROM (Legacy + UEFI x64)'
-    fwtool=$build_dir/tools/release/pm8011-fwtool
-    if [[ ! -x $fwtool ]]; then
-        check_toolchain "$repo_root/tools/rust"
-        run_cargo "$repo_root/tools/rust" tools build -p pm8011-fwtool
-    fi
+    ensure_fwtool
     "$fwtool" build-option-rom \
         --legacy "$stage/pm8011-legacy-$version.rom" \
         --uefi "$stage/pm8011-uefi-$version.efi" \

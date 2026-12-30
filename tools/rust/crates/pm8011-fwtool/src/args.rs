@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::PathBuf;
 
-use pm8011_image::{Bank, ContainerName, IlaCore, PciClass};
+use pm8011_image::{Aap1SlotPlacement, Bank, ContainerName, IlaCore, PciClass};
 
 /// Default PCI Vendor ID for HPE Smart Array PM8011.
 const DEFAULT_VENDOR_ID: u16 = 0x103c;
@@ -35,12 +35,23 @@ Usage: pm8011-fwtool <command>
   replace-container <base_4mib.bin> <name> <payload.bin> <output_4mib.bin>
                                             write a 4 MiB copy with new payload in container <name>,
                                             updated slot CRC-32 and zero ILA checksum
-  check-elf <file.elf> [aap1|aap2|iop]      run ILA ELF load checks for a core (default: aap1)
+  check-elf <file.elf> [aap1|aap2|iop]      run ILA ELF load checks for a core (default: aap1);
+                                            an aap1 ELF larger than 320 KiB is checked against the 1.375 MiB
+                                            buffer that build-hba-image provides unless --aap1-slot keep is set
   build-option-rom [--legacy <legacy.rom>] [--uefi <driver.efi>] [--vid <hex>] [--did <hex>] [--pci-class <sas|raid>] <out.rom>
                                             build a PCI Option ROM chain (default 103c:323a, EFI-only: SAS)
-  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--allow-unknown-wcs] [--option-rom <rom>] [--pci-class <sas|raid>]
+  build-hba-image <base_4mib.bin> <pm8011-hba.elf> <output_4mib.bin> [--with-wcs] [--allow-unknown-wcs] [--option-rom <rom>] [--pci-class <sas|raid>] [--aap1-slot <auto|keep|wide|max>]
                                             write a 4 MiB copy with pm8011-hba in aap1.mem and park stubs
                                             in aap2.mem and firmware.stp; ILA bootblock is preserved
+                                            --aap1-slot: auto (default) keeps the base slot while aap1.mem fits,
+                                            otherwise swaps with the shortest fitting slot (stock: 64 KiB ->
+                                            256 KiB -> 639 KiB); wide uses the aap2.mem slot (256 KiB) if larger;
+                                            max uses the largest slot (639 KiB, firmware.stp); keep disables swaps.
+                                            An ELF larger than the AAP1 unpack buffer (320 KiB) expands it at
+                                            boot_cfg + 0x1004 to the AAP2/IOP buffer size (1.375 MiB); keep
+                                            leaves both the slot table and unpack buffers unchanged.
+                                            Slot swapping and buffer expansion are verified against ILA 02.31
+                                            code, NOT yet on real hardware: test in bank 2 with stock bank 1 first
   --help                                    show this help
 
 Existing files are never overwritten.
@@ -119,6 +130,7 @@ pub(crate) enum Command {
         allow_unknown_wcs: bool,
         option_rom: Option<PathBuf>,
         pci_class: Option<PciClass>,
+        aap1_slot: Aap1SlotPlacement,
     },
 }
 
@@ -147,6 +159,8 @@ pub(crate) enum UsageError {
     InvalidHex { option: &'static str, value: OsString },
     /// An unrecognized PCI class name was passed to `--pci-class`.
     UnknownPciClass(OsString),
+    /// An unrecognized policy was passed to `--aap1-slot`.
+    UnknownAap1Slot(OsString),
     /// `build-option-rom` was called with neither `--legacy` nor `--uefi`.
     NoOptionRomInput,
 }
@@ -167,6 +181,9 @@ impl fmt::Display for UsageError {
                 write!(f, "invalid hexadecimal u16 value {value:?} for {option}")
             }
             Self::UnknownPciClass(value) => write!(f, "unknown PCI class {value:?}, expected sas or raid"),
+            Self::UnknownAap1Slot(value) => {
+                write!(f, "unknown slot placement {value:?}, expected auto, keep, wide or max")
+            }
             Self::NoOptionRomInput => write!(f, "at least one flag is required: --legacy and/or --uefi"),
         }
     }
@@ -233,10 +250,19 @@ fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
     let mut allow_unknown_wcs = false;
     let mut option_rom: Option<PathBuf> = None;
     let mut pci_class: Option<PciClass> = None;
+    let mut aap1_slot: Option<Aap1SlotPlacement> = None;
     let mut index = 0;
     while index < rest.len() {
         let arg = &rest[index];
         match arg.to_str() {
+            Some("--aap1-slot") => {
+                if aap1_slot.is_some() {
+                    return Err(UsageError::DuplicateOption("--aap1-slot"));
+                }
+                index += 1;
+                let value = rest.get(index).ok_or(UsageError::MissingOptionValue("--aap1-slot"))?;
+                aap1_slot = Some(parse_aap1_slot(value)?);
+            }
             Some("--with-wcs") => {
                 if with_wcs {
                     return Err(UsageError::DuplicateOption("--with-wcs"));
@@ -271,7 +297,8 @@ fn parse_build_hba_image(rest: &[OsString]) -> Result<Command, UsageError> {
         index += 1;
     }
     let [base, elf, output]: [PathBuf; 3] = positional.try_into().map_err(|_| UsageError::ArgumentCount)?;
-    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom, pci_class })
+    let aap1_slot = aap1_slot.unwrap_or_default();
+    Ok(Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom, pci_class, aap1_slot })
 }
 
 fn parse_build_option_rom(rest: &[OsString]) -> Result<Command, UsageError> {
@@ -352,6 +379,16 @@ fn parse_pci_class(value: &OsStr) -> Result<PciClass, UsageError> {
     }
 }
 
+fn parse_aap1_slot(value: &OsStr) -> Result<Aap1SlotPlacement, UsageError> {
+    match value.to_str() {
+        Some("auto") => Ok(Aap1SlotPlacement::Auto),
+        Some("keep") => Ok(Aap1SlotPlacement::KeepBase),
+        Some("wide") => Ok(Aap1SlotPlacement::PreferWide),
+        Some("max") => Ok(Aap1SlotPlacement::PreferMax),
+        _ => Err(UsageError::UnknownAap1Slot(value.to_owned())),
+    }
+}
+
 fn hex_u16(option: &'static str, value: &OsStr) -> Result<u16, UsageError> {
     let text = value.to_str().ok_or_else(|| UsageError::InvalidHex { option, value: value.to_owned() })?;
     let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
@@ -384,7 +421,7 @@ fn bank_number(number: &OsStr) -> Result<Bank, UsageError> {
 
 #[cfg(test)]
 mod tests {
-    use pm8011_image::{IlaCore, PciClass};
+    use pm8011_image::{Aap1SlotPlacement, IlaCore, PciClass};
 
     use super::{Command, UsageError};
 
@@ -430,8 +467,33 @@ mod tests {
                 allow_unknown_wcs: true,
                 option_rom: Some("opt.rom".into()),
                 pci_class: Some(PciClass::Sas),
+                aap1_slot: Aap1SlotPlacement::Auto,
             })
         );
+    }
+
+    #[test]
+    fn the_slot_of_aap1_is_chosen_by_name() {
+        let cases = [
+            ("auto", Aap1SlotPlacement::Auto),
+            ("keep", Aap1SlotPlacement::KeepBase),
+            ("wide", Aap1SlotPlacement::PreferWide),
+            ("max", Aap1SlotPlacement::PreferMax),
+        ];
+        for (name, aap1_slot) in cases {
+            let command = Command::BuildHbaImage {
+                base: "a".into(),
+                elf: "b".into(),
+                output: "c".into(),
+                with_wcs: false,
+                allow_unknown_wcs: false,
+                option_rom: None,
+                pci_class: None,
+                aap1_slot,
+            };
+            let args = ["build-hba-image", "a", "b", "c", "--aap1-slot", name];
+            assert_eq!(Command::parse(args.iter().map(Into::into)), Ok(command), "{name}");
+        }
     }
 
     #[test]
@@ -482,7 +544,13 @@ mod tests {
 
     #[test]
     fn wrong_arguments_are_told_apart() {
-        let cases: [(&[&str], UsageError); 32] = [
+        let cases: [(&[&str], UsageError); 35] = [
+            (&["build-hba-image", "a", "b", "c", "--aap1-slot"], UsageError::MissingOptionValue("--aap1-slot")),
+            (&["build-hba-image", "a", "b", "c", "--aap1-slot", "Wide"], UsageError::UnknownAap1Slot("Wide".into())),
+            (
+                &["build-hba-image", "a", "b", "c", "--aap1-slot", "auto", "--aap1-slot", "auto"],
+                UsageError::DuplicateOption("--aap1-slot"),
+            ),
             (&[], UsageError::NoCommand),
             (&["flash"], UsageError::UnknownCommand("flash".into())),
             (&["inspect"], UsageError::ArgumentCount),

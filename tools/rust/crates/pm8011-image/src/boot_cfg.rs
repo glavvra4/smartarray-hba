@@ -6,17 +6,25 @@
 use std::fmt;
 
 use crate::image::{BOOT_CFG, IMAGE_SIZE};
-use crate::{BoardModel, Error, read};
+use crate::slots::{BALANCE, CRC_REGION_END};
+use crate::{Aap1SlotPlacement, BoardModel, Error, IlaCore, read};
 
 /// The length of the block (`re/firmware-layout/stock-6.64-layout.md`, 1).
 const BLOCK_SIZE: usize = 0x4000;
 /// The depths of the GSM queues (`re/registers/pm8011-pcie-dma.md`, the table of the depths).
 const GSM_DEPTHS: usize = 0x680;
+/// The buffers the ILA unpacks to (`re/firmware-layout/stock-6.64-layout.md`, 3.2).
+const UNPACK_BUFFERS: usize = 0x1000;
+const UNPACK_BUFFER_STEP: usize = 8;
 /// The slots the ILA checks (`re/firmware-layout/stock-6.64-layout.md`, 3.2).
 const SLOTS: usize = 0x1010;
 const SLOT_STEP: usize = 0x18;
 /// The start of the flash in the addresses of the slots.
 const FLASH_BASE: u32 = 0xb800_0000;
+/// The length of the flash window the ILA accepts the address of a slot in.
+const FLASH_WINDOW: u32 = 0x80_0000;
+/// The most bytes under the CRC-32 of a slot the ILA accepts (`0xbfc013d8..0xbfc013e0`).
+const MAX_CRC_REGION: usize = 0xd_0000;
 // The initstring (`re/registers/pm8011-sas-phy.md`, 5.12).
 const INITSTRING: usize = 0x1608;
 const INITSTRING_MARKER: usize = 0x160b;
@@ -56,6 +64,9 @@ pub struct BootCfg<'a> {
     pub pcie: PcieConfig,
     /// The depths of the GSM queues by their numbers; 0 is a queue that is off.
     pub gsm_queue_depths: [u16; 128],
+    /// The buffers the ILA unpacks to, as recorded: the one of AAP1, then the one AAP2 and the IOP share.
+    /// [`BootCfg::unpack_buffer`] chooses the one of a core.
+    pub unpack_buffers: [UnpackBuffer; 2],
     /// The slots the ILA checks: AAP1, AAP2, IOP. [`crate::SlotLayout`] checks them against the image.
     pub slots: [BootCfgSlot; 3],
     /// The initial values of the registers.
@@ -82,11 +93,78 @@ impl<'a> BootCfg<'a> {
         Some(Self {
             pcie: PcieConfig::fields(block)?,
             gsm_queue_depths,
+            unpack_buffers: [UnpackBuffer::parse(block, 0)?, UnpackBuffer::parse(block, 1)?],
             slots: [BootCfgSlot::parse(block, 0)?, BootCfgSlot::parse(block, 1)?, BootCfgSlot::parse(block, 2)?],
             initstring: Initstring::parse(block),
             cld: std::array::from_fn(|index| CldTable::parse(image, CLD + index * CLD_STEP)),
         })
     }
+
+    /// Returns the buffer the ILA unpacks the program of the core to.
+    ///
+    /// A blank record gives [`IlaCore::default_unpack_buffer`].
+    pub fn unpack_buffer(&self, core: IlaCore) -> UnpackBuffer {
+        let [aap1, others] = self.unpack_buffers;
+        let recorded = match core {
+            IlaCore::Aap1 => aap1,
+            IlaCore::Aap2 | IlaCore::Iop => others,
+        };
+        if recorded.is_blank() { core.default_unpack_buffer() } else { recorded }
+    }
+}
+
+/// A buffer in the DDR2 the ILA unpacks a container to.
+///
+/// The function `0xbfc02ad0` of the ILA reads it from `boot_cfg + 0x1000..0x1010`: the first record for AAP1, the second
+/// one for any other core. The buffer belongs to the core, not to the slot in the flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnpackBuffer {
+    /// The address, in kseg0 in the stock images.
+    pub addr: u32,
+    /// The length.
+    pub size: u32,
+}
+
+impl UnpackBuffer {
+    fn parse(block: &[u8], index: usize) -> Option<Self> {
+        let record = UNPACK_BUFFERS + index * UNPACK_BUFFER_STEP;
+        Some(Self { addr: read::u32_be(block, record)?, size: read::u32_be(block, record + 4)? })
+    }
+
+    /// Returns whether a word of the record is zeroed or erased, so that it describes no buffer.
+    fn is_blank(self) -> bool {
+        [self.addr, self.size].iter().any(|word| matches!(*word, 0 | u32::MAX))
+    }
+}
+
+impl fmt::Display for UnpackBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#010x}+{:#x}", self.addr, self.size)
+    }
+}
+
+/// Returns the buffer the ILA is to unpack a program of AAP1 of `elf_len` bytes to, given the records of
+/// [`BootCfg::unpack_buffers`].
+///
+/// It is the recorded one, or [`IlaCore::default_unpack_buffer`] for a blank record. A longer program gets the length of
+/// the buffer of the other cores when both records are set, have the same address and that buffer is longer: the stock
+/// `boot_cfg` gives AAP1 320 KiB of the 1.375 MiB at `0x804a0000`. With [`Aap1SlotPlacement::KeepBase`] the buffer never
+/// changes. Whether the program fits is the matter of [`crate::validate_ila_elf_with_unpack`].
+pub fn effective_aap1_unpack_buffer(
+    recorded: [UnpackBuffer; 2],
+    elf_len: usize,
+    placement: Aap1SlotPlacement,
+) -> UnpackBuffer {
+    let [aap1, others] = recorded;
+    if aap1.is_blank() {
+        return IlaCore::Aap1.default_unpack_buffer();
+    }
+    let may_change = match placement {
+        Aap1SlotPlacement::KeepBase => false,
+        Aap1SlotPlacement::Auto | Aap1SlotPlacement::PreferWide | Aap1SlotPlacement::PreferMax => true,
+    };
+    let is_expandable = !others.is_blank() && aap1.addr == others.addr && others.size > aap1.size;
+    if may_change && is_expandable && elf_len > aap1.size as usize { others } else { aap1 }
 }
 
 /// A slot as `boot_cfg` describes it to the ILA. The addresses are those of the first bank in both banks: the ILA adds
@@ -112,6 +190,14 @@ impl BootCfgSlot {
     /// Returns the offset of the slot in the image, `None` when the address is below the flash.
     pub fn offset(&self) -> Option<u32> {
         self.flash_addr.checked_sub(FLASH_BASE)
+    }
+
+    /// Returns whether the ILA accepts the address and the length (`0xbfc01324`) and the slot has room for contents.
+    fn is_accepted_by_ila(&self) -> bool {
+        let size = self.size as usize;
+        self.offset().is_some_and(|offset| offset < FLASH_WINDOW)
+            && size > BALANCE
+            && size - CRC_REGION_END <= MAX_CRC_REGION
     }
 }
 
@@ -333,15 +419,65 @@ pub fn patch_boot_cfg_pci_class(image: &mut [u8], pci_class: PciClass) -> Result
 /// Patches raw 3-byte big-endian PCI class code `[base, subclass, prog_if]` at `0x2810da..0x2810dd`, preserving the
 /// chip revision byte at `0x2810dd`.
 pub(crate) fn patch_boot_cfg_class_bytes(image: &mut [u8], class_be: [u8; 3]) -> Result<(), Error> {
+    block_mut(image)?[CLASS_REV..CLASS_REV + 3].copy_from_slice(&class_be);
+    Ok(())
+}
+
+/// Exchanges the whole records of the slots of two cores, all 24 bytes of each.
+///
+/// The buffers to unpack to stay: the ILA chooses them by the core. The contents of the slots, their CRC-32 and the 8-bit
+/// checksum of the image are the matter of the caller.
+///
+/// # Errors
+///
+/// - [`Error::ImageSize`] when `image` is not 4 MiB long;
+/// - [`Error::BadBootCfg`] when the `boot_cfg` signature at `0x280000` is missing;
+/// - [`Error::SlotTable`] with the first of the two records the ILA would refuse.
+pub(crate) fn swap_boot_cfg_slots(image: &mut [u8], first: IlaCore, second: IlaCore) -> Result<(), Error> {
+    let block = block_mut(image)?;
+    for core in [first, second] {
+        let slot = BootCfgSlot::parse(block, core as usize).ok_or(Error::BadBootCfg { offset: BOOT_CFG })?;
+        if !slot.is_accepted_by_ila() {
+            let BootCfgSlot { flash_addr, size, .. } = slot;
+            return Err(Error::SlotTable { slot: core.container(), flash_addr, size });
+        }
+    }
+    let [first, second] = [first, second].map(|core| SLOTS + core as usize * SLOT_STEP);
+    for byte in 0..SLOT_STEP {
+        block.swap(first + byte, second + byte);
+    }
+    Ok(())
+}
+
+/// Writes the length of the unpack buffer of AAP1 to `boot_cfg + 0x1004`; its address and the other record stay.
+///
+/// Recalculate the ILA 8-bit checksum afterwards with [`crate::checksum::recalculate_checksum8`].
+///
+/// # Errors
+///
+/// - [`Error::ImageSize`] when `image` is not 4 MiB long;
+/// - [`Error::BadBootCfg`] when the `boot_cfg` signature at `0x280000` is missing;
+/// - [`Error::UnpackBufferSize`] when the records are blank or have different addresses, or the length is not between
+///   theirs.
+pub(crate) fn patch_boot_cfg_aap1_unpack_size(image: &mut [u8], size: u32) -> Result<(), Error> {
+    let block = block_mut(image)?;
+    let record = |index| UnpackBuffer::parse(block, index).ok_or(Error::BadBootCfg { offset: BOOT_CFG });
+    let recorded @ [aap1, others] = [record(0)?, record(1)?];
+    let is_set = !aap1.is_blank() && !others.is_blank() && aap1.addr == others.addr;
+    if !is_set || !(aap1.size..=others.size).contains(&size) {
+        return Err(Error::UnpackBufferSize { size, recorded });
+    }
+    block[UNPACK_BUFFERS + 4..UNPACK_BUFFERS + 8].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
+/// Returns the `boot_cfg` block of a whole image to change.
+fn block_mut(image: &mut [u8]) -> Result<&mut [u8], Error> {
     if image.len() != IMAGE_SIZE {
         return Err(Error::ImageSize { actual: image.len() });
     }
-    if !image[BOOT_CFG..].starts_with(&SIGNATURE) {
-        return Err(Error::BadBootCfg { offset: BOOT_CFG });
-    }
-    let offset = BOOT_CFG + CLASS_REV;
-    image[offset..offset + 3].copy_from_slice(&class_be);
-    Ok(())
+    let block = &mut image[BOOT_CFG..BOOT_CFG + BLOCK_SIZE];
+    if block.starts_with(&SIGNATURE) { Ok(block) } else { Err(Error::BadBootCfg { offset: BOOT_CFG }) }
 }
 
 /// What the firmware programs into the PCIe endpoint. The fields are big-endian in the image.
@@ -421,5 +557,136 @@ impl PcieConfig {
             bar_masks,
             exp_rom_mask: read::u32_be(block, EXP_ROM_MASK)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BootCfg, UnpackBuffer, effective_aap1_unpack_buffer, patch_boot_cfg_aap1_unpack_size, swap_boot_cfg_slots,
+    };
+    use crate::{Aap1SlotPlacement, Error, IMAGE_SIZE, IlaCore};
+
+    /// Returns an erased image whose `boot_cfg` has the words at `0x1000`.
+    fn image_with(words: &[u32]) -> Vec<u8> {
+        let mut image = vec![0xff; IMAGE_SIZE];
+        image[0x28_0000..0x28_0005].copy_from_slice(b"\x00\xa5\x5a\x96\x69");
+        for (index, word) in words.iter().enumerate() {
+            image[0x28_1000 + index * 4..][..4].copy_from_slice(&word.to_be_bytes());
+        }
+        image
+    }
+
+    #[test]
+    fn a_core_has_the_recorded_buffer_unless_the_record_is_blank() {
+        let buffer = |addr, size| UnpackBuffer { addr, size };
+        let stock = [buffer(0x804a_0000, 0x5_0000), buffer(0x804a_0000, 0x16_0000)];
+        let own = [buffer(0x8100_0000, 0x1000), buffer(0x8200_0000, 0x2000)];
+        let cases = [
+            ("two buffers", [0x8100_0000, 0x1000, 0x8200_0000, 0x2000], own),
+            ("no addresses", [0, 0x1000, u32::MAX, 0x2000], stock),
+            ("no lengths", [0x8100_0000, 0, 0x8200_0000, u32::MAX], stock),
+        ];
+        for (case, words, [first, second]) in cases {
+            let image = image_with(&words);
+            let boot_cfg = BootCfg::parse(&image, 0x28_0000).unwrap();
+            let found = [IlaCore::Aap1, IlaCore::Aap2, IlaCore::Iop].map(|core| boot_cfg.unpack_buffer(core));
+            assert_eq!(found, [first, second, second], "{case}");
+        }
+    }
+
+    #[test]
+    fn a_longer_program_gets_the_buffer_of_the_other_cores_when_it_extends_the_one_of_aap1() {
+        let buffer = |addr, size| UnpackBuffer { addr, size };
+        let (short, long) = (buffer(0x8100_0000, 0x1000), buffer(0x8100_0000, 0x3000));
+        let other_place = buffer(0x8200_0000, 0x3000);
+        let stock = buffer(0x804a_0000, 0x5_0000);
+        let (auto, keep) = (Aap1SlotPlacement::Auto, Aap1SlotPlacement::KeepBase);
+        let cases = [
+            ("a program that fits", [short, long], 0x1000, auto, short),
+            ("one byte more", [short, long], 0x1001, auto, long),
+            ("a wide slot", [short, long], 0x1001, Aap1SlotPlacement::PreferWide, long),
+            ("the longest slot", [short, long], 0x1001, Aap1SlotPlacement::PreferMax, long),
+            ("a base to keep", [short, long], 0x1001, keep, short),
+            ("a program too long for both", [short, long], 0x3001, auto, long),
+            ("another address", [short, other_place], 0x1001, auto, short),
+            ("no longer buffer", [long, short], 0x3001, auto, long),
+            ("an erased length", [short, buffer(0x8100_0000, u32::MAX)], 0x1001, auto, short),
+            ("a blank record of AAP1", [buffer(0, 0), long], 0x5_0001, auto, stock),
+        ];
+        for (case, recorded, elf_len, placement, expected) in cases {
+            assert_eq!(effective_aap1_unpack_buffer(recorded, elf_len, placement), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_buffer_of_aap1_grows_up_to_the_one_of_the_other_cores() {
+        let words = |size| [0x8100_0000, size, 0x8100_0000, 0x3000, 5];
+        for size in [0x1000, 0x1001, 0x3000] {
+            let mut image = image_with(&words(0x1000));
+            assert_eq!(patch_boot_cfg_aap1_unpack_size(&mut image, size), Ok(()), "{size:#x}");
+            assert!(image == image_with(&words(size)), "{size:#x}");
+        }
+
+        let cases = [
+            ("shorter than its own", [0x8100_0000, 0x1000, 0x8100_0000, 0x3000], 0xfff),
+            ("longer than the other one", [0x8100_0000, 0x1000, 0x8100_0000, 0x3000], 0x3001),
+            ("another address", [0x8100_0000, 0x1000, 0x8200_0000, 0x3000], 0x2000),
+            ("no addresses", [0, 0x1000, 0, 0x3000], 0x2000),
+            ("an erased length", [0x8100_0000, 0x1000, 0x8100_0000, u32::MAX], 0x2000),
+        ];
+        for (case, words, size) in cases {
+            let mut image = image_with(&words);
+            let [addr, len, other_addr, other_len] = words;
+            let recorded = [UnpackBuffer { addr, size: len }, UnpackBuffer { addr: other_addr, size: other_len }];
+            let error = Error::UnpackBufferSize { size, recorded };
+            assert_eq!(patch_boot_cfg_aap1_unpack_size(&mut image, size), Err(error), "{case}");
+            assert!(image == image_with(&words), "{case}");
+        }
+    }
+
+    #[test]
+    fn only_records_the_ila_accepts_are_exchanged() {
+        // The buffers, then the six words of each record.
+        let words = |[aap1, aap2, iop]: [[u32; 6]; 3]| [vec![1, 2, 3, 4], [aap1, aap2, iop].concat()].concat();
+        let record = |addr, size, mark| [addr, size, mark, mark + 1, mark + 2, mark + 3];
+        let (shortest, longest) = (record(0xb800_0000, 0x212, 10), record(0xb87f_ffff, 0xd_0210, 20));
+        let other = record(0xb801_0100, 0x9_ff00, 30);
+        let (aap1, aap2, iop) = (IlaCore::Aap1, IlaCore::Aap2, IlaCore::Iop);
+        for (second, swapped) in [(aap2, [longest, shortest, other]), (iop, [other, longest, shortest])] {
+            let mut image = image_with(&words([shortest, longest, other]));
+            assert_eq!(swap_boot_cfg_slots(&mut image, aap1, second), Ok(()), "{second}");
+            assert!(image == image_with(&words(swapped)), "{second}");
+        }
+
+        for (flash_addr, size) in
+            [(0xb7ff_ffff, 0x1000), (0xb880_0000, 0x1000), (0xb800_0000, 0x211), (0xb800_0000, 0xd_0211)]
+        {
+            let refused = record(flash_addr, size, 40);
+            let cases = [
+                ("aap1.mem", aap2, [refused, longest, other]),
+                ("aap2.mem", aap2, [shortest, refused, other]),
+                ("firmware.stp", iop, [shortest, longest, refused]),
+            ];
+            for (slot, second, records) in cases {
+                let mut image = image_with(&words(records));
+                let error = Error::SlotTable { slot, flash_addr, size };
+                assert_eq!(swap_boot_cfg_slots(&mut image, aap1, second), Err(error));
+                assert!(image == image_with(&words(records)), "{slot} {flash_addr:#x} {size:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_boot_cfg_has_no_records_to_change() {
+        let mut image = vec![0xff; IMAGE_SIZE];
+        let changes = [
+            |image: &mut [u8]| swap_boot_cfg_slots(image, IlaCore::Aap1, IlaCore::Aap2),
+            |image: &mut [u8]| patch_boot_cfg_aap1_unpack_size(image, 0x1000),
+        ];
+        for change in changes {
+            assert_eq!(change(&mut image), Err(Error::BadBootCfg { offset: 0x28_0000 }));
+            assert_eq!(change(&mut image[1..]), Err(Error::ImageSize { actual: IMAGE_SIZE - 1 }));
+        }
     }
 }

@@ -61,6 +61,7 @@ pub(crate) fn compare(a: &Summary<'_, '_>, b: &Summary<'_, '_>) -> Result<String
         cfg_a.pcie == cfg_b.pcie,
     );
     comparison.add("boot_cfg GSM", configs.map(summary::gsm), cfg_a.gsm_queue_depths == cfg_b.gsm_queue_depths);
+    comparison.add_text("boot_cfg unpack buffers", configs.map(summary::unpack_buffers));
     comparison.add("boot_cfg ILA slots", sides.map(summary::slots), cfg_a.slots == cfg_b.slots);
     comparison.add("boot_cfg initstring", configs.map(summary::initstring), cfg_a.initstring == cfg_b.initstring);
     comparison.add("CLD", configs.map(summary::cld), cfg_a.cld == cfg_b.cld);

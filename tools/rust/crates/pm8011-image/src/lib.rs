@@ -24,15 +24,17 @@ mod wcs;
 pub use board::BoardModel;
 pub use boot_cfg::{
     BootCfg, BootCfgSlot, ByteOrder, CldKind, CldTable, InboundAtuWindow, Initstring, InitstringDefect,
-    OutboundAtuWindow, PciClass, PcieConfig, patch_boot_cfg_pci_class,
+    OutboundAtuWindow, PciClass, PcieConfig, UnpackBuffer, effective_aap1_unpack_buffer, patch_boot_cfg_pci_class,
 };
 pub use builder::{
-    HbaBuildOptions, HbaImage, ReplacedContainer, SlotUsage, build_hba_image, build_hba_image_with_options,
-    patch_ila_bootblock, replace_container,
+    Aap1SlotPlacement, HbaBuildOptions, HbaImage, ReplacedContainer, SlotUsage, build_hba_image,
+    build_hba_image_with_options, patch_ila_bootblock, replace_container,
 };
 pub use cpq::{ContainerName, CpqLzhContainer};
 pub use dump::{Bank, BankSelector, BankState, ExtractedImage, FLASH_DUMP_SIZE, FlashDump};
-pub use elf::{IlaCore, IlaElfReport, ProgramSegment, build_mips_park_elf, validate_ila_elf};
+pub use elf::{
+    IlaCore, IlaElfReport, ProgramSegment, build_mips_park_elf, validate_ila_elf, validate_ila_elf_with_unpack,
+};
 pub use error::{ElfDefect, Error, SegmentDefect, WcsDefect};
 pub use image::{BOOTBLOCK_SIZE, CinfoEncoding, CinfoEntry, FirmwareImage, IMAGE_SIZE, SandmanHeader, SecondBankImage};
 pub use option_rom::{

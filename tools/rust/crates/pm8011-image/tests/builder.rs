@@ -4,11 +4,11 @@
 
 use pm8011_image::checksum::{crc32_bzip2, crc32_ieee, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
-    AsicRevision, CodeType, ContainerName, CpqLzhContainer, EfiMachine, ElfDefect, Error, FIRMWARE_SLOTS,
-    FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FirmwareImage, FlashWcsInfo, HbaBuildOptions, HbaImage, IMAGE_SIZE,
-    OPTION_ROM_MAX_SIZE, PciClass, ReplacedContainer, SegmentDefect, SlotUsage, build_hba_image,
-    build_hba_image_with_options, build_mips_park_elf, build_option_rom_chain, patch_ila_bootblock, replace_container,
-    verify_checksums, verify_slot_crc,
+    Aap1SlotPlacement, AsicRevision, CodeType, ContainerName, CpqLzhContainer, EfiMachine, ElfDefect, Error,
+    FIRMWARE_SLOTS, FLASH_WCS_OFFSET, FLASH_WCS_PACKAGE_SIZE, FirmwareImage, FlashWcsInfo, HbaBuildOptions, HbaImage,
+    IMAGE_SIZE, IlaCore, OPTION_ROM_MAX_SIZE, PciClass, ReplacedContainer, SegmentDefect, SlotLayout, SlotUsage,
+    UnpackBuffer, build_hba_image, build_hba_image_with_options, build_mips_park_elf, build_option_rom_chain,
+    patch_ila_bootblock, replace_container, verify_checksums, verify_slot_crc,
 };
 
 #[path = "common/aap2.rs"]
@@ -232,17 +232,40 @@ fn hba_elf(length: usize) -> Vec<u8> {
     elf
 }
 
+/// Returns a program for AAP1 of the length that packs well.
+fn sparse_elf(length: usize) -> Vec<u8> {
+    let mut elf = build_mips_park_elf(0x8018_0000);
+    elf.resize(length, 0);
+    elf
+}
+
+/// Returns the length of the container `aap1.mem` with the program.
+fn packed_program(elf: &[u8]) -> usize {
+    CpqLzhContainer::encode("aap1.mem", [0; 5], elf).unwrap().len()
+}
+
+/// Returns the buffer of the length at the address of the stock `boot_cfg`.
+fn unpack_buffer(size: u32) -> UnpackBuffer {
+    UnpackBuffer { addr: 0x804a_0000, size }
+}
+
+/// Returns the name, the offset and the capacity of every slot of the image.
+fn slot_ranges(built: &HbaImage) -> [(&str, usize, usize); 3] {
+    built.slots.each_ref().map(|usage| (usage.name.as_str(), usage.offset, usage.slot_capacity))
+}
+
 #[test]
 fn an_hba_image_differs_from_the_base_in_the_slots_of_three_cores_only() {
     let base = common::synthetic_image();
     let elf = hba_elf(0x4000);
-    let HbaImage { image, slots, flash_wcs } = build_hba_image(&base, &elf).unwrap();
-    assert_eq!(flash_wcs, None);
-    assert_eq!(verify_checksums(&image), Ok(()));
-    let ranges = slots.each_ref().map(|usage| (usage.name.as_str(), usage.offset, usage.slot_capacity));
+    let built = build_hba_image(&base, &elf).unwrap();
+    assert_eq!((built.swapped_with, built.flash_wcs), (None, None));
+    assert_eq!((built.aap1_unpack_buffer, built.is_aap1_unpack_expanded), (unpack_buffer(0x5_0000), false));
+    assert_eq!(verify_checksums(&built.image), Ok(()));
     let expected =
         [("aap1.mem", 0x29_0000, 0xfdef), ("aap2.mem", 0x20_0000, 0x3_fdef), ("firmware.stp", 0x01_0100, 0x9_fcef)];
-    assert_eq!(ranges, expected);
+    assert_eq!(slot_ranges(&built), expected);
+    let image = built.image;
 
     let parsed = FirmwareImage::parse(&image).unwrap();
     let programs = [
@@ -269,10 +292,259 @@ fn a_program_the_ila_would_refuse_gets_into_no_image() {
     assert_eq!(build(b"\x7fELF"), Some(Error::BadElf { defect: ElfDefect::Class }));
     let defect = SegmentDefect::Protected { vaddr: 0x804a_0000, memsz: 16, range: 0x4a_0000..0x4f_0000 };
     assert_eq!(build(&build_mips_park_elf(0x804a_0000)), Some(Error::BadSegment { index: 0, defect }));
+}
 
-    let large = hba_elf(0x2_0000);
-    let needed = CpqLzhContainer::encode("aap1.mem", [0; 5], &large).unwrap().len();
-    assert_eq!(build(&large), Some(overflow("aap1.mem", needed, 0xfdef)));
+#[test]
+fn an_overflow_tells_the_longest_slot_the_placement_allows() {
+    let base = common::synthetic_image();
+    // Each program is too long for the slots of its placement only; the last two would also fit the unpack buffer.
+    let (short, medium, long) = (hba_elf(0x2_0000), hba_elf(0x4_8000), hba_elf(0xa_8000));
+    let cases = [
+        (Aap1SlotPlacement::KeepBase, &short, 0xfdef),
+        (Aap1SlotPlacement::PreferWide, &medium, 0x3_fdef),
+        (Aap1SlotPlacement::Auto, &long, 0x9_fcef),
+        (Aap1SlotPlacement::PreferMax, &long, 0x9_fcef),
+    ];
+    for (placement, elf, capacity) in cases {
+        let error = build_with(&base, elf, placement).err();
+        assert_eq!(error, Some(overflow("aap1.mem", packed_program(elf), capacity)), "{placement:?}");
+    }
+}
+
+/// Builds an image with the program in the slot of the policy.
+fn build_with(base: &[u8], elf: &[u8], aap1_slot: Aap1SlotPlacement) -> Result<HbaImage, Error> {
+    build_hba_image_with_options(base, elf, HbaBuildOptions { aap1_slot, ..HbaBuildOptions::default() })
+}
+
+#[test]
+fn a_program_is_checked_against_the_unpack_buffer_of_the_base() {
+    let mut base = common::synthetic_image();
+    base[0x28_1000..0x28_1008].copy_from_slice(b"\x81\x00\x00\x00\x00\x00\x20\x00");
+    recalculate_checksum8(&mut base).unwrap();
+    let error = build_hba_image(&base, &hba_elf(0x2001)).err();
+    assert_eq!(error, Some(Error::ElfTooLarge { size: 0x2001, capacity: 0x2000 }));
+    let defect = SegmentDefect::Protected { vaddr: 0x8100_0000, memsz: 16, range: 0x0100_0000..0x0100_2000 };
+    let error = build_hba_image(&base, &build_mips_park_elf(0x8100_0000)).err();
+    assert_eq!(error, Some(Error::BadSegment { index: 0, defect }));
+}
+
+#[test]
+fn a_program_takes_the_slot_of_aap2_when_it_must_or_is_told_to() {
+    let base = common::synthetic_image();
+    let cases = [
+        ("too long for its own slot", Aap1SlotPlacement::Auto, hba_elf(0x2_0000)),
+        ("short", Aap1SlotPlacement::PreferWide, hba_elf(0x2000)),
+    ];
+    for (case, placement, elf) in cases {
+        let built = build_with(&base, &elf, placement).unwrap();
+        assert_eq!(built.swapped_with, Some(IlaCore::Aap2), "{case}");
+        let expected =
+            [("aap1.mem", 0x20_0000, 0x3_fdef), ("aap2.mem", 0x29_0000, 0xfdef), ("firmware.stp", 0x01_0100, 0x9_fcef)];
+        assert_eq!(slot_ranges(&built), expected, "{case}");
+        let image = built.image;
+        assert_eq!(verify_checksums(&image), Ok(()), "{case}");
+        assert_eq!(SlotLayout::of_image(&image).verify_boot_cfg(), Ok(()), "{case}");
+
+        let parsed = FirmwareImage::parse(&image).unwrap();
+        for (name, offset, program) in
+            [("aap1.mem", 0x20_0000, elf), ("aap2.mem", 0x29_0000, build_mips_park_elf(0x8032_0000))]
+        {
+            let container = parsed.container(&ContainerName::new(name).unwrap()).unwrap();
+            assert!(container.offset() == offset && container.decompress().unwrap().0 == program, "{case}: {name}");
+            assert_eq!(container.meta()[1..], [0, 0, 0x7b, 0x30], "{case}: {name}");
+        }
+
+        // The two records are exchanged whole.
+        assert!(image[0x28_1010..0x28_1028] == base[0x28_1028..0x28_1040], "{case}");
+        assert!(image[0x28_1028..0x28_1040] == base[0x28_1010..0x28_1028], "{case}");
+        // The ILA, the programs of the ZMR mode, the rest of `boot_cfg` and the trailers, their CRC-32 aside.
+        let unchanged = [
+            0..0x1_0100,
+            0x0b_0000..0x20_0000,
+            0x23_fdef..0x23_fdf8,
+            0x23_fdfc..0x28_1010,
+            0x28_1040..0x29_0000,
+            0x29_fdef..0x29_fdf8,
+            0x29_fdfc..BALANCE,
+            BALANCE + 1..IMAGE_SIZE,
+        ];
+        for range in unchanged {
+            assert!(image[range.clone()] == base[range.clone()], "{case}: {range:#x?}");
+        }
+    }
+}
+
+#[test]
+fn a_program_takes_the_slot_of_the_iop_when_it_must_or_is_told_to() {
+    let base = common::synthetic_image();
+    let cases = [
+        ("too long for the slot of aap2.mem", Aap1SlotPlacement::Auto, hba_elf(0x4_8000)),
+        ("short", Aap1SlotPlacement::PreferMax, hba_elf(0x2000)),
+    ];
+    for (case, placement, elf) in cases {
+        let built = build_with(&base, &elf, placement).unwrap();
+        assert_eq!((built.swapped_with, built.is_aap1_unpack_expanded), (Some(IlaCore::Iop), false), "{case}");
+        let expected =
+            [("aap1.mem", 0x01_0100, 0x9_fcef), ("aap2.mem", 0x20_0000, 0x3_fdef), ("firmware.stp", 0x29_0000, 0xfdef)];
+        assert_eq!(slot_ranges(&built), expected, "{case}");
+        let image = built.image;
+        assert_eq!(verify_checksums(&image), Ok(()), "{case}");
+
+        let parsed = FirmwareImage::parse(&image).unwrap();
+        for (name, offset, program) in
+            [("aap1.mem", 0x01_0100, elf), ("firmware.stp", 0x29_0000, build_mips_park_elf(0x8080_0000))]
+        {
+            let container = parsed.container(&ContainerName::new(name).unwrap()).unwrap();
+            assert!(container.offset() == offset && container.decompress().unwrap().0 == program, "{case}: {name}");
+        }
+        // The records of AAP1 and of the IOP are exchanged whole; the ones before and between them stay.
+        assert!(image[0x28_1010..0x28_1028] == base[0x28_1040..0x28_1058], "{case}");
+        assert!(image[0x28_1040..0x28_1058] == base[0x28_1010..0x28_1028], "{case}");
+        for range in [0..0x1_0100, 0x0b_0000..0x20_0000, 0x24_0000..0x28_1010, 0x28_1028..0x28_1040] {
+            assert!(image[range.clone()] == base[range.clone()], "{case}: {range:#x?}");
+        }
+    }
+}
+
+#[test]
+fn auto_leaves_the_slot_of_the_base_only_when_the_container_is_longer() {
+    let base = common::synthetic_image();
+    let elf = hba_elf(0x1_1000);
+    let needed = packed_program(&elf);
+    for (size, expected) in [(needed + 0x211, None), (needed + 0x210, Some(IlaCore::Aap2))] {
+        let mut base = base.clone();
+        base[0x28_1014..0x28_1018].copy_from_slice(&(size as u32).to_be_bytes());
+        // A longer slot of AAP1 takes the place of `aap1_zmr.mem`.
+        let crc = crc32_bzip2(&base[0x29_0000..0x29_0000 + size - 0x210]);
+        base[0x29_0000 + size - 0x208..0x29_0000 + size - 0x204].copy_from_slice(&crc.to_be_bytes());
+        let built = build_with(&base, &elf, Aap1SlotPlacement::Auto).unwrap();
+        assert_eq!(built.swapped_with, expected, "{size:#x}");
+    }
+}
+
+#[test]
+fn a_program_longer_than_the_unpack_buffer_extends_it_unless_the_base_is_kept() {
+    let base = common::synthetic_image();
+    let stock = unpack_buffer(0x5_0000);
+    let expanded = unpack_buffer(0x16_0000);
+    for (length, buffer) in [(0x5_0000, stock), (0x5_0001, expanded), (350 << 10, expanded), (0x16_0000, expanded)] {
+        let elf = sparse_elf(length);
+        let built = build_with(&base, &elf, Aap1SlotPlacement::Auto).unwrap();
+        let is_expanded = buffer == expanded;
+        assert_eq!((built.aap1_unpack_buffer, built.is_aap1_unpack_expanded), (buffer, is_expanded), "{length:#x}");
+        assert_eq!(verify_checksums(&built.image), Ok(()), "{length:#x}");
+        let parsed = FirmwareImage::parse(&built.image).unwrap();
+        assert_eq!(parsed.boot_cfg().unpack_buffers, [buffer, expanded], "{length:#x}");
+    }
+    let too_large = |size, capacity| Some(Error::ElfTooLarge { size, capacity });
+    let build = |length, placement| build_with(&base, &sparse_elf(length), placement).err();
+    assert_eq!(build(0x5_0001, Aap1SlotPlacement::KeepBase), too_large(0x5_0001, 0x5_0000));
+    assert_eq!(build(0x16_0001, Aap1SlotPlacement::Auto), too_large(0x16_0001, 0x16_0000));
+
+    // The longer buffer closes more memory to the segments.
+    let mut elf = build_mips_park_elf(0x8050_0000);
+    assert_eq!(build_with(&base, &elf, Aap1SlotPlacement::Auto).err(), None);
+    elf.resize(0x5_0001, 0);
+    let defect = SegmentDefect::Protected { vaddr: 0x8050_0000, memsz: 16, range: 0x4a_0000..0x60_0000 };
+    let error = build_with(&base, &elf, Aap1SlotPlacement::Auto).err();
+    assert_eq!(error, Some(Error::BadSegment { index: 0, defect }));
+}
+
+#[test]
+fn a_changed_image_is_a_base_like_any_other() {
+    let base = replace_container(&common::synthetic_image(), "aap2.mem", &aap2::elf(), None).unwrap().image;
+    let build = |base: &[u8], elf: &[u8], aap1_slot| {
+        let options =
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, aap1_slot, ..HbaBuildOptions::default() };
+        build_hba_image_with_options(base, elf, options).unwrap()
+    };
+    let (auto, keep) = (Aap1SlotPlacement::Auto, Aap1SlotPlacement::KeepBase);
+    let (wide, max) = (Aap1SlotPlacement::PreferWide, Aap1SlotPlacement::PreferMax);
+    // With the longer buffer the program is above the 320 KiB of the stock one.
+    let cases = [
+        (wide, hba_elf(0x2000), IlaCore::Aap2, false, vec![auto, keep, wide]),
+        (max, hba_elf(0x2000), IlaCore::Iop, false, vec![auto, keep, wide, max]),
+        (auto, hba_elf(0x5_8000), IlaCore::Iop, true, vec![auto, keep, wide, max]),
+    ];
+    for (placement, elf, other, is_expanded, again) in cases {
+        let first = build(&base, &elf, placement);
+        assert_eq!((first.swapped_with, first.is_aap1_unpack_expanded), (Some(other), is_expanded), "{placement:?}");
+        assert!(first.flash_wcs.is_some(), "{placement:?}");
+        for next in again {
+            let second = build(&first.image, &elf, next);
+            assert_eq!((second.swapped_with, second.is_aap1_unpack_expanded), (None, false), "{placement:?} {next:?}");
+            assert_eq!(second.aap1_unpack_buffer, first.aap1_unpack_buffer, "{placement:?} {next:?}");
+            assert!(second.image == first.image, "{placement:?} {next:?}");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_swapped_slot_is_named_by_its_program() {
+    let elf = hba_elf(0x2000);
+    let build = |base: &[u8], placement| build_with(base, &elf, placement).unwrap().image;
+    let base = common::synthetic_image();
+    let wide = build(&base, Aap1SlotPlacement::PreferWide);
+    let max = build(&base, Aap1SlotPlacement::PreferMax);
+    // The second exchange leaves no program in its slot of the P212.
+    let twice = build(&wide, Aap1SlotPlacement::PreferMax);
+    let cases = [
+        (&wide, "aap1.mem", 0x20_0100),
+        (&wide, "aap2.mem", 0x29_0080),
+        (&max, "aap1.mem", 0x01_0100),
+        (&max, "firmware.stp", 0x29_0080),
+        (&twice, "aap1.mem", 0x01_0100),
+        (&twice, "aap2.mem", 0x29_0000),
+        (&twice, "firmware.stp", 0x20_0000),
+        (&twice, "firmware.stp", 0x20_0080),
+    ];
+    for (good, name, offset) in cases {
+        assert_eq!(verify_checksums(good), Ok(()), "{name} {offset:#x}");
+        let mut image = good.clone();
+        image[offset] ^= 1;
+        recalculate_checksum8(&mut image).unwrap();
+        let layout = SlotLayout::of_image(&image);
+        assert_eq!(layout.verify_boot_cfg(), Ok(()), "{name} {offset:#x}");
+        let slot = layout.slots().iter().find(|slot| (slot.start..slot.end).contains(&offset)).unwrap();
+        let crc = verify_slot_crc(&image, slot).unwrap();
+        let error = Error::SlotChecksum { slot: name, stored: crc.stored, actual: crc.actual };
+        assert_eq!(verify_checksums(&image), Err(error), "{offset:#x}");
+    }
+}
+
+#[test]
+fn slots_are_exchanged_whatever_the_old_aap1_slot_holds() {
+    let good = common::synthetic_image();
+    let mut damaged = good.clone();
+    damaged[0x29_0000..0x29_0100].fill(0xff);
+    let [expected, image] =
+        [&good, &damaged].map(|base| build_with(base, &hba_elf(0x2000), Aap1SlotPlacement::PreferWide).unwrap().image);
+    assert!(image == expected);
+}
+
+#[test]
+fn a_slot_too_short_for_a_parked_program_is_not_exchanged() {
+    let mut base = common::synthetic_image();
+    shorten_slot(&mut base, 0, 0x29_0000, 0x220);
+    for (placement, slot, vaddr) in [
+        (Aap1SlotPlacement::PreferWide, "aap2.mem", 0x8032_0000),
+        (Aap1SlotPlacement::PreferMax, "firmware.stp", 0x8080_0000),
+    ] {
+        let needed = CpqLzhContainer::encode(slot, [0; 5], &build_mips_park_elf(vaddr)).unwrap().len();
+        let error = build_with(&base, &hba_elf(0x2000), placement).err();
+        assert_eq!(error, Some(overflow(slot, needed, 0x220 - 0x211)), "{placement:?}");
+    }
+}
+
+#[test]
+fn an_image_with_a_bad_slot_table_is_not_built() {
+    let mut base = common::synthetic_image();
+    base[0x28_1011] = 0x2c;
+    let error = Error::SlotTable { slot: "aap1.mem", flash_addr: 0xb82c_0000, size: 0x1_0000 };
+    for placement in [Aap1SlotPlacement::KeepBase, Aap1SlotPlacement::PreferWide] {
+        let result = build_with(&base, &hba_elf(0x2000), placement).err();
+        assert_eq!(result, Some(error.clone()), "{placement:?}");
+    }
 }
 
 #[test]
@@ -324,7 +596,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &base,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: Some(&rom), pci_class: None }
+            HbaBuildOptions { embed_wcs: true, option_rom: Some(&rom), ..HbaBuildOptions::default() }
         ),
         Err(Error::UnknownWcs { revision: AsicRevision::RevB, .. })
     ));
@@ -332,7 +604,12 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
     let built = build_hba_image_with_options(
         &base,
         &hba,
-        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: Some(&rom), pci_class: None },
+        HbaBuildOptions {
+            embed_wcs: true,
+            allow_unknown_wcs: true,
+            option_rom: Some(&rom),
+            ..HbaBuildOptions::default()
+        },
     )
     .unwrap();
 
@@ -361,14 +638,14 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &built.image,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, option_rom: None, pci_class: None }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: false, ..HbaBuildOptions::default() }
         ),
         Err(Error::UnknownWcs { revision: AsicRevision::RevB, .. })
     ));
     let rebuilt = build_hba_image_with_options(
         &built.image,
         &hba,
-        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None, pci_class: None },
+        HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, ..HbaBuildOptions::default() },
     )
     .unwrap();
     assert_eq!(rebuilt.flash_wcs, Some(expected_wcs));
@@ -386,7 +663,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &occupied,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None, pci_class: None }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, ..HbaBuildOptions::default() }
         ),
         Err(Error::BadFlashWcs { .. })
     ));
@@ -400,7 +677,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &base_with_wcs,
             &hba,
-            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, option_rom: None, pci_class: None }
+            HbaBuildOptions { embed_wcs: true, allow_unknown_wcs: true, ..HbaBuildOptions::default() }
         )
         .is_ok()
     );
@@ -417,7 +694,7 @@ fn hba_image_builder_embeds_flash_wcs_and_option_rom() {
         build_hba_image_with_options(
             &base_with_wcs,
             &hba,
-            HbaBuildOptions { embed_wcs: false, allow_unknown_wcs: false, option_rom: Some(&big_rom), pci_class: None }
+            HbaBuildOptions { option_rom: Some(&big_rom), ..HbaBuildOptions::default() }
         ),
         Err(Error::OptionRomTooLarge { .. })
     ));

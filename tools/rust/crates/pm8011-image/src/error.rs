@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use crate::{
     AsicRevision, BOOTBLOCK_SIZE, ContainerName, FLASH_DUMP_SIZE, FLASH_WCS_OFFSET, IMAGE_SIZE, MAX_UNPACKED_SIZE,
+    UnpackBuffer,
 };
 
 /// What makes a file no little-endian ELF32 for MIPS.
@@ -55,15 +56,18 @@ pub enum SegmentDefect {
     },
     /// The data of the segment leaves the file.
     FileRange,
-    /// The alignment is not a power of two.
+    /// The alignment is not a power of two; the ILA stops with the code `0xaa000015`.
     AlignmentValue {
         /// The value of `p_align`.
         align: u32,
     },
-    /// The address is not a multiple of the alignment; the ILA stops with the code `0xaa000015`.
+    /// The address and the offset in the file have different remainders by the alignment; the ILA stops with the code
+    /// `0xaa000016`.
     AddressAlignment {
         /// The address of the segment.
         vaddr: u32,
+        /// The offset of the segment in the file.
+        offset: u32,
         /// The value of `p_align`.
         align: u32,
     },
@@ -91,9 +95,11 @@ impl fmt::Display for SegmentDefect {
             Self::MemorySize { filesz, memsz } => write!(f, "p_filesz {filesz:#x} exceeds p_memsz {memsz:#x}"),
             Self::FileRange => write!(f, "data extends past end of file"),
             Self::AlignmentValue { align } => write!(f, "p_align {align:#x} is not a power of two"),
-            Self::AddressAlignment { vaddr, align } => {
-                write!(f, "p_vaddr {vaddr:#010x} is not aligned to p_align {align:#x}")
-            }
+            Self::AddressAlignment { vaddr, offset, align } => write!(
+                f,
+                "p_vaddr {vaddr:#010x} and p_offset {offset:#x} are not congruent modulo p_align {align:#x} \
+                 (0xaa000016)"
+            ),
             Self::AddressSpace { vaddr, memsz } => {
                 write!(f, "{memsz:#x} B at {vaddr:#010x} extends past 512 MiB physical window")
             }
@@ -275,6 +281,14 @@ pub enum Error {
         /// The length in the record.
         size: u32,
     },
+    /// The records of `boot_cfg` do not let the unpack buffer of AAP1 have the length: it must lie between the length of
+    /// its own record and the one of the other cores, and both records must have the same address.
+    UnpackBufferSize {
+        /// The length.
+        size: u32,
+        /// The records: the one of AAP1, then the one of the other cores.
+        recorded: [UnpackBuffer; 2],
+    },
     /// The bank to take an image from is erased.
     ErasedBank,
     /// The flash-resident WCS package at [`FLASH_WCS_OFFSET`] is damaged or conflicts with existing data.
@@ -373,6 +387,10 @@ impl fmt::Display for Error {
                     "slot {slot} entry points to {flash_addr:#010x}, {size:#x} B, which does not match image slot"
                 )
             }
+            Self::UnpackBufferSize { size, recorded: [aap1, others] } => write!(
+                f,
+                "AAP1 unpack buffer cannot be {size:#x} B: boot_cfg has {aap1} for AAP1, {others} for AAP2 and IOP"
+            ),
             Self::ErasedBank => write!(f, "bank is erased"),
             Self::BadFlashWcs { reason } => {
                 write!(f, "corrupted Flash WCS package @ {FLASH_WCS_OFFSET:#08x}: {reason}")

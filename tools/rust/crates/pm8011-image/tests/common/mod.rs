@@ -61,6 +61,10 @@ pub(crate) fn synthetic_image() -> Vec<u8> {
     for (queue, depth) in [(0, 0x20_u16), (9, 0x400), (127, 0x10)] {
         put(0x28_0680 + queue * 2, &depth.to_be_bytes());
     }
+    // The buffers the ILA unpacks to, of AAP1 and of the other cores: the address, the length.
+    for (index, word) in [0x804a_0000, 0x5_0000, 0x804a_0000, 0x16_0000_u32].iter().enumerate() {
+        put(0x28_1000 + index * 4, &word.to_be_bytes());
+    }
     // AAP1, AAP2, IOP: the address, the length, the address of the CRC-32, a word of the test; two words more.
     let slots = [
         [0xb829_0000, 0x1_0000, 0xb829_fdf8, 0x11, 0, 0],

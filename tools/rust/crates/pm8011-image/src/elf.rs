@@ -8,7 +8,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::error::{ElfDefect, SegmentDefect};
-use crate::{Error, read};
+use crate::{Error, UnpackBuffer, read};
 
 /// The number of an executable file in `e_type`.
 const ET_EXEC: u16 = 2;
@@ -23,8 +23,8 @@ const PROGRAM_HEADER: usize = 32;
 
 /// The bits of an address in kseg0 or kseg1 that make the physical one.
 const PHYSICAL: u32 = 0x1fff_ffff;
-/// The physical address of the buffer the ILA unpacks a container to.
-const UNPACK_BUFFER: u32 = 0x004a_0000;
+/// The length of the physical window.
+const PHYSICAL_SIZE: u32 = PHYSICAL + 1;
 /// The length of the SRAM the ILA works in.
 const ILA_SRAM_SIZE: u32 = 0x3_0000;
 
@@ -40,6 +40,9 @@ pub enum IlaCore {
 }
 
 impl IlaCore {
+    /// The cores in the order of their slot records in `boot_cfg`; `core as usize` is the index of a record.
+    pub(crate) const ALL: [Self; 3] = [Self::Aap1, Self::Aap2, Self::Iop];
+
     /// Returns the name of the container the ILA takes the program from.
     pub fn container(self) -> &'static str {
         match self {
@@ -49,27 +52,25 @@ impl IlaCore {
         }
     }
 
-    /// Returns the size of the buffer the whole unpacked file must fit.
-    pub fn unpack_capacity(self) -> usize {
-        self.unpack_size() as usize
+    /// Returns the buffer the ILA unpacks the program to with the `boot_cfg` of the stock 6.64.
+    pub fn default_unpack_buffer(self) -> UnpackBuffer {
+        let size = match self {
+            Self::Aap1 => 0x5_0000,
+            Self::Aap2 | Self::Iop => 0x16_0000,
+        };
+        UnpackBuffer { addr: 0x804a_0000, size }
     }
 
     /// Returns the physical ranges no segment with data in the file may touch: the SRAM of the ILA, then the buffer with
     /// the file itself.
-    pub fn protected_ranges(self) -> [Range<u32>; 2] {
+    fn protected_ranges(self, unpack: UnpackBuffer) -> [Range<u32>; 2] {
         // The same SRAM is at another address for each side.
         let sram = match self {
             Self::Aap1 => 0x1c40_0000,
             Self::Aap2 | Self::Iop => 0x1fc0_0000,
         };
-        [sram..sram + ILA_SRAM_SIZE, UNPACK_BUFFER..UNPACK_BUFFER + self.unpack_size()]
-    }
-
-    fn unpack_size(self) -> u32 {
-        match self {
-            Self::Aap1 => 0x5_0000,
-            Self::Aap2 | Self::Iop => 0x16_0000,
-        }
+        let buffer = unpack.addr & PHYSICAL;
+        [sram..sram + ILA_SRAM_SIZE, buffer..buffer.saturating_add(unpack.size).min(PHYSICAL_SIZE)]
     }
 }
 
@@ -99,8 +100,8 @@ pub struct ProgramSegment {
 }
 
 impl ProgramSegment {
-    /// Reads a segment and checks it as the ILA does.
-    fn parse(file: &[u8], header: &[u8], core: IlaCore) -> Result<Self, SegmentDefect> {
+    /// Reads a segment and checks it as the ILA does; `protected` are the ranges of [`IlaCore::protected_ranges`].
+    fn parse(file: &[u8], header: &[u8], protected: &[Range<u32>]) -> Result<Self, SegmentDefect> {
         let field = |offset| read::u32_le(header, offset).ok_or(SegmentDefect::FileRange);
         let segment = Self {
             vaddr: field(0x08)?,
@@ -110,28 +111,30 @@ impl ProgramSegment {
             flags: field(0x18)?,
         };
         let Self { vaddr, filesz, memsz, align, .. } = segment;
+        let offset = field(0x04)?;
         if filesz > memsz {
             return Err(SegmentDefect::MemorySize { filesz, memsz });
         }
-        if u64::from(field(0x04)?) + u64::from(filesz) > file.len() as u64 {
+        if u64::from(offset) + u64::from(filesz) > file.len() as u64 {
             return Err(SegmentDefect::FileRange);
         }
+        // The ILA compares the address with the offset and does not ask for an aligned address (`0xbfc032dc..0xbfc03334`).
         if align >= 3 && !align.is_power_of_two() {
             return Err(SegmentDefect::AlignmentValue { align });
         }
-        if align >= 3 && !vaddr.is_multiple_of(align) {
-            return Err(SegmentDefect::AddressAlignment { vaddr, align });
+        if align >= 3 && (vaddr ^ offset) & (align - 1) != 0 {
+            return Err(SegmentDefect::AddressAlignment { vaddr, offset, align });
         }
 
         let start = vaddr & PHYSICAL;
         // Past the window the physical address of the ILA would start over.
-        let end = start.checked_add(memsz).filter(|end| *end <= PHYSICAL + 1);
+        let end = start.checked_add(memsz).filter(|end| *end <= PHYSICAL_SIZE);
         let end = end.ok_or(SegmentDefect::AddressSpace { vaddr, memsz })?;
         // The ILA skips this check when `p_filesz` is 0 (`0xbfc03420..0xbfc03424`): the stock `firmware.stp` has such a
         // segment over the unpack buffer.
-        let touches = |range: &Range<u32>| filesz != 0 && start < range.end && range.start < end;
-        match core.protected_ranges().into_iter().find(touches) {
-            Some(range) => Err(SegmentDefect::Protected { vaddr, memsz, range }),
+        let touches = |range: &&Range<u32>| filesz != 0 && start < range.end && range.start < end;
+        match protected.iter().find(touches) {
+            Some(range) => Err(SegmentDefect::Protected { vaddr, memsz, range: range.clone() }),
             None => Ok(segment),
         }
     }
@@ -153,7 +156,17 @@ pub struct IlaElfReport {
     pub segments: Vec<ProgramSegment>,
 }
 
-/// Checks that the ILA would load the file for the core.
+/// Checks that the ILA would load the file for the core with the `boot_cfg` of the stock 6.64.
+///
+/// # Errors
+///
+/// Those of [`validate_ila_elf_with_unpack`].
+pub fn validate_ila_elf(bytes: &[u8], core: IlaCore) -> Result<IlaElfReport, Error> {
+    validate_ila_elf_with_unpack(bytes, core, core.default_unpack_buffer())
+}
+
+/// Checks that the ILA would load the file for the core through the buffer, the one of
+/// [`crate::BootCfg::unpack_buffer`] for an image.
 ///
 /// Beyond the checks of the ILA the entry must be in the bytes of a segment: the ILA jumps wherever `e_entry` points.
 ///
@@ -163,22 +176,23 @@ pub struct IlaElfReport {
 /// - [`Error::ElfTooLarge`] when the file does not fit the unpack buffer of the ILA;
 /// - [`Error::BadSegment`] with the first segment the ILA would refuse;
 /// - [`Error::EntryOutsideSegments`] when no segment has data at the entry.
-pub fn validate_ila_elf(bytes: &[u8], core: IlaCore) -> Result<IlaElfReport, Error> {
+pub fn validate_ila_elf_with_unpack(bytes: &[u8], core: IlaCore, unpack: UnpackBuffer) -> Result<IlaElfReport, Error> {
     let bad_elf = |defect| Error::BadElf { defect };
     check_ident(bytes).map_err(bad_elf)?;
     if read::u16_le(bytes, 0x10) != Some(ET_EXEC) {
         return Err(bad_elf(ElfDefect::Type));
     }
-    let capacity = core.unpack_capacity();
+    let capacity = unpack.size as usize;
     if bytes.len() > capacity {
         return Err(Error::ElfTooLarge { size: bytes.len(), capacity });
     }
     let (entry, headers) = program_headers(bytes).ok_or(bad_elf(ElfDefect::ProgramTable))?;
 
+    let protected = core.protected_ranges(unpack);
     let mut segments = Vec::new();
     for (index, header) in headers.enumerate() {
         if read::u32_le(header, 0) == Some(PT_LOAD) {
-            let segment = ProgramSegment::parse(bytes, header, core);
+            let segment = ProgramSegment::parse(bytes, header, &protected);
             segments.push(segment.map_err(|defect| Error::BadSegment { index, defect })?);
         }
     }
@@ -263,10 +277,13 @@ pub fn build_mips_park_elf(entry_vaddr: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IlaCore, IlaElfReport, ProgramSegment, build_mips_park_elf, validate_ila_elf};
-    use crate::{ElfDefect, Error, SegmentDefect};
+    use super::{
+        IlaCore, IlaElfReport, ProgramSegment, build_mips_park_elf, validate_ila_elf, validate_ila_elf_with_unpack,
+    };
+    use crate::{ElfDefect, Error, SegmentDefect, UnpackBuffer};
 
     /// The fields of the only program header of a parked program.
+    const OFFSET: usize = 0x38;
     const VADDR: usize = 0x3c;
     const FILESZ: usize = 0x44;
     const MEMSZ: usize = 0x48;
@@ -347,19 +364,30 @@ mod tests {
     fn a_segment_the_ila_refuses_is_named_with_the_reason() {
         let cases = [
             ("less memory than data", (MEMSZ, 15), SegmentDefect::MemorySize { filesz: 16, memsz: 15 }),
-            ("data past the end of the file", (0x38, 0x1001), SegmentDefect::FileRange),
-            ("an offset at the end of the memory", (0x38, u32::MAX), SegmentDefect::FileRange),
+            ("data past the end of the file", (OFFSET, 0x1001), SegmentDefect::FileRange),
+            ("an offset at the end of the memory", (OFFSET, u32::MAX), SegmentDefect::FileRange),
             ("an alignment that is no power of two", (ALIGN, 3), SegmentDefect::AlignmentValue { align: 3 }),
-            (
-                "the 64 KiB pages of lld",
-                (VADDR, 0x8018_1000),
-                SegmentDefect::AddressAlignment { vaddr: 0x8018_1000, align: 0x1_0000 },
-            ),
         ];
         for (case, patch, defect) in cases {
-            let align = if patch.0 == VADDR { 0x1_0000 } else { 0x1000 };
-            let elf = elf_with(&[(ALIGN, align), patch]);
+            let elf = elf_with(&[patch]);
             assert_eq!(validate_ila_elf(&elf, IlaCore::Aap1), Err(Error::BadSegment { index: 0, defect }), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_address_and_an_offset_have_one_remainder_by_the_alignment() {
+        let cases = [
+            ("the 64 KiB pages of lld", 0x8018_1000, 0x1000, 0x1_0000, true),
+            ("an aligned address with an offset that is not", 0x8018_0000, 0x10, 0x40, false),
+            ("an aligned offset with an address that is not", 0x8018_1000, 0, 0x1_0000, false),
+            ("a difference in the highest bit of the remainder", 0x8018_0020, 0, 0x40, false),
+            ("a difference of the whole alignment", 0x8018_0040, 0, 0x40, true),
+        ];
+        for (case, vaddr, offset, align, is_accepted) in cases {
+            let elf = elf_with(&[(ENTRY, vaddr), (VADDR, vaddr), (OFFSET, offset), (ALIGN, align)]);
+            let defect = SegmentDefect::AddressAlignment { vaddr, offset, align };
+            let expected = (!is_accepted).then_some(Error::BadSegment { index: 0, defect });
+            assert_eq!(validate_ila_elf(&elf, IlaCore::Aap1).err(), expected, "{case}");
         }
     }
 
@@ -370,7 +398,7 @@ mod tests {
             assert!(validate_ila_elf(&elf, IlaCore::Aap1).is_ok(), "{align}");
         }
         let elf = elf_with(&[(ALIGN, 4), (VADDR, 0x8018_0002)]);
-        let defect = SegmentDefect::AddressAlignment { vaddr: 0x8018_0002, align: 4 };
+        let defect = SegmentDefect::AddressAlignment { vaddr: 0x8018_0002, offset: 0x1000, align: 4 };
         assert_eq!(validate_ila_elf(&elf, IlaCore::Aap1), Err(Error::BadSegment { index: 0, defect }));
     }
 
@@ -475,6 +503,31 @@ mod tests {
             elf.push(0);
             let error = Error::ElfTooLarge { size: capacity + 1, capacity };
             assert_eq!(validate_ila_elf(&elf, core), Err(error), "{core}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_of_boot_cfg_sets_both_the_limit_and_the_closed_range() {
+        let check = |vaddr, addr, size| {
+            validate_ila_elf_with_unpack(&elf_at(vaddr, 0x1000), IlaCore::Aap1, UnpackBuffer { addr, size }).err()
+        };
+        let closed = |vaddr, range| {
+            Some(Error::BadSegment { index: 0, defect: SegmentDefect::Protected { vaddr, memsz: 0x1000, range } })
+        };
+        // The file is 0x1010 bytes long. The buffer is somewhere else, so the default one is free.
+        let too_large = Some(Error::ElfTooLarge { size: 0x1010, capacity: 0x100f });
+        let up_to_the_window = closed(0x9fff_f000, 0x1fff_0000..0x2000_0000);
+        let cases = [
+            ("the default buffer", 0x804a_0000, 0x8100_0000, 0x1010, None),
+            ("before the buffer", 0x80ff_f000, 0x8100_0000, 0x1010, None),
+            ("the last bytes", 0x8100_1000, 0x8100_0000, 0x1010, closed(0x8100_1000, 0x0100_0000..0x0100_1010)),
+            ("after the buffer", 0x8100_2000, 0x8100_0000, 0x1010, None),
+            ("a buffer in kseg1", 0x8100_0000, 0xa100_0000, 0x1010, closed(0x8100_0000, 0x0100_0000..0x0100_1010)),
+            ("a short buffer", 0x8018_0000, 0x8100_0000, 0x100f, too_large),
+            ("a buffer past the window", 0x9fff_f000, 0x9fff_0000, u32::MAX, up_to_the_window),
+        ];
+        for (case, vaddr, addr, size, expected) in cases {
+            assert_eq!(check(vaddr, addr, size), expected, "{case}");
         }
     }
 }

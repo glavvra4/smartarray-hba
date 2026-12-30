@@ -5,18 +5,20 @@
 //! conclusion.
 //!
 //! The slots of the three programs come from the records of `boot_cfg`, as for the ILA. A record that differs from the
-//! P212 counts only when the image proves it: the named container is there, and the CRC-32 of the trailer matches.
+//! P212 counts only when the image proves it: the named container is there, and the CRC-32 of the trailer matches. The
+//! three programs may have exchanged their known slots in any order, even twice; then it is enough that no other container
+//! is there, and the CRC-32 may tell of damage.
 
 use std::ops::Range;
 
 use crate::checksum::{ILA_BALANCE, ILA_REGION, crc32_bzip2, ila_image_checksum8};
 use crate::image::BOOT_CFG;
-use crate::{BootCfg, BootCfgSlot, CpqLzhContainer, Error, IMAGE_SIZE};
+use crate::{BootCfg, BootCfgSlot, CpqLzhContainer, Error, IMAGE_SIZE, IlaCore};
 
 /// The distance from the balance byte of a slot, the first byte the contents may not take, to the end of the slot.
-const BALANCE: usize = 0x211;
+pub(crate) const BALANCE: usize = 0x211;
 /// The distance from the end of the bytes under the CRC to the end of the slot. The balance byte is under the CRC.
-const CRC_REGION_END: usize = 0x210;
+pub(crate) const CRC_REGION_END: usize = 0x210;
 /// The distance from the stored CRC to the end of the slot.
 const STORED_CRC: usize = 0x208;
 
@@ -80,6 +82,20 @@ impl SlotLayout {
         &self.slots
     }
 
+    /// Returns the slots the records of `boot_cfg` describe, in the order of the records: AAP1, AAP2, IOP.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SlotLayout::verify_boot_cfg`].
+    pub(crate) fn core_slots(&self) -> Result<[SlotSpec; 3], Error> {
+        self.table.clone()?;
+        let [aap1, aap2, iop] = IlaCore::ALL.map(|core| self.slots.iter().find(|slot| slot.name == core.container()));
+        // A valid table has given a slot to every core.
+        let missing = Error::BadBootCfg { offset: BOOT_CFG };
+        let (Some(aap1), Some(aap2), Some(iop)) = (aap1, aap2, iop) else { return Err(missing) };
+        Ok([aap1.clone(), aap2.clone(), iop.clone()])
+    }
+
     /// Returns the slot the offset lies in, `None` where no slot has a trailer.
     pub fn containing(&self, offset: usize) -> Option<&SlotSpec> {
         self.slots.iter().find(|slot| (slot.start..slot.end).contains(&offset))
@@ -119,12 +135,25 @@ fn recorded_slot(image: &[u8], record: &BootCfgSlot, known: &SlotSpec) -> Option
     if size <= BALANCE || start < ILA_REGION.start || slot.end > ILA_BALANCE {
         return None;
     }
-    let container = CpqLzhContainer::parse(image, start).ok()?;
+    let container = CpqLzhContainer::parse(image, start);
+    if container.as_ref().is_ok_and(|container| container.name().as_str() != slot.name) {
+        return None;
+    }
+    // An exchanged slot may be damaged as well as the known one, the header of its container included.
+    if BOOT_CFG_SLOTS.iter().any(|other| (other.start, other.end) == (slot.start, slot.end)) {
+        return Some(slot);
+    }
+    container.ok()?;
     let crc = verify_slot_crc(image, &slot).ok()?;
-    (container.name().as_str() == slot.name && crc.stored == crc.actual).then_some(slot)
+    (crc.stored == crc.actual).then_some(slot)
 }
 
 impl SlotSpec {
+    /// Returns the length of the longest container the slot can hold.
+    pub(crate) fn capacity(&self) -> usize {
+        self.contents_end() - self.start
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         self.start < other.end && other.start < self.end
     }
@@ -261,10 +290,33 @@ mod tests {
     }
 
     #[test]
+    fn the_programs_may_have_any_order_of_the_known_slots_even_damaged() {
+        let names = ["aap1.mem", "aap2.mem", "firmware.stp"];
+        let slots = [(0x29_0000, 0x2a_0000), (0x20_0000, 0x24_0000), (0x01_0100, 0x0b_0000)];
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [0, 2, 1], [1, 2, 0], [2, 0, 1]] {
+            let mut image = image_with(order.map(|slot| RECORDS[slot]));
+            for (name, slot) in names.into_iter().zip(order) {
+                put_slot(&mut image, name, slots[slot].0, slots[slot].1);
+            }
+            // The magic of one container, then a byte of its stream.
+            for (damaged, offset) in [(0, 0), (1, 0), (2, 0), (0, 0x20)] {
+                let mut image = image.clone();
+                image[slots[order[damaged]].0 + offset] ^= 1;
+                let layout = SlotLayout::of_image(&image);
+                assert_eq!(layout.verify_boot_cfg(), Ok(()), "{order:?} {damaged} {offset:#x}");
+                let found = layout.core_slots().unwrap().map(|slot| (slot.name, slot.start, slot.end));
+                let expected = [0, 1, 2].map(|core| (names[core], slots[order[core]].0, slots[order[core]].1));
+                assert_eq!(found, expected, "{order:?} {damaged} {offset:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn a_record_the_image_does_not_prove_leaves_the_known_slots() {
         let cases = [
             ("no container there", 0, "aap1.mem", 0xb82c_0000, 0x1_0000),
             ("the container of another program", 0, "aap1.mem", 0xb82a_0000, 0x1_0000),
+            ("the slot of AAP2 with its own container", 0, "aap1.mem", 0xb820_0000, 0x4_0000),
             ("a wrong CRC", 1, "aap2.mem", 0xb822_0000, 0x1_0001),
             ("a slot over the one before", 1, "aap2.mem", 0xb829_8000, 0x4000),
             ("nothing but a trailer", 1, "aap2.mem", 0xb822_0000, 0x211),
@@ -280,6 +332,7 @@ mod tests {
             let mut image = image_with(records);
             // Slots that would pass but for the reason of the case.
             put_slot(&mut image, "aap1_zmr.mem", 0x2a_0000, 0x2b_0000);
+            put_slot(&mut image, "aap2.mem", 0x20_0000, 0x24_0000);
             put_slot(&mut image, "aap2.mem", 0x22_0000, 0x23_0000);
             put_slot(&mut image, "aap2.mem", 0x29_8000, 0x29_c000);
             put_slot(&mut image, "firmware.stp", 0x00_0100, 0x00_1100);

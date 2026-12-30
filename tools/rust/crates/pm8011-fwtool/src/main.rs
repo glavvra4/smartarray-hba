@@ -20,9 +20,10 @@ use std::process::ExitCode;
 
 use pm8011_image::checksum::{ILA_BALANCE, ila_image_checksum8, recalculate_checksum8};
 use pm8011_image::{
-    BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump, HbaBuildOptions, IlaCore,
-    IlaElfReport, PciClass, ReplacedContainer, build_hba_image_with_options, build_option_rom_chain, known_wcs_name,
-    parse_standalone_chain, patch_ila_bootblock, replace_container, sha256, validate_ila_elf,
+    Aap1SlotPlacement, BOOTBLOCK_SIZE, Bank, ContainerName, Error, FLASH_DUMP_SIZE, FirmwareImage, FlashDump,
+    HbaBuildOptions, IlaCore, IlaElfReport, PciClass, ReplacedContainer, UnpackBuffer, build_hba_image_with_options,
+    build_option_rom_chain, effective_aap1_unpack_buffer, known_wcs_name, parse_standalone_chain, patch_ila_bootblock,
+    replace_container, sha256, validate_ila_elf_with_unpack,
 };
 
 use crate::args::{Command, USAGE};
@@ -106,20 +107,41 @@ fn run(command: &Command) -> Result<(), ToolError> {
         Command::PatchBootblock { base, bootblock, output } => patch_bootblock(base, bootblock, output),
         Command::ReplaceContainer { base, name, payload, output } => replace(base, name, payload, output),
         Command::CheckElf { elf, core } => {
-            let report = check_elf(elf, &read(elf)?, *core)?;
-            print(&hba::describe_elf(&report, *core))
+            let bytes = read(elf)?;
+            let unpack = stock_unpack_buffer(*core, bytes.len());
+            let report = check_elf(elf, &bytes, *core, unpack)?;
+            print(&hba::describe_elf(&report, *core, unpack))
         }
         Command::BuildOptionRom { legacy, uefi, vendor_id, device_id, pci_class, output } => {
             build_option_rom(legacy.as_deref(), uefi.as_deref(), *vendor_id, *device_id, *pci_class, output)
         }
-        Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom, pci_class } => {
-            build_hba(base, elf, output, *with_wcs, *allow_unknown_wcs, option_rom.as_deref(), *pci_class)
+        Command::BuildHbaImage { base, elf, output, with_wcs, allow_unknown_wcs, option_rom, pci_class, aap1_slot } => {
+            let options = HbaBuildOptions {
+                embed_wcs: *with_wcs,
+                allow_unknown_wcs: *allow_unknown_wcs,
+                option_rom: None,
+                pci_class: *pci_class,
+                aap1_slot: *aap1_slot,
+            };
+            build_hba(base, elf, output, option_rom.as_deref(), options)
         }
     }
 }
 
-fn check_elf(path: &Path, bytes: &[u8], core: IlaCore) -> Result<IlaElfReport, ToolError> {
-    validate_ila_elf(bytes, core).map_err(|source| ToolError::Elf { path: path.to_owned(), source })
+fn check_elf(path: &Path, bytes: &[u8], core: IlaCore, unpack: UnpackBuffer) -> Result<IlaElfReport, ToolError> {
+    validate_ila_elf_with_unpack(bytes, core, unpack).map_err(|source| ToolError::Elf { path: path.to_owned(), source })
+}
+
+/// Returns the buffer a program of `elf_len` bytes for the core has in an image `build-hba-image` makes from the stock one
+/// by default.
+fn stock_unpack_buffer(core: IlaCore, elf_len: usize) -> UnpackBuffer {
+    match core {
+        IlaCore::Aap1 => {
+            let stock = [IlaCore::Aap1, IlaCore::Aap2].map(IlaCore::default_unpack_buffer);
+            effective_aap1_unpack_buffer(stock, elf_len, Aap1SlotPlacement::default())
+        }
+        IlaCore::Aap2 | IlaCore::Iop => core.default_unpack_buffer(),
+    }
 }
 
 /// Builds a chained PCI Option ROM from an optional Legacy ROM and/or EFI PE image.
@@ -150,22 +172,24 @@ fn build_option_rom(
 }
 
 /// Writes a copy of the base image that starts the program on AAP1 and keeps the other cores asleep.
+///
+/// The Option ROM of `options` comes from `option_rom_path`.
 fn build_hba(
     base: &Path,
     elf: &Path,
     output: &Path,
-    with_wcs: bool,
-    allow_unknown_wcs: bool,
     option_rom_path: Option<&Path>,
-    pci_class: Option<PciClass>,
+    options: HbaBuildOptions<'_>,
 ) -> Result<(), ToolError> {
     let image = read(base)?;
     let program = read(elf)?;
     let option_rom = option_rom_path.map(read).transpose()?;
     // The builder checks the program too; here its error gets the name of the right file.
-    check_elf(elf, &program, IlaCore::Aap1)?;
-    let options =
-        HbaBuildOptions { embed_wcs: with_wcs, allow_unknown_wcs, option_rom: option_rom.as_deref(), pci_class };
+    let parsed_base = parse(base, &image)?;
+    let boot_cfg = parsed_base.boot_cfg();
+    let unpack = effective_aap1_unpack_buffer(boot_cfg.unpack_buffers, program.len(), options.aap1_slot);
+    check_elf(elf, &program, IlaCore::Aap1, unpack)?;
+    let options = HbaBuildOptions { option_rom: option_rom.as_deref(), ..options };
     let built = build_hba_image_with_options(&image, &program, options).map_err(|source| match &source {
         Error::SlotOverflow { slot, .. } => ToolError::Component { name: slot.to_string(), source },
         Error::BadWcsTable { .. } | Error::BadWcsContents { .. } | Error::UnknownWcs { .. } => {
@@ -186,7 +210,7 @@ fn build_hba(
     }
     write_new(output, &built.image)?;
     let replaced_rom = option_rom_path.map(|_| parsed.option_rom());
-    print(&hba::describe_image(&built, replaced_rom))
+    print(&hba::describe_image(&built, boot_cfg.unpack_buffer(IlaCore::Aap1), replaced_rom))
 }
 
 /// Writes the microcode tables of the image to the directory, both or none.

@@ -3,8 +3,8 @@
 
 use pm8011_image::checksum::ila_image_checksum8;
 use pm8011_image::{
-    BootCfg, FLASH_WCS_OFFSET, FirmwareImage, IlaCore, OptionRomImage, SlotCrcReport, SlotLayout, validate_ila_elf,
-    verify_slot_crc,
+    BootCfg, FLASH_WCS_OFFSET, FirmwareImage, IlaCore, OptionRomImage, SlotCrcReport, SlotLayout,
+    validate_ila_elf_with_unpack, verify_slot_crc,
 };
 
 use crate::{inspect, summary};
@@ -74,7 +74,7 @@ pub(crate) fn check(bytes: &[u8], image: &FirmwareImage<'_>) -> Report {
     for container in image.containers() {
         let name = container.name().as_str();
         let result = container.decompress().map_err(|error| error.to_string());
-        report.add(name, result.and_then(|(data, _)| check_contents(name, &data)));
+        report.add(name, result.and_then(|(data, _)| check_contents(name, &data, boot_cfg)));
     }
     for (name, _) in COMPONENTS {
         if !image.containers().iter().any(|container| container.name().as_str() == name) {
@@ -135,13 +135,16 @@ fn check_option_rom(chain: &[OptionRomImage], boot_cfg_class_be: [u8; 3]) -> Res
     Ok(text)
 }
 
-fn check_contents(name: &str, data: &[u8]) -> Result<String, String> {
+/// Checks that the component starts as it should and, for a program of the FFR mode, that the ILA would load it through
+/// the buffer of `boot_cfg`.
+fn check_contents(name: &str, data: &[u8], boot_cfg: &BootCfg<'_>) -> Result<String, String> {
     let signature = COMPONENTS.iter().find(|component| component.0 == name).map_or(b"".as_slice(), |found| found.1);
     if !data.starts_with(signature) {
         return Err(format!("data does not start with \"{}\"", signature.escape_ascii()));
     }
     if let Some(core) = [IlaCore::Aap1, IlaCore::Aap2, IlaCore::Iop].into_iter().find(|core| core.container() == name) {
-        validate_ila_elf(data, core).map_err(|error| format!("cannot be loaded by ILA: {error}"))?;
+        validate_ila_elf_with_unpack(data, core, boot_cfg.unpack_buffer(core))
+            .map_err(|error| format!("cannot be loaded by ILA: {error}"))?;
     }
     Ok(format!("{} B", data.len()))
 }
