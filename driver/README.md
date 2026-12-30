@@ -13,7 +13,7 @@ Wire protocol specification: [`docs/protocol.md`](../docs/protocol.md). For flas
 
 ## Linux Kernel Module (`pm8011_hba.ko`)
 
-Supports Linux kernels **6.1–7.0+** (tested on Linux 6.12). For persistent DKMS installation with `softdep hpsa pre: pm8011_hba` and `initramfs` WCS bundling, see [`packaging/README.md`](../packaging/README.md).
+Supports Linux kernels **6.1–7.0+** (verified on Linux `6.12` and Proxmox VE `7.0.14-30-pve`). For persistent DKMS installation with `softdep hpsa pre: pm8011_hba` and `initramfs` WCS bundling, see [`packaging/README.md`](../packaging/README.md).
 
 ### Key Features
 - **Stock-card safety:** Reads `BAR0+0xB0` and `CfgTable.signature` read-only on probe; cards running stock HPE firmware return `-ENODEV` untouched so `hpsa` binds to them normally.
