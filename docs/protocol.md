@@ -1,6 +1,6 @@
 # PM8011-HBA v1 Protocol Specification
 
-Wire protocol between the host OS driver and the open-source `pm8011-hba` firmware for HPE Smart Array controllers based on the PMC-Sierra PM8011 (SRC 8x6G, PCI `103c:323a`): P212, P410, P410i, P411, P711m, P712m, and P812. Protocol version: **`1.2`**.
+Wire protocol between the host OS driver and the open-source `pm8011-hba` firmware for HPE Smart Array controllers based on the PMC-Sierra PM8011 (SRC 8x6G, PCI `103c:323a`): P212, P410, P410i, P411, P711m, P712m, and P812. Protocol version: **`1.3`**.
 
 **Overview:**
 
@@ -16,9 +16,11 @@ Wire protocol between the host OS driver and the open-source `pm8011-hba` firmwa
 
 **What's new in `1.2`:** `ASYNC_EVENT` command (§7.15) and `LOG_FLAG_WRAPPED` in the log ring header (§3.5). Firmware also rejects overlapping rings or descriptor arrays (§3.3) and continues to reject NCQ commands whose FIS tag does not match `ncq_tag` (§7.6).
 
-`1.0` and `1.1` hosts work unmodified with `1.2` firmware.
+**What's new in `1.3`:** `CAP_EXPANDER` capability (bit 12), wide ports (`port_id` / `port_phy_mask` in `PhyInfoEntry` at offsets `0x34..0x35`), built-in asynchronous SMP expander discovery (including cascaded expanders and hot updates via `EVENT_BROADCAST`), `TARGET_LIST` (`0x0012`, §7.16) and `TARGET_RESET` (`0x0013`, §7.17 — targeted reset of a single device via `SMP PHY CONTROL` without resetting the expander uplink PHY; after `OK` the previous `itct_handle` of an expander-attached disk is invalidated and the host waits for its fresh entry in `TARGET_LIST`), and the corrected hardware `SMP_EXEC` wire format (request and response excluding the 4-byte hardware CRC, inline up to 52 B + indirect DDR up to 1028 B).
 
-**Implementation status:** All commands are implemented in `pm8011-hba`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. On live P212 hardware (`0.2.0`), handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`), `DMA_BIT_MASK(40)` (`< 1 TiB`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS` and autonomous Flash WCS (`PM8011WC`), Bank 1 & Bank 2 `ExpROM` switching with `45,056 B` combined Legacy+UEFI x64 Option ROM readback, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm after `controller_reset`), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK` have been verified; live SAS/SATA disk I/O and physical DMA addresses > 4 GiB (`iommu.forcedac=1`, `< 1 TiB`) remain pending (see §11).
+`1.0`, `1.1`, and `1.2` hosts work unmodified with `1.3` firmware.
+
+**Implementation status:** All protocol `1.3` commands are implemented in `pm8011-hba 0.3.0`, the Linux kernel module `pm8011_hba.ko`, and the userspace CLI `pm8011-vfio`. On live P212 hardware (including an HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane), handshake, 4 queues (depth 256), 4 MSI-X vectors (`PCI_IRQ_AFFINITY`), `DMA_BIT_MASK(40)` (`< 1 TiB`), `ECHO_DMA` up to 1 MiB, `LOAD_WCS` and autonomous Flash WCS (`PM8011WC`), Bank 1 & Bank 2 `ExpROM` switching (`48,128 B` combined Legacy+UEFI x64 Option ROM), `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm after `controller_reset`), wide-port `x4` SMP expander discovery (`TARGET_LIST`, 2 SATA + 3 SAS drives discovered and sized cleanly with virtual SES filtered out), runtime log ring, `FLASH_*` across both banks, and `DB_EMERGENCY_SWITCH_BANK` have been verified; full multi-hour disk I/O soak, OS boot verification, and physical DMA addresses > 4 GiB (`iommu.forcedac=1`, `< 1 TiB`) remain ongoing (see §11).
 
 This protocol is defined in three synchronized locations: this specification, the Rust crate [`driver/protocol/`](../driver/protocol/), and the C header [`driver/linux/pm8011_proto.h`](../driver/linux/pm8011_proto.h). Any wire-format change must update all three together.
 
@@ -119,7 +121,7 @@ On the MIPS side, queue #9 elements are 8 bytes wide, read via two 32-bit reads 
 |---|---|---|---|
 | `0x00` | `signature` | `u8[8]` | `PM8011H\0` (stock firmware places `CISS` here) |
 | `0x08` | `proto_major` | `u16` | `1` |
-| `0x0a` | `proto_minor` | `u16` | `2` |
+| `0x0a` | `proto_minor` | `u16` | `3` |
 | `0x0c` | `fw_version` | `u32` | `major << 24 \| minor << 16 \| patch` |
 | `0x10` | `asic_rev` | `u32` | Chip revision from `0xbf800024` (`2` = rev C on P212) |
 | `0x14` | `reserved0` | `u32` | Reserved |
@@ -178,6 +180,7 @@ On the MIPS side, queue #9 elements are 8 bytes wide, read via two 32-bit reads 
 | 9 | `CAP_FLASH_OPS` | Supports `FLASH_INFO`, `FLASH_READ`, `FLASH_WRITE_SECTOR`, `FLASH_SWITCH_BANK` |
 | 10 | `CAP_EMERGENCY_BANK_SWITCH` | Supports `DB_EMERGENCY_SWITCH_BANK` (§3.6) |
 | 11 | `CAP_AEN` | Supports `ASYNC_EVENT`: asynchronous PHY event notifications (§7.15) |
+| 12 | `CAP_EXPANDER` | Supports wide ports, built-in SAS expander discovery, `TARGET_LIST`, and `TARGET_RESET` (§7.16–7.17) |
 
 Even when `CAP_DMA_64BIT` is set, firmware rejects DMA ranges overlapping the controller's own internal address windows: `0x100_00000000`, `0x140_00000000`, and `0x180_00000000` (16 GiB each), plus the 64 KiB MSI window at `0x1c0_00000000`, as well as any range wrapping past 2⁶⁴. To guarantee host IOVAs stay strictly below those internal AXI/MSI windows, the Linux kernel driver configures `DMA_BIT_MASK(40)` (`< 1 TiB`, reported as `fw_dma_mask_bits = 40`).
 
@@ -365,6 +368,8 @@ On non-zero status, buffer contents and `residual` are undefined — *except* fo
 | `0x0005` | `ASYNC_EVENT` | 4 | `CAP_AEN` |
 | `0x0010` | `PHY_INFO` | 3 | `CAP_SAS_STP` or `CAP_SAS_SSP` |
 | `0x0011` | `PHY_CONTROL` | 3 | `CAP_SAS_STP` or `CAP_SAS_SSP` |
+| `0x0012` | `TARGET_LIST` | 3 | `CAP_EXPANDER` |
+| `0x0013` | `TARGET_RESET` | 3 | `CAP_EXPANDER` |
 | `0x0020` | `STP_EXEC` | 3 | `CAP_SAS_STP` |
 | `0x0021` | `SSP_EXEC` | 3 | `CAP_SAS_SSP` |
 | `0x0022` | `SSP_TMF` | 3 | `CAP_SAS_SSP` |
@@ -440,7 +445,9 @@ Direction `FROM_DEVICE`, `data_len = 512`, direct buffer at `sgl_addr`. Returns 
 | `0x18` | `loss_of_sync_count` | `u32` | Loss of Dword Sync counter |
 | `0x1c` | `phy_reset_failed_count` | `u32` | PHY Reset Failed counter |
 | `0x20` | `sata_sig_fis` | `u8[20]` | Initial D2H signature FIS for SATA (zeros for SAS) |
-| `0x34` | `reserved` | `u8[12]` | Reserved |
+| `0x34` | `port_id` | `u8` | Hardware port ID (`0..7`) this PHY belongs to, or `0xff` (`NO_PORT`) if unassigned (protocol `1.3`; `0` on `1.0`–`1.2`) |
+| `0x35` | `port_phy_mask` | `u8` | Bitmask of all HBA PHYs sharing `port_id` (wide port, e.g., `0x0f` for an x4 SFF-8087 link; `0` on `1.0`–`1.2`) |
+| `0x36` | `reserved` | `u8[10]` | Reserved |
 
 When a drive is hot-swapped on a PHY, `itct_handle` changes so the host detects the replacement.
 
@@ -536,18 +543,18 @@ Because tags are scoped per queue, `SSP_TMF` with a `managed_tag` must be submit
 
 ### 7.9. `SMP_EXEC` (`0x0023`)
 
-SAS Management Protocol (expander) request. Direction `BIDIR`, both buffers direct (`sgl_addr` = request of length `data_len`, `aux_addr` = response). `SmpExecCmd` in `cmd`:
+SAS Management Protocol (expander) request. Direction `BIDIR`, both buffers direct (`sgl_addr` = request of length `data_len`, `aux_addr` = response). Both request and response payloads **exclude** the 4-byte hardware-generated/stripped SMP CRC (`data_len` in `4..1028`, `resp_len` in `4..1028`; requests up to 52 B use the inline TX slot format while requests from 53 to 1028 B use the indirect DDR format). For example, a SAS-1.1 3G `SMP DISCOVER` response is 56 B on the wire and 52 B after hardware CRC stripping. `SmpExecCmd` in `cmd`:
 
 | Offset | Field | Type | Description |
 |---|---|---|---|
-| `0x00` | `resp_len` | `u32` | Non-zero response buffer length |
+| `0x00` | `resp_len` | `u32` | Response buffer length (`4..1028`, excluding 4-byte hardware CRC) |
 | `0x04` | `reserved` | `u8[28]` | Reserved |
 
 Actual response length equals `resp_len - Cqe.residual`.
 
 ### 7.10. `LOAD_WCS` (`0x0004`)
 
-Supplies the PM8011 SAS WCS microcode extracted from the owner's stock flash dump ([Flashing and Recovery](flashing-and-recovery.md#34-pm8011-hba)) and activates the SAS/SATA stack. Direction `TO_DEVICE`, `data_len = 2048`, direct buffer at `sgl_addr`.
+Supplies the PM8011 SAS WCS microcode extracted from the owner's stock flash dump ([Getting Started](getting-started.md#3-extract-your-cards-wcs-microcode)) and activates the SAS/SATA stack. Direction `TO_DEVICE`, `data_len = 2048`, direct buffer at `sgl_addr`.
 
 Firmware validates the table, initializes the SAS block, starts all PHYs, updates `CfgTable.capabilities` (§3.1), and completes the command with the IEEE CRC-32 in `residual`. Drives appear asynchronously once links train.
 
@@ -643,9 +650,54 @@ The host keeps one `ASYNC_EVENT` command armed on queue `0`. Firmware completes 
 | `[23:16]` | `event_flags` | Bit 0 `EVENT_PHY_CHANGE` (`link_state` or `itct_handle` changed); bit 1 `EVENT_BROADCAST` (expander BROADCAST received) |
 | `[31:24]` | — | `0` |
 
-In `v0.2.0`, firmware samples `SSPA_BROADCAST` on active PHYs and sets `EVENT_BROADCAST` (bit 1) in `event_flags` alongside the corresponding bits in `phy_mask` whenever a BROADCAST primitive is observed (full SMP expander discovery/routing is still pending). An event only signals that a PHY changed or received a broadcast — by the time the host reads `PHY_INFO`, a link may already have bounced back (check `itct_handle` to detect drive replacement). PHYs reset or toggled by the host via `PHY_CONTROL` are also reported in `phy_mask`.
+In `v0.3.0`, firmware samples `SSPA_BROADCAST` on active PHYs, sets `EVENT_BROADCAST` (bit 1) in `event_flags` alongside the corresponding bits in `phy_mask`, and automatically triggers asynchronous expander re-discovery (`ExpanderDiscovery`, mark-and-sweep after debounce). An event only signals that a PHY or expander topology changed — by the time the host reads `PHY_INFO` / `TARGET_LIST`, a link may already have bounced back (check `itct_handle` to detect drive replacement). PHYs reset or toggled by the host via `PHY_CONTROL` are also reported in `phy_mask`.
 
 An armed `ASYNC_EVENT` occupies one of the `N - 1` in-flight slots of queue `0` (§8). Firmware without `CAP_AEN` returns `INVALID_OPCODE`.
+
+### 7.16. `TARGET_LIST` (`0x0012`)
+
+Returns all active targets known to firmware — both direct-attach devices and devices discovered behind SAS expanders (up to `MAX_TARGETS = 248`, ITCT handles `8..255`). Requires `CAP_EXPANDER`. Direction `FROM_DEVICE`, `data_len >= 16` (`16 + 32 * max_entries`, e.g., `7952` B for all 248 targets), direct buffer at `sgl_addr`.
+
+Buffer starts with `TargetListHeader` (16 bytes):
+
+| Offset | Field | Type | Description |
+|---|---|---|---|
+| `0x00` | `count` | `u16` | Number of `TargetEntry` records written into the buffer |
+| `0x02` | `total_targets` | `u16` | Total targets currently known to firmware (may exceed `count` if buffer was smaller) |
+| `0x04` | `generation` | `u32` | Monotonically increasing topology generation counter |
+| `0x08` | `flags` | `u32` | Bit 0 `TARGET_LIST_DISCOVERY_IN_PROGRESS`: SMP discovery is active; host should re-poll |
+| `0x0c` | `reserved` | `u32` | Reserved |
+
+Immediately followed by `count` records of `TargetEntry` (32 bytes each):
+
+| Offset | Field | Type | Description |
+|---|---|---|---|
+| `0x00` | `itct_handle` | `u16` | Active ITCT handle (`8..255`), passed in `Sqe.target_id` for I/O and `TARGET_RESET` |
+| `0x02` | `protocol` | `u8` | `1` = SATA/STP, `2` = SAS/SSP, `3` = SAS expander |
+| `0x03` | `link_rate` | `u8` | Negotiated link rate (`8` = 1.5, `9` = 3, `0x0a` = 6 Gbit/s) |
+| `0x04` | `port_id` | `u8` | Root HBA hardware port ID (`0..7`) |
+| `0x05` | `parent_phy_mask` | `u8` | Bitmask of HBA PHYs forming the root wide port |
+| `0x06` | `expander_phy_id` | `u8` | PHY index on parent expander (`0..254`), or HBA PHY index (`0..7`) for direct-attach |
+| `0x07` | `flags` | `u8` | Bit 0 `BEHIND_EXPANDER`, bit 1 `NCQ_CAPABLE`, bit 2 `DIRECT_ATTACH` |
+| `0x08` | `sas_addr` | `u64` | 64-bit SAS address of the target (non-zero for SAS, expander, and STP behind an expander; `0` for direct SATA) |
+| `0x10` | `parent_sas_addr` | `u64` | 64-bit SAS address of parent expander (`0` for direct-attach) |
+| `0x18` | `parent_handle` | `u16` | ITCT handle of parent expander, or `0xffff` for direct-attach |
+| `0x1a` | `reserved` | `u8[6]` | Reserved |
+
+`Cqe.detail` packs `TargetListDetail`: bits `[15:0]` = `count`, bits `[31:16]` = `total_targets`. `Cqe.residual` equals `data_len - (16 + 32 * count)`.
+
+### 7.17. `TARGET_RESET` (`0x0013`)
+
+Resets a single target addressed by `Sqe.target_id = itct_handle` (`8..255`) without disrupting sibling drives sharing an expander uplink wide port. Requires `CAP_EXPANDER`. Direction `NONE`, `data_len = 0`. `TargetResetCmd` in `cmd`:
+
+| Offset | Field | Type | Description |
+|---|---|---|---|
+| `0x00` | `action` | `u8` | `1` = `TARGET_LINK_RESET`, `2` = `TARGET_HARD_RESET` |
+| `0x01` | `reserved` | `u8[31]` | Reserved |
+
+- For direct-attach targets, firmware performs the corresponding `PHY_CONTROL` link or hard reset on the target's PHY.
+- For expander-attached targets, firmware aborts in-flight commands for that handle (completing them with `ABORTED` before `TARGET_RESET` completes) and sends `SMP PHY CONTROL` (`LINK RESET` or `HARD RESET`) to the parent expander for `expander_phy_id`.
+- **Handle invalidation:** Once `SMP PHY CONTROL` is accepted and `TARGET_RESET` completes with `OK`, firmware removes the reset disk's old `itct_handle` from `TARGET_LIST` (any concurrent commands sent to it complete with `LINK_DOWN`) and schedules expander re-discovery after the broadcast debounce window. The host must wait for the disk to reappear in `TARGET_LIST` with a fresh `itct_handle`. (A cascaded expander keeps its handle while targets behind it remain referenced.)
 
 ## 8. Ring Mechanics
 
@@ -720,22 +772,23 @@ If a controller command exceeds `cmd_timeout_ms` (or the host watchdog) without 
 
 ## 11. Hardware Verification Matrix
 
-**Verified on live P212 hardware** (release `0.2.0`, protocol `1.2`, with `pm8011_hba.ko` DKMS `0.2.0` on Linux 6.12 across both **Bank 1 and Bank 2**): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), `DMA_BIT_MASK(40)` (`fw_dma_mask_bits = 40`, `< 1 TiB` avoiding PM8011 internal AXI/MSI windows at `0x100_0000_0000..0x1c0_0001_0000`), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS` and autonomous Flash WCS (`PM8011WC` @ `0x300000` / `0x700000`, CRC-32 `0x9abc28a7`), active-bank `ExpROM` window switching (`AXI 0x1840340000` on Bank 1 and `AXI 0x1840740000` on Bank 2) with exact readback of the `45,056 B` combined Legacy+UEFI x64 Option ROM, `PHY_INFO`, `PHY_CONTROL` across all 8 PHYs, `OP_ASYNC_EVENT` (`CAP_AEN`) with verified automatic re-arm across `controller_reset` (`aen_events: 0 -> 2` before reset, `2 -> 4` after reset), runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`. Firmware hardening in `v0.2.0` also adds `EVENT_BROADCAST` delivery and `SasTransport::reset()` preservation of clean idle attached PHYs across `DB_SOFT_RESET` (verified in host unit tests; live drive handoff pending).
+**Verified on live P212 hardware** (release `0.3.0`, protocol `1.3`, with `pm8011_hba.ko` DKMS `0.3.0` on Linux 6.12 across **Bank 1 and Bank 2** and on an **HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane**): `DB_CFG_COMMIT` queue bringup (4 queues, depth 256), `DMA_BIT_MASK(40)` (`fw_dma_mask_bits = 40`, `< 1 TiB` avoiding PM8011 internal AXI/MSI windows at `0x100_0000_0000..0x1c0_0001_0000`), BDMA and `ECHO_DMA` up to 1 MiB, 4 MSI-X vectors (`PCI_IRQ_AFFINITY`, `missed_irqs = 0`), `LOAD_WCS` and autonomous Flash WCS (`PM8011WC` @ `0x300000` / `0x700000`, CRC-32 `0x9abc28a7`), active-bank `ExpROM` window switching (`AXI 0x1840340000` on Bank 1 and `AXI 0x1840740000` on Bank 2) with the `48,128 B` combined Legacy+UEFI x64 Option ROM, `PHY_INFO` (including wide-port `port_id`/`port_phy_mask`), `PHY_CONTROL` across all 8 PHYs, `OP_ASYNC_EVENT` (`CAP_AEN`, including automatic re-arm across `controller_reset`), wide-port `x4` SAS expander discovery (`CAP_EXPANDER`, `SMP_EXEC`, `OP_TARGET_LIST` — all 5 attached drives: 2 SATA + 3 SAS discovered and sized cleanly with virtual SES enclosure filtered out, `IOST` accessed via cached `kseg0`), runtime GSM log ring, dual-bank `FLASH_*` reads/writes/verification (Macronix CFI), `FLASH_SWITCH_BANK`, and `DB_EMERGENCY_SWITCH_BANK` with recovery via `controller_reset`.
 
 | Item | Status / Risk | How to Verify |
 |---|---|---|
-| MSI-X window `0x1c0_00000000` | Verified on P212 (`0.2.0`, 4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
-| `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 (`0.2.0`, `ECHO_DMA` up to 1 MiB) | Long `ECHO_DMA` soak; no bad-tag warnings |
-| Autonomous Flash WCS (`PM8011WC`) & Bank 1 / Bank 2 `ExpROM` (`45,056 B` Option ROM) | Verified on P212 (`0.2.0`, Bank 1 & Bank 2) | `fw_log` Flash WCS CRC-32 + `/sys/bus/pci/devices/.../rom` readback + `inspect-rom` |
-| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, re-arm across `controller_reset`) | Verified on P212 (`0.2.0`, 8 PHYs, `aen_events` before & after `controller_reset`); `EVENT_BROADCAST` unit-tested | Live drive hot-plug to confirm end-to-end SCSI rescan |
-| `SasTransport::reset()` preserving clean idle attached PHYs across `DB_SOFT_RESET` | Implemented & unit-tested (`0.2.0`); live drive handoff pending | Boot Option ROM → OS handoff with attached drive |
-| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (`0.2.0`, both banks + emergency switch + `controller_reset`) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
+| MSI-X window `0x1c0_00000000` | Verified on P212 (4 vectors, `PCI_IRQ_AFFINITY`) | `/proc/interrupts` increments; `missed_irqs = 0`; no `"completed without an interrupt"` in `dmesg` |
+| `Cqe` single-transaction ordering & 32-bit `CfgTable` writes | Verified on P212 (`ECHO_DMA` up to 1 MiB) | Long `ECHO_DMA` soak; no bad-tag warnings |
+| Autonomous Flash WCS (`PM8011WC`) & Bank 1 / Bank 2 `ExpROM` (`48,128 B` Option ROM) | Verified on P212 (Bank 1 & Bank 2) | `fw_log` Flash WCS CRC-32 + `/sys/bus/pci/devices/.../rom` readback + `inspect-rom` |
+| `LOAD_WCS`, `PHY_INFO`, `PHY_CONTROL`, `OP_ASYNC_EVENT` (`CAP_AEN`, re-arm across `controller_reset`) | Verified on P212 (8 PHYs, `aen_events` before & after `controller_reset`) | Live drive hot-plug to confirm end-to-end SCSI rescan |
+| Wide port & SAS expander discovery (`CAP_EXPANDER`, `SMP_EXEC`, `TARGET_LIST`, `IOST` via `kseg0`) | Discovery verified live on DL180 G6 12-LFF 3G expander (`x4` wide port, 2 SATA + 3 SAS drives identified & sized) | Multi-expander/cascaded soak, `TARGET_RESET` under load, and long `fio --verify` runs |
+| `SasTransport::reset()` preserving clean idle attached PHYs across `DB_SOFT_RESET` | Implemented & unit-tested; live OS boot handoff pending | Boot Option ROM → OS handoff with attached drive |
+| `FLASH_*` (Macronix CFI) & `DB_EMERGENCY_SWITCH_BANK` | Verified on P212 (both banks + emergency switch + `controller_reset`) | `flash-info`, 56-sector write + `flash-read` compare, `emergency-switch-bank` |
 | >4 GiB DMA addresses within 40-bit mask (`CAP_DMA_64BIT`, `DMA_BIT_MASK(40)` `< 1 TiB`) | Partial (`CAP_DMA_64BIT` & `fw_dma_mask_bits = 40` active on P212, but Intel VT-d `DMA-FQ` allocated IOVA `< 4 GiB`) | `ECHO_DMA` with `iommu.forcedac=1` confirming `hi32 != 0` and `< 1 TiB` |
 | INTx and `OUTBOUND_INTR_MASK` | Pending hardware test | Boot with `pci=nomsi` or `msi_bus=0` |
-| Boards other than P212 (P410i, P410, etc.) | Pending hardware test | Check `board` and `state` in sysfs, run `ECHO_DMA` |
+| Boards other than P212 (P410i, P410, P812, etc.) | Pending hardware test | Check `board` and `state` in sysfs, run `ECHO_DMA` & `target-list` |
 | GSM queue #9 max depth | Pending hardware test | Saturate all queues concurrently |
-| Live SATA and SAS drives (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `SMP_EXEC`) | Pending live drive test (direct-attach 8-PHY only; SAS expanders not supported yet) | `phy-info`, `lsblk`, `fio --verify` |
-| Abort-before-complete ordering for `PHY_CONTROL` / `SSP_TMF` | Pending live drive test | Hot-unplug drive under I/O; zero unknown-tag logs |
+| Full sustained disk I/O soak (`STP_EXEC`, `SSP_EXEC`, `SSP_TMF`, `TARGET_RESET`) | Discovery/identify/capacity verified on DL180 G6 12-LFF (2 SATA + 3 SAS); full `fio --verify` soak ongoing | `target-list`, `lsblk`, `tools/scripts/verify-disk.sh`, `fio --verify` |
+| Abort-before-complete ordering for `PHY_CONTROL` / `TARGET_RESET` / `SSP_TMF` | Pending live stress test | Hot-unplug drive under I/O; zero unknown-tag logs |
 | Firmware NCQ `READ LOG EXT 10h` recovery | Pending live SATA drive test | Media error under queued NCQ reads |
 | `CK_COND` D2H FIS on success (`IOST` bit 21) | Pending live SATA drive test | `smartctl -H /dev/sdX` |
 | Log ring before `CfgTable` publication (`BOOTING`) | Pending | `pm8011-vfio bar0 … read-log` during `BOOTING` |

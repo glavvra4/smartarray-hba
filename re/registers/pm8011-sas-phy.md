@@ -1,6 +1,6 @@
 # PM8011 (SRC 8x6G) SAS/SATA Subsystem — Analysis of HPE P212 Firmware 6.64
 
-Originally compiled from static analysis of the uncompressed IOP image and unpacked AAP2 and IOP images from HPE Smart Array P212 stock firmware 6.64; loading the 512-word WCS microcode table (`wcs_rev2.bin`), bringing up all 8 PHYs, `PHY_CONTROL`, and IMQ/AEN event delivery without `aap2.mem` executable code have since been confirmed on live P212 hardware running `pm8011-hba` `[verified]`. Live command exchange with physical SAS/SATA drives remains pending hardware verification.
+Originally compiled from static analysis of the uncompressed IOP image and unpacked AAP2 and IOP images from HPE Smart Array P212 stock firmware 6.64; loading the 512-word WCS microcode table (`wcs_rev2.bin`), bringing up all 8 PHYs, `PHY_CONTROL`, IMQ/AEN event delivery, `x4` wide-port SAS expander discovery (`SMP_EXEC`, 52 B `SMP DISCOVER`), and drive identification/capacity reads (2 SATA + 3 SAS drives on an HP ProLiant DL180 G6 12-LFF 3G SAS expander backplane with `IOST` via cached `kseg0`) without `aap2.mem` executable code have since been confirmed on live P212 hardware running `pm8011-hba` `[verified]`. Sustained high-load disk I/O soak testing remains ongoing.
 
 - **Firmware image:** `firmware.bin`, 4 MiB, SHA-256 `f614538a06ee0157345c1c59b67d0902b507a1df02bd0d68c4ac8480d344c286`.
 - **AAP2 (FFR):** `aap2.mem`, 441,683 B, SHA-256 `2f12c0bfb38351bfdaba7ddb36f21126898a5a66f89772a3833a4e4784907791`, ELF32 MIPS32r2 LE, entry `0x9c841a58`.
@@ -317,7 +317,7 @@ DFE sampler: `+0x54` and `+0x58[10:0]` sample count, `+0x58[31]` start, `+0x5c/+
 | `+0x1034..0x1048` | Six error counters (§5.4) | `0x9c851adc`, `b1c`, `b5c`, `b9c`, `bdc`, `c1c` |
 | `+0x1050` | Pattern generator/checker control `[inferred]` | `0x9c8518ec..f3c`; `db80`, `e950` |
 | `+0x1054`, `0x1058`, `0x1060..0x106c` | Pattern parameters & data `[inferred]` | `0x9c851d30`, `d3c`, `efc`, `e4c..58` |
-| `+0x1070` | `\|= 1` after sequencer start | `0x80345ba8` |
+| `+0x1070` | `\|= 1` before `0x80341bd0` (`0x803424fc → 0x80345b70`) | `0x80345ba8`, `0x80345c44` |
 | `+0x1074`, `0x1078` | Read on DFE completion | `0x9c85f590`, `f598` |
 | `+0x107c` | `[17:0] = 0xa4cc`; overridable via param `0x1305` | `0x80352eb0`, `0x9c85d058..68`, `da94..a4` |
 | `+0x2000` | Bit 27 = latch state into `+0x2008`; bit 26 = op `0x10`; bit 31 = reset pulse | `0x9c8412b0`, `0x9c85c8a8`, `0x80346060`, `47fc`; `0x9c86d768..da9c` |
@@ -342,7 +342,7 @@ DFE sampler: `+0x54` and `+0x58[10:0]` sample count, `+0x58[31]` start, `+0x5c/+
 | `+0x304c` | `\|= 0x101b` | `0x803421e4..ec` |
 | `+0x3050`, `0x3054`, `0x3058`, `0x30b4`, `0x30b8`, `0x30bc`, `0x30d4` | Buffering and timers (values in §5.7) | `0x80342318`, `2320`, `2358`, `2364`, `2334`, `2354`, `2308` |
 | `+0x3060` | IDENTIFY frame address `>> 3` | `0x80342210` |
-| `+0x3064` | SATA device ITCT & generation on PHY | `0x80342d9c`, `615c`, `0x9c860cb0` |
+| `+0x3064` | ITCT and generation of device on PHY (direct SATA and SAS; `0` for expanders) | `0x80342d6c..9c`, `0x8034615c`, `0x9c860cb0` |
 | `+0x30c4` | `[3:0]` = in-flight BDMA count; bit 9 = pause | `0x9c8414d0`, `1684`, `0x803449b8` |
 | `+0x30c8`, `0x30cc`, `0x30d0` | Sequencer RAM index & data | `0x80347730..4c`, `b32c`, `b390` |
 | `+0x30d8`, `+0x30e0` | Active connection ITCT tags | `0x80348cc8`, `bbdc`; `bbec` |
@@ -413,18 +413,20 @@ Offsets are hexadecimal. Physical meaning of each analog field (swing/pre-emphas
 
 ### 5.7. SAS Block Initialization Sequence
 
-Function `0x80341bd0` (called from `0x80342418`). Immediately prior, `0x803425cc..e0` applies `initstring` key-6 records (§5.12). Steps `[static]`:
+Function `0x80341bd0` (called from `0x803425e8` inside `0x80342418`). Strictly prior to `0x80341bd0`, stock `aap2.mem` executes in exact order: `0x803424f4 → 0x80352e24` (`boot_cfg[0x1300..0x1309]` when flag `0x1300 == 1`), `0x803424fc → 0x80345b70` (`P+0x2030 ← 0x10000`, `P+0x1070 |= 1`), `0x803425cc → 0x80321094(0, 0x106)` (flash `initstring` key 6 from `boot_cfg+0x1608`, overriding `0x80352e24`!), and `0x803425dc → 0x80321094(1, 0x6)` (SEEPROM `initstring` key 6 from `0xbc4ff808` when `(*(0xbc4fffac) & 3) == 0`, §5.12). Steps `[static]`:
 
-1. Load default config `0x80358b24` (`0x80341840`): 256 ITCT, 1,024 IOST, 8 PHYs, disabled mask `0`. Apply overrides `0xb00..0xb20` (`0x80343928`); read board SAS address via `0x8032101c`.
-2. `0xbf820000 ← 0x10000000`. Zero ITCT and IOST tables.
-3. For each PHY: `P+0x1000 |= 0x7280` (alt: `|= 0x7200`, `&= ~0x80`), `P+0x1004 |= 0x01000008`, `P+0x209c |= 0x1fe00000`. For disabled PHYs: `0xbf82012c + phy*0x100 |= 0x40`.
-4. HSST Global: `0xbf821040 ← 0x000d5140`, `0xbf821008 ← ITCT >> 3`, `0xbf821004 ← 0x000c8000`, `0xbf821010..102c ← 0`.
-5. Seed GSM rings (§3.2).
-6. `0xbf820008 ← 0x00200020`, `0xbf8200b8 ← 0x10000`, `0xbf820010[23:16] ← 0x32`.
-7. For each PHY: `P+0x304c |= 0x101b`, `+0x3010 ← 0xffffffff`, `+0x3014 ← 9`, `+0x3060 ← IDENTIFY >> 3`, `+0x3008/+0x300c ←` SAS addr lo/hi, `+0x3004 ← 0x70000`, `+0x30d4 ← (n << 24) | (m << 8)` and `+0x3050 ← m` (per-PHY descriptor counts), `+0x3054 ← 4`, `+0x302c ← 1`, `+0x3034 ← 0xffffff`, `+0x30b8 ← 5`, `+0x209c |= 0x50000`, `+0x20a0 ← config`, `+0x30bc |= 0x83040080`, `+0x3058 ← 0`, `+0x3064 ← 0`, `+0x30b4 ← 0x19`.
-8. `0xbf820000 ← 0`.
-9. For each PHY: `P+0x3000 ← 0`; load WCS; `P+0x3000 ← 0`; `P+0x3020 ← 0x80000000` and poll bit 31 clear; `P+0x3028 ← 0x80000001` (start sequencer).
-10. `P+0x2030 ← 0x10000`, `P+0x1070 |= 1` (`0x80345b70`). Register IRQs: `0x38 + phy` (`0x9c85b954`, `P+0x1024`), `0x30 + phy` (`0x9c85bac0`, `P+0x2020/2030`), `0x11` (GPIO, `0x9c85b9a4`), timers, and IMQ.
+1. Load default config `0x80358b24` (`0x80341840`): 256 ITCT, 1,024 IOST, 8 PHYs, disabled mask `0`, `ITCT[1][15:0] = 0x000a`, `P+0x30b8 = 5`. Apply big-endian overrides `boot_cfg[0xb00..0xb20]` (`0x80343928`: on P212 `0x0b1c = 0x0014`, `0x0b1e = 0x0005`); read board SAS address via `0x8032101c`.
+2. When `boot_cfg[0x1300] == 1` (`0x80352e24`): `P+0x1004 ← boot_cfg[0x1301]` (on P212 `0xd732_2400`), `P+0x107c ← boot_cfg[0x1305]` (on P212 `0x0500_4800`).
+3. `0x80345b70`: `P+0x2030 ← 0x10000`, `P+0x1070 |= 1`.
+4. `0x80321094(0, 0x106)` (flash `boot_cfg+0x1608`; on P212 overwrites `P+0x1004 = 0x5732_2408` and `P+0x107c = 0x0520_2933`), then `0x80321094(1, 0x6)` (SEEPROM `0xbc4ff808` when `(*(0xbc4fffac) & 3) == 0`, `0x8032114c: ori $5, $zero, 8`).
+5. `0xbf820000 ← 0x10000000`. Zero ITCT and IOST tables (the free IOST list starts at index `1`, `0x80342530`).
+6. For each PHY (`0x80341cf8..0x80341d44`): `P+0x1000 |= 0x7280` (`PHY_HOLD | PHY_RESET | rates`; `start_phy` releases `PHY_HOLD`), `P+0x1004 |= 0x01000008` (on P212 final value is `0x5732_2408`, bit 31 = `0`), `P+0x209c |= 0x1fe00000`. For disabled PHYs: `0xbf82012c + phy*0x100 |= 0x40`.
+7. HSST Global: `0xbf821040 ← 0x000d5140`, `0xbf821008 ← ITCT >> 3`, `0xbf821004 ← 0x000c8000`, `0xbf821010..102c ← 0`.
+8. Seed GSM rings (§3.2).
+9. `0xbf820008 ← 0x00200020`, `0xbf8200b8 ← 0x10000`, `0xbf820010[23:16] ← 0x32`.
+10. For each PHY: `P+0x304c |= 0x101b`, `+0x3010 ← 0xffffffff`, `+0x3014 ← 9`, `+0x3060 ← IDENTIFY >> 3`, `+0x3008/+0x300c ←` SAS addr lo/hi, `+0x3004 ← 0x70000`, `+0x30d4 ← (hi << 24) | (lo << 8)` and `+0x3050 ← min(lo, 8)` from ring `0x7f` depth (`s4 = depth_7f - 80`, `hi = min(s4/(2*N) - 1, 5)`, `lo = (s4 - (hi+1)*N)/N - 1`, `0x803421a4`, `0x803422c4..0x80342318`; for 256/8: `0x0500_0f00` and `8`), `+0x3054 ← 4`, `+0x302c ← 1`, `+0x3034 ← 0xffffff`, `+0x30b8 ← boot_cfg[0x0b1e]` (`5`), `+0x209c |= 0x50000`, `+0x20a0 ← 0x00200000`, `+0x30bc |= 0x83040080`, `+0x3058 ← 0`, `+0x3064 ← 0`, `+0x30b4 ← 0x19`.
+11. `0xbf820000 ← 0`.
+12. For each PHY: `P+0x3000 ← 0`; load WCS; `P+0x3000 ← 0`; `P+0x3020 ← 0x80000000` and poll bit 31 clear; `P+0x3028 ← 0x80000001` (start sequencer). Register IRQs: `0x38 + phy` (`0x9c85b954`, `P+0x1024`), `0x30 + phy` (`0x9c85bac0`, `P+0x2020/2030`), `0x11` (GPIO, `0x9c85b9a4`), timers, and IMQ.
 
 **IDENTIFY frame (`0x20` B):** word `0x000e0010` (end device, SSP/STP/SMP initiator), ASCII `"PMCS8010"`, big-endian SAS address at `+0x0c`, PHY index at `+0x14` `[static]`.
 
@@ -683,7 +685,9 @@ Device tag: `[15:0]` ITCT index, `[22:19]` port, bit 23 SATA. Generation increme
 
 ### 7.3. IOST — Command Context (`0x40` B, 1,024 Entries)
 
-Address `0x9fe40000 + idx * 0x40`; alloc `0x9c846884`, free `0x9c8468ec` `[static]`. Only the first `0x20` bytes are cache-flushed, defining the hardware portion `[inferred]`:
+Address: `0x9fe40000 + idx * 0x40` on core 4 (AAP2) and `0x9c640000 + idx * 0x40` on core 2 (AAP1) — High-GSM Bank 2 (`AXI 0x00600000..0x0067ffff`, 512 KiB). Alloc `0x9c846884`, free `0x9c8468ec`, per-device list `0x9c846970`/`0x9c8469c0` `[static]`.
+
+**Cached `kseg0` only + explicit D-cache operations `[verified]`:** across all six stock images (`ILA`, `aap1.mem`, `aap1_zmr.mem`, `aap2.mem`, `aap2_zmr.mem`, `firmware.stp`), High-GSM Bank 2 is accessed **exclusively** via `kseg0` (`0x9c6x`/`0x9fex`, 680+ accesses) and **never** via uncached `kseg1` (`0xbc6x`/`0xbfe0..7`, 0 accesses). On live P212 hardware (HP ProLiant DL180 G6 12-LFF), writing `IOST[21]` through `kseg1` (`0xbc640540`) did not persist (readback returned garbage `0 0 200140 10c`, whereas `ITCT[11]` in Low-GSM `0xbc470420` read back bit-for-bit accurately), causing HSST to immediately return to `IDLE` and report `IMQ op0 w2=0x8000` across all attached targets (SAS, SES, and SATA). Stock `aap2.mem` writes back the cache line with `cache 0x15` after writing (`0x9c84187c..9c841964`, `0x9c860514`, `0x9c86076c`) and invalidates it with `cache 0x11` before reading `IOST[3]` (`0x80347b6c`, `0x80347fd8`, `0x80348378`, `0x80349490`). Only the first `0x20` bytes are cache-flushed (words `+0x20..+0x2c` are also zeroed on creation, `0x9c841918..24`), defining the hardware portion `[inferred]`:
 
 | Offset | Hardware Portion |
 |---|---|
@@ -715,7 +719,7 @@ Word `+0x00` flag bits `[static]`:
 | `+0x38` | Retry counter (`< 3`) |
 | `+0x3a`, `+0x3c`, `+0x3e` | LUN, next, prev |
 
-Hardware caches IOST entries; invalidate before reuse with `0xbf821048 ← 0x10000 | idx` (`0x9c85bf3c`) `[static]`.
+Hardware caches IOST entries. On free/abort (`aap2.mem` `0x9c85bf3c..0x9c85bf78`), invalidate strictly **after** reading any needed fields and zeroing word 0: `IOST[0] ← 0`, `cache 0x15`, wait until `(0xbf821048 & 0x10000) == 0`, write `0xbf821048 ← 0x10000 | idx`, wait until bit 16 clears `[static]`. Stock firmware never touches `0xbf821048` before writing a new command or before reading `IOST[3]`.
 
 ### 7.4. SSP Frames
 
@@ -726,14 +730,14 @@ Hardware caches IOST entries; invalidate before reuse with `0xbf821048 ← 0x100
 | `+0x00` | `0xb0020106` |
 | `+0x04`, `+0x06` | `u16` ITCT and IOST (each with generation in `[15:14]`) |
 | `+0x08` | `0xffff001c` (28-byte IU length; `0xffff` = Target Port Transfer Tag `[inferred]`) |
-| `+0x0c` | Command tag |
+| `+0x0c` | `u32` ITCT with generation (`0x9c8417f0`) |
 | `+0x10` | 8-byte LUN (`req+0x10`) |
 | `+0x18` | Task attribute `[10:8]`, priority `[14:11]` (`req+0x2c`, `req+0x2d`) |
 | `+0x1c` | 16-byte CDB (`req+0x1c`) |
 
 Direction and transfer length come from IOST (`+0x00` bit 29, `+0x08`), not the frame slot. Max CDB length is 16 bytes.
 
-**TASK (`0x9c85fedc`) `[static]`:** `+0x00 = 0xb0020116`, LUN at `+0x10`, TMF function at `+0x18[23:16]`, managed task tag at `+0x1c..+0x1d` in **16-bit big-endian** (`0x9c860120..30`, e.g., tag `0x8011` stored as bytes `80 11`, unlike `+0x0c` which is LE for the sequencer; leave `+0x1e/+0x1f` zero `[inferred]`). On command error, AAP2 issues `ABORT TASK` (`0x9c85c094`).
+**TASK (`0x9c85fedc`) `[static]`:** `+0x00 = 0xb0020116`, `+0x0c` = `u32` ITCT with generation (`0x9c8600b4`), LUN at `+0x10`, TMF function at `+0x18[23:16]`, managed task tag at `+0x1c..+0x1d` in **16-bit big-endian** (`0x9c860120..30`, e.g., tag `0x8011` stored as bytes `80 11`, unlike the device ITCT tag in `+0x0c` which is LE for the sequencer; leave `+0x1e/+0x1f` zero `[inferred]`). On command error, AAP2 issues `ABORT TASK` (`0x9c85c094`).
 
 **Response IU (`0x803485a4`):** buffer `+0x0a[1:0]` DATAPRES, `+0x0b` SCSI status, `+0x10` sense length, `+0x14` response length, payload at `+0x18` (up to `0x20` B sense propagated upward) `[static]`.
 
@@ -746,7 +750,7 @@ Submission at `0x9c8603f4` `[static]`:
 | `+0x00` | `0xb0020200` OR protocol bits |
 | `+0x04`, `+0x06` | ITCT and IOST with generation |
 | `+0x08` | Length `0x14`; for NCQ, OR `tag << 16` |
-| `+0x0c` | Tag |
+| `+0x0c` | `u32` ITCT with generation (`0x9c860504`) |
 | `+0x10` | 20-byte FIS from `req+0x10` |
 
 Protocol codes (`req+0x2c`):
@@ -783,7 +787,7 @@ Protocol codes (`req+0x2c`):
 
 ### 7.6. SMP Frames
 
-`0x9c86070c`: inline request uses `0xb0000000 | type`; indirect uses `0x90000000 | …` with source flag `0x40000000` (GSM) or `0x48000000` (PCIe) `[static]`. Replies decoded by `0x80348334`.
+`0x9c86070c`: inline request uses `0xb0000000 | type` (first 4 bytes in the slot header, up to 52 B total payload excluding the 4-byte hardware CRC); indirect uses `0x90000000 | …` (up to 1028 B via DDR) with source flag `0x40000000` (GSM) or `0x48000000` (PCIe) `[static]`. Replies decoded by `0x80348334`: hardware strips the 4-byte trailing CRC and places the first 4 bytes at `hdr+0x2c`, so a SAS-1.1 3G `SMP DISCOVER` response (56 B on wire) is delivered as 52 B `[verified]`.
 
 ### 7.7. IMQ Events and Completions
 

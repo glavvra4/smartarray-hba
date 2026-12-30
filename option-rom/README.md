@@ -1,45 +1,33 @@
-# PCI Option ROM for PM8011-HBA (Legacy BIOS + UEFI x86_64)
+# PCI Option ROM (Legacy BIOS + UEFI x86_64)
 
-Combined PCI Expansion ROM (standard PCI Firmware Specification 3.0 two-image chain) enabling direct OS boot from SAS and SATA drives attached to **HPE Smart Array** controllers built on the **PMC-Sierra PM8011** (`103c:323a`) running `pm8011-hba`.
+Combined PCI 3.0 two-image Expansion ROM (**`48,128 B`** total) allowing ProLiant and standard x86_64 systems to boot directly from SAS and SATA drives attached to a `pm8011-hba` controller.
 
-## Components
-
-| Directory | Role | Toolchain | Size |
+| Directory | Environment | Capabilities | Size |
 | --- | --- | --- | --- |
-| [`legacy/`](legacy/) | 16-bit Legacy x86 BIOS Option ROM (`CodeType = 0x00`, `$PnP` `BCV`, `INT 13h` CHS + EDD LBA64) | `gcc -m16`, GAS, `python3` | ~11.8 KiB (`<= 16 KiB` budget) |
-| [`uefi/`](uefi/) | UEFI x86_64 Boot Service Driver (`CodeType = 0x03`, `Machine = 0x8664`, `Subsystem = 11`) | Rust `no_std` (`x86_64-unknown-uefi`, zero crates.io deps) | ~27.6 KiB (wrapped ~28.7 KiB) |
+| [`legacy/`](legacy/) | 16-bit Legacy BIOS (`gcc -m16`, GAS) | `$PnP`/`BCV`, BBS 1.01 DDIM, `INT 13h` CHS + EDD LBA64, up to **24 drives** (direct + expander) | `16,384 B` |
+| [`uefi/`](uefi/) | UEFI x86_64 (zero-dep Rust `no_std`) | `DriverBinding`, `BlockIo`, `ComponentName2`, up to **64 drives** (direct + expander) | `31,744 B` |
 
-The combined ROM is **~40.4 KiB**, fitting comfortably inside the 255.75 KiB Option ROM flash window (`0x340000..0x37ff00`).
+## How It Works
 
-## Architecture Highlights
+- **Stock-card & dual-bank safe:** Both drivers inspect `BAR0+0xB0` and `CfgTable.signature` read-only and skip stock HPE RAID cards untouched. `pm8011-hba` shifts the PCIe Expansion ROM window to match whichever flash bank booted (`0x340000` on Bank 1, `0x740000` on Bank 2), and loads your embedded WCS microcode (`--with-wcs`) from flash before POST runs the Option ROM.
+- **Direct + SAS expander drives:** Both drivers enumerate targets via `OP_TARGET_LIST` (filtering out virtual SES enclosures) and spin up enterprise SAS drives in parallel (`START STOP UNIT` with `IMMED=1`).
+- **Legacy BIOS `[BOOT]` sorting & EBDA safety:** During POST, the Legacy ROM reads LBA 0 of each drive to find bootable MBRs (ignoring blank disks and GPT protective MBRs), sorts them first onto `DL=0x80` tagged `[BOOT]`, and uses `BAR4` I/O ports for a fast real-mode `INT 13h` hot path. To protect its DMA rings without clobbering the OS bootloader, it relocates the EBDA downward by 12 KiB (restoring it if no drives are attached or shadow RAM is read-only), updates the ROM 8-bit checksum, writes status to `BDA 40:74`, checks A20, and guards against double-hooking `INT 13h`.
+- **Clean UEFI & OS handoff:** The UEFI driver preserves handles across repeated `Start()` calls, selects `FLUSH CACHE EXT` from ATA `IDENTIFY`, soft-resets on failed commit or `Stop()`, and performs a clean soft-reset in `ExitBootServices` so `pm8011_hba.ko` takes over cleanly.
+- **PCI Class `01:07:00` (SAS HBA):** Passing `--pci-class sas` patches `boot_cfg` and Option ROM `PCIR`/`$PnP` headers together so BIOS/UEFI menus list the card as a SAS HBA rather than a RAID controller. *Note:* older 2009 AMIBIOS8 server BIOSes (such as on ProLiant DL180 G6) may still display a cosmetic `(IDE)` label next to class `01:07:00` because their built-in class table predates SAS — this is harmless and does not affect drive detection or booting.
 
-- **Stock-card safety:** Both drivers probe `BAR0+0xB0` (`SCRATCHPAD`) and `CfgTable.signature` (`"PM8011H\0"`) strictly read-only. Controllers running stock HPE firmware (`0xffff0000`) are skipped immediately without any MMIO writes or memory reservations.
-- **Pre-OS WCS microcode bring-up:** Building a 4 MiB flash image locally with `pm8011-fwtool build-hba-image --with-wcs` copies the owner's `wcs_rev1`/`wcs_rev2` tables from their stock dump into the bank's unused `0x300000` sector (`PM8011WC`, IEEE CRC-32 verified). `pm8011-hba` loads the table matching the ASIC revision and starts all 8 PHYs before BIOS/UEFI Option ROM execution.
-- **Active-bank Expansion ROM window:** `pm8011-hba` shifts `expansion_rom_axi` (`0xbf813274`) to match the running bank (`0x18_40340000` for Bank 1, `0x18_40740000` for Bank 2), matching stock `aap1.mem` so BIOS/UEFI always reads the Option ROM of the active bank.
-- **Clean OS handoff:** The UEFI driver invokes `soft_reset_nosleep()` on `EVT_SIGNAL_EXIT_BOOT_SERVICES` (with zero Boot Services calls) and `Stop()`. Under Legacy BIOS, Linux's `pm8011_hba.ko` resets and cleanly takes over the controller during `probe`.
-- **Zero-PM-switch Legacy `INT 13h` hot path:** Hardware-verified on P212, PCI `BAR4` (256 B I/O ports) mirrors `BAR0+0x00..0xff`, so `INT 13h` command submission and completion polling use direct `inl`/`outl` instructions without switching CPU modes; `CfgTable` (`BAR0+0x1000`) uses a self-contained 16→32→16-bit Protected Mode thunk that restores clean 64 KiB real-mode segment limits.
+## Building & Packaging
 
-## Build & Verify
+From the repository root (see [`docs/building.md`](../docs/building.md) for prerequisites):
 
 ```sh
-# 1. Host unit tests (Rust + C ASan/UBSan)
-make -C option-rom/legacy test
-cargo test --manifest-path option-rom/uefi/Cargo.toml
+# Run Legacy C (ASan/UBSan) and UEFI Rust unit tests
+make test-option-rom
 
-# 2. Build both Option ROM binaries
-make -C option-rom/legacy all verify
-cargo build --manifest-path option-rom/uefi/Cargo.toml --release --target x86_64-unknown-uefi
+# Build Legacy + UEFI drivers and pack combined dist/pm8011-option-rom.bin (class 01:07:00 SAS)
+make option-rom
 
-# 3. Assemble combined Legacy + UEFI x64 PCI Option ROM
-./tools/rust/target/release/pm8011-fwtool build-option-rom \
-  --legacy option-rom/legacy/pm8011-legacy.rom \
-  --uefi option-rom/uefi/target/x86_64-unknown-uefi/release/pm8011-uefi.efi \
-  pm8011-option-rom.bin
-./tools/rust/target/release/pm8011-fwtool inspect-rom pm8011-option-rom.bin
-
-# 4. Build boot-capable 4 MiB HBA flash image from your card's stock Bank 1 dump
+# Embed into your local 4 MiB HBA flash image (see docs/getting-started.md)
 ./tools/rust/target/release/pm8011-fwtool build-hba-image \
-  bank1-stock.bin firmware/out/pm8011-hba.stripped.elf pm8011-hba-boot-4mib.bin \
-  --with-wcs --option-rom pm8011-option-rom.bin
-./tools/rust/target/release/pm8011-fwtool verify pm8011-hba-boot-4mib.bin
+    bank1-stock.bin firmware/out/pm8011-hba.stripped.elf pm8011-hba-4mib.bin \
+    --with-wcs --option-rom dist/pm8011-option-rom.bin --pci-class sas
 ```

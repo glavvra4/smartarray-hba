@@ -127,7 +127,7 @@ Core 4 is released when `cfg[0x20]` bit 0 is set (`0xbfc04160`), core 0 when bit
 | `0x00000000..` | `0x80000000` / `0xa0000000`, TLB `0x40000000` | DDR2; capacity from DIMM SPD | `0xbfc06b24`, §6 |
 | `0x18000000..0x187fffff` | `0x98…` / `0xb8…` | 8 MiB NOR flash, two 4 MiB banks (`+0`, `+0x400000`) | `0xbfc01364..70` |
 | `0x18a10000` | `0xb8a10000` | HR timer (core 0 view) | §7.1 |
-| `0x1c400000..` | `0x9c4…` / `0xbc4…` | Shared SRAM (GSM), core 2 view | `0xbfc00e6c` |
+| `0x1c400000..` | `0x9c4…` / `0xbc4…` (lower 1 MiB); `0x9c6…` (High-GSM Bank 2 `0x1c600000..0x1c67ffff` — **cached `kseg0` only**) | Shared SRAM (GSM), core 2 view | `0xbfc00e6c`; 6 stock images + live P212 |
 | `0x1c810000`, `0x1fc10000` | `0xbc81…`, `0xbfc1…` | HR timer (core 4 and core 2 views) | `0xe00a19bc` |
 | `0x1ca00000` | `0xbca00000` | MBIC: **local** core's own registers | §4.1 |
 | `0x1f800000..0x1fbfffff` | `0xbf8…` | SoC peripherals | §4 |
@@ -198,7 +198,7 @@ Also in SRAM: `0xbc400400` (core mailbox, §2.5), `0xbc410180` (temporary DDR-tr
 | `+400..474` | Interrupt controller (CICINT) | §7.2 |
 | `+4c8` | NMI source status, bit layout matches mask `+418` | `aap1 0x9c61e914` |
 
-Address windows (values in 64 KiB physical address units, `0xbfc06950..6bc0`, `0xe009ecbc..ef84`):
+Address windows (values in 64 KiB physical address units, written to bits `31:16` of the `limit`/`base` registers, i.e. `unit << 16`, such as `0x1c670000` / `0x1c400000`; `0xbfc06950..6bc0`, `0xe009ecbc..ef84`):
 
 | Offsets | Limit / Base | Target |
 |---|---|---|

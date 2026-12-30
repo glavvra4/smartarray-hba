@@ -1,102 +1,57 @@
-# Packaging: DKMS, `softdep hpsa`, initramfs, and Release Bundles
+# Packaging, DKMS & Disk Verification
 
-| Path | Description |
-|---|---|
-| [`build-dkms.sh`](build-dkms.sh) | Builds `pm8011-hba-dkms-<version>.tar.gz` and `pm8011-hba-dkms_<version>_all.deb` |
-| [`modprobe.d/pm8011-hba.conf`](modprobe.d/pm8011-hba.conf) | `softdep hpsa pre: pm8011_hba` |
-| [`initramfs-tools/hooks/pm8011-hba`](initramfs-tools/hooks/pm8011-hba) | `initramfs-tools` hook bundling the module, local WCS microcode, and `softdep` config |
-| [`../tools/scripts/build-release.sh`](../tools/scripts/build-release.sh) | Builds the complete release bundle (firmware, PCI Option ROM, host CLI tools, DKMS packages, checksums) |
-| [`../tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) | Automated data-integrity test harness on a dedicated test disk; **destroys all data on target disk** |
+| Path | Role |
+| --- | --- |
+| [`build-dkms.sh`](build-dkms.sh) | Builds `pm8011-hba-dkms_<ver>_all.deb` and `pm8011-hba-dkms-<ver>.tar.gz` |
+| [`modprobe.d/pm8011-hba.conf`](modprobe.d/pm8011-hba.conf) | `softdep hpsa pre: pm8011_hba` (load ahead of `hpsa` without blacklisting it) |
+| [`initramfs-tools/hooks/pm8011-hba`](initramfs-tools/hooks/pm8011-hba) | Bundles `pm8011_hba.ko`, `softdep` config, and local `/lib/firmware/pm8011/wcs_rev*.bin` into `initrd` |
+| [`../tools/scripts/build-release.sh`](../tools/scripts/build-release.sh) | Assembles a complete open-source release bundle + `SHA256SUMS` |
+| [`../tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) | Automated scratch-disk integrity harness (**destroys all data on target disk**) |
 
 Every script supports `--help`.
 
-## DKMS Packages
+## DKMS Installation
 
-Building the DKMS packages requires `dpkg-deb`, `tar`, and `gzip` (kernel headers are not needed at package build time; the default version is read from `PACKAGE_VERSION` in `driver/linux/dkms.conf`):
+Build packages from the repository root (`make dkms` or `packaging/build-dkms.sh --version 0.3.0 --out dist`), then install:
 
+**Debian, Ubuntu, and Proxmox VE:**
 ```sh
-packaging/build-dkms.sh --version 0.2.0 --out dist
-```
-
-Installing on Debian, Ubuntu, and Proxmox VE compiles `pm8011_hba.ko` for every installed kernel that has headers (`linux-headers-*`, `proxmox-default-headers` / `pve-headers`), installs the `initramfs-tools` hook to `/usr/share/initramfs-tools/hooks/pm8011-hba`, and updates `initramfs` for those kernels:
-
-```sh
-sudo apt install ./dist/pm8011-hba-dkms_0.2.0_all.deb
+sudo apt install ./dist/pm8011-hba-dkms_0.3.0_all.deb
 dkms status -m pm8011-hba
 ```
 
-If the module fails to build for the currently running kernel, installation fails; failures for other installed kernels emit a warning. On systems with UEFI Secure Boot enabled, the DKMS signing key must be enrolled in MOK or the kernel will refuse to load the module.
+The `.deb` recommends `linux-headers-amd64 | linux-headers-generic | proxmox-default-headers | pve-headers`, compiles `pm8011_hba.ko` for every kernel with headers installed, installs the `softdep` rule and `/usr/share/initramfs-tools/hooks/pm8011-hba`, and updates `initramfs`. With UEFI Secure Boot enabled, enroll your DKMS MOK key so the kernel accepts the signed module.
 
-Manual installation from the source tarball (without `.deb`):
-
+**Distro-independent tarball:**
 ```sh
-sudo tar -xzf pm8011-hba-dkms-0.2.0.tar.gz -C /usr/src
-sudo dkms install -m pm8011-hba -v 0.2.0
-sudo install -m 0644 /usr/src/pm8011-hba-0.2.0/modprobe.d/pm8011-hba.conf /etc/modprobe.d/
-sudo install -m 0755 /usr/src/pm8011-hba-0.2.0/initramfs-tools/hooks/pm8011-hba /etc/initramfs-tools/hooks/
+sudo tar -xzf pm8011-hba-dkms-0.3.0.tar.gz -C /usr/src
+sudo dkms install -m pm8011-hba -v 0.3.0
+sudo install -m 0644 /usr/src/pm8011-hba-0.3.0/modprobe.d/pm8011-hba.conf /etc/modprobe.d/
+sudo install -m 0755 /usr/src/pm8011-hba-0.3.0/initramfs-tools/hooks/pm8011-hba /etc/initramfs-tools/hooks/
 sudo update-initramfs -u
 ```
 
-`build-dkms.sh` copies `dkms.conf` from `driver/linux/` and substitutes the target package version.
+**Why `softdep` instead of `blacklist hpsa`:** Both stock RAID and `pm8011-hba` controllers share PCI ID `103c:323a`. `softdep hpsa pre: pm8011_hba` lets `pm8011_hba` claim HBA-flashed cards first and return `-ENODEV` on stock cards, so any co-installed stock Smart Array controllers continue working under `hpsa` (requires `CONFIG_SCSI_HPSA=m`).
 
-## Why `softdep` Instead of `blacklist hpsa`
+## WCS Microcode & `initramfs`
 
-Controllers running `pm8011-hba` and stock HPE Smart Array controllers share the same PCI ID (`103c:323a`). Using `softdep hpsa pre: pm8011_hba` ensures `pm8011_hba` loads before `hpsa`: it binds to cards carrying the `PM8011H` signature and returns `-ENODEV` without touching stock cards, letting `hpsa` claim them normally. Using `blacklist hpsa` instead would leave any co-installed stock Smart Array controllers in the same server without a driver.
-
-Note: if `hpsa` is built directly into the kernel (`CONFIG_SCSI_HPSA=y`) rather than as a loadable module (`=m`), `modprobe.d` `softdep` directives do not apply to it.
-
-## WCS Microcode and `initramfs`
-
-Without SAS WCS microcode, a card running `pm8011-hba` operates without disk access. Proprietary WCS binaries are **not** included in the repository or DKMS packages. Extract `wcs_rev1.bin` (ASIC rev B) or `wcs_rev2.bin` (ASIC rev C, including P212) from your own card's verified stock flash dump ([Flashing and Recovery §3.4](../docs/flashing-and-recovery.md#34-pm8011-hba)) and place it in `/lib/firmware/pm8011/`.
-
-The `initramfs-tools` hook copies any `/lib/firmware/pm8011/wcs_rev*.bin` present on the local machine into `initrd`, so regenerate `initramfs` after placing the file:
+Proprietary WCS microcode is never included in DKMS packages. If your flashed image does not embed WCS (`--with-wcs`), extract `wcs_rev2.bin` / `wcs_rev1.bin` from your own backup ([`docs/getting-started.md`](../docs/getting-started.md#3-extract-your-cards-wcs-microcode)), place it in `/lib/firmware/pm8011/`, and rebuild `initramfs`:
 
 ```sh
 sudo update-initramfs -u
 lsinitramfs /boot/initrd.img-$(uname -r) | grep pm8011
 ```
 
-> **Note:** An `initrd` generated with your local `wcs_rev*.bin` contains proprietary vendor microcode and must not be redistributed.
+Do not redistribute an `initrd` containing your extracted `wcs_rev*.bin`.
 
-## Release Bundle
+## Release Bundles & Disk Verification
 
-Building a full release bundle requires `rustup` with the toolchain pinned in `firmware/rust-toolchain.toml` (`1.100.1` + `rust-src`), `binutils-mipsel-linux-gnu`, `dpkg-deb`, `gcc` (with `-m16` / multilib support for the 16-bit Legacy Option ROM), `make`, `python3`, the `x86_64-unknown-uefi` target for the UEFI Option ROM driver, and optionally the `musl` target for statically linked host CLI binaries:
-
-```sh
-rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl x86_64-unknown-uefi
-tools/scripts/build-release.sh --version 0.2.0 --out dist
-```
-
-If the `musl` target is not installed, native-architecture CLI binaries are built dynamically with a warning; cross-architecture CLI builds require `musl`. The git tree must be clean unless `--allow-dirty` is passed.
-
-The release bundle contains **only** artifacts built from this repository — never stock HPE firmware images or `wcs_rev*.bin` files — and `build-release.sh` refuses to write into a directory containing unrelated files:
-
-| Artifact | Contents |
-|---|---|
-| `pm8011-hba-<version>.elf`, `.stripped.elf` | HBA firmware (MIPS32r2) with and without debug symbols |
-| `pm8011-boot-<version>.bin` | `ila-boot` bootloader block |
-| `pm8011-payload-<version>.elf` | `pm8011-boot` payload for ILA boot (`ila-payload`) |
-| `pm8011-legacy-<version>.rom` | 16-bit Legacy BIOS Option ROM (`INT 13h`, ≤ 16 KiB) |
-| `pm8011-uefi-<version>.efi` | UEFI x86_64 Boot Service Driver (PE32+) |
-| `pm8011-option-rom-<version>.bin` | Combined PCI Option ROM (Legacy + UEFI x64) |
-| `pm8011-fwtool-<version>-linux-<arch>` | Host flash/image utility (`x86_64` / `aarch64`) |
-| `pm8011-vfio-<version>-linux-<arch>` | Host VFIO diagnostic utility (`x86_64` / `aarch64`) |
-| `pm8011-hba-dkms-<version>.tar.gz`, `pm8011-hba-dkms_<version>_all.deb` | Linux DKMS driver packages |
-| `SHA256SUMS` | SHA-256 checksums of all bundle files |
-
-Verify downloaded release artifacts with:
-
-```sh
-sha256sum -c SHA256SUMS
-```
-
-## Disk Verification
-
-Use [`tools/scripts/verify-disk.sh`](../tools/scripts/verify-disk.sh) only on a dedicated scratch disk attached to a controller bound to `pm8011_hba`. **All existing data on the target disk will be destroyed.**
-
-```sh
-sudo tools/scripts/verify-disk.sh --device /dev/disk/by-id/<test-disk> --pci 0000:01:00.0 --mode quick --i-understand-this-destroys-data
-sudo RUNTIME=3600 tools/scripts/verify-disk.sh --device /dev/disk/by-id/<test-disk> --mode soak --i-understand-this-destroys-data
-```
-
-Exit codes: `0` = PASS, `1` = FAIL, `2` = pre-flight refusal before any write. Run logs are written under `dist/verify-disk/`. For the full verification matrix, see [Verification and Stress-Testing Plan §5](../docs/testing.md#5-level-3-phy-drives-and-data-integrity).
+- **Build a full release bundle** (firmware ELFs, Option ROMs, static `musl` CLIs, DKMS packages, and `SHA256SUMS`; see [`docs/building.md`](../docs/building.md)):
+  ```sh
+  make release VERSION=0.3.0
+  ```
+- **Run destructive disk integrity verification** on a dedicated scratch drive (see [`docs/testing.md`](../docs/testing.md#4-automated-disk-integrity-testing-verify-disksh) for safety rules and `fio` profiles):
+  ```sh
+  sudo tools/scripts/verify-disk.sh --device /dev/disk/by-id/<scratch-disk> --pci 0000:01:00.0 --mode quick --i-understand-this-destroys-data
+  sudo RUNTIME=3600 tools/scripts/verify-disk.sh --device /dev/disk/by-id/<scratch-disk> --mode soak --i-understand-this-destroys-data
+  ```

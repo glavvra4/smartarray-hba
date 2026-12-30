@@ -22,7 +22,7 @@ if [[ -f $repo_root/driver/linux/dkms.conf ]]; then
     default_version=$(sed -nE "s/^PACKAGE_VERSION=[\"']?([^\"'[:space:]]+)[\"']?[[:space:]]*\$/\\1/p" \
         "$repo_root/driver/linux/dkms.conf" | head -n 1 || true)
 fi
-version=${default_version:-0.2.1}
+version=${default_version:-0.3.0}
 out_dir=$repo_root/dist
 target_arch=x86_64
 with_firmware=1
@@ -48,7 +48,7 @@ Builds the release artifact bundle from repository sources:
   pm8011-hba-dkms-<version>.tar.gz, pm8011-hba-dkms_<version>_all.deb
   SHA256SUMS                                 checksums of all bundle files
 
-  --version <version>     bundle version (default: read from driver/linux/dkms.conf, fallback 0.2.1)
+  --version <version>     bundle version (default: read from driver/linux/dkms.conf, fallback 0.3.0)
   --out <dir>             output directory (default: dist in repository root).
                           Existing files of the same version are replaced; any foreign file aborts the build
   --target-arch <arch>    x86_64, aarch64, or both for host CLI tools (default: x86_64)

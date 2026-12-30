@@ -1,27 +1,19 @@
-# Reverse Engineering HPE Smart Array (PM8011 / SRC 8x6G)
+# Reverse-Engineering Reference (PMC-Sierra PM8011 / SRC 8x6G)
 
-This directory contains reproducible text-based reverse-engineering reference documentation for the PMC-Sierra PM8011 (SRC 8x6G) controller family used on HPE Smart Array P212 / P410 / P410i / P411 / P812 boards:
+Text-based hardware register maps and stock HPE firmware format notes for the **PMC-Sierra PM8011** controller family (`103c:323a`):
 
-- [`firmware-layout/stock-6.64-layout.md`](firmware-layout/stock-6.64-layout.md) — 4 MiB stock firmware image layout (HPE 6.64 / `CP027071`), CPQ_LZH (LZHUF) container format, GHS-LZSS bootblock data, checksums (8-bit additive and CRC-32/BZIP2), dual-bank selection, ILA ELF loader, BMIC flash protocol, and NOR CFI driver.
-- [`registers/pm8011-memory-uart-boot.md`](registers/pm8011-memory-uart-boot.md) — early ILA boot trace, physical memory and TLB maps, MMIO windows, MBIC, UART (16550), DDR2 initialization, timers, interrupt controller (CICINT/NMI), TWI/SEEPROM, and GPIO.
-- [`registers/pm8011-pcie-dma.md`](registers/pm8011-pcie-dma.md) — PCIe Endpoint (DesignWare), BARs, ATU translation windows, BDMA scatter/gather engine, GSM hardware ring queues, MSI-X / MSI / INTx, and host command/completion paths.
-- [`registers/pm8011-sas-phy.md`](registers/pm8011-sas-phy.md) — SAS/SATA subsystem, PHY/SERDES registers, HSST sequencer microcode (WCS), initstring register overrides, ITCT/IOST/SGL structures, and SSP/STP/SMP frame formats.
+- [`firmware-layout/stock-6.64-layout.md`](firmware-layout/stock-6.64-layout.md) — Stock HPE `6.64` 4 MiB / 8 MiB flash layout, `CPQ_LZH` container format, checksums, dual-bank selector, ILA ELF loader, BMIC protocol, and NOR CFI driver.
+- [`registers/pm8011-memory-uart-boot.md`](registers/pm8011-memory-uart-boot.md) — MIPS 34K memory map, ILA startup, MBIC, UART (`16550`), DDR2 DMC/PHY, timers, interrupts, TWI/SEEPROM, and GPIO.
+- [`registers/pm8011-pcie-dma.md`](registers/pm8011-pcie-dma.md) — PCIe Endpoint (DesignWare), BARs, ATU windows, BDMA scatter/gather engine, GSM hardware queues, and MSI-X / MSI / INTx.
+- [`registers/pm8011-sas-phy.md`](registers/pm8011-sas-phy.md) — 8-lane SAS/SATA PHY, SERDES, HSST WCS microcode, `initstring` overrides, ITCT/IOST/SGL structures, and SSP/STP/SMP frame formats.
 
-See also the higher-level project documentation:
-- [`../docs/architecture.md`](../docs/architecture.md)
-- [`../docs/protocol.md`](../docs/protocol.md)
-- [`../docs/flashing-and-recovery.md`](../docs/flashing-and-recovery.md)
+See also [`../docs/architecture.md`](../docs/architecture.md), [`../docs/protocol.md`](../docs/protocol.md), [`../docs/getting-started.md`](../docs/getting-started.md), and [`../docs/recovery.md`](../docs/recovery.md).
 
-## Verification Tags
+## Evidence Tags & Binary Policy
 
-All technical documents in this directory mark claims by evidence level:
-
-- `[verified]` — confirmed on live hardware or cross-checked against an authoritative external source (e.g., Linux `hpsa` / `pm8001` headers).
-- `[static]` — directly observed in disassembly or binary dumps of the stock firmware.
+- `[verified]` — confirmed on live hardware or authoritative headers (`hpsa` / `pm8001`).
+- `[static]` — observed directly in stock firmware disassembly or binary structure.
 - `[inferred]` — deduced from multiple observations; not directly proven.
-- `[unverified]` — hypothesis, recalled from memory, or not yet established; verify before relying on it.
+- `[unverified]` — hypothesis; verify before relying on it.
 
-## Binary Artifact Policy
-
-- Raw flash dumps, HPE firmware update packages, extracted vendor binaries (including HSST WCS microcode tables), and Ghidra databases are **never committed** to this repository.
-- Inspection, checksum verification, unpacking, and HBA image assembly are implemented in `pm8011-fwtool` ([`../tools/rust/crates/pm8011-fwtool/`](../tools/rust/crates/pm8011-fwtool/)).
+Raw flash dumps, HPE update packages, extracted vendor binaries (including `wcs_rev*.bin`), and Ghidra databases are **never committed** to this repository; image tooling lives in [`../tools/rust/`](../tools/rust/).

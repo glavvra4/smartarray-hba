@@ -75,7 +75,7 @@ if [[ -z $version ]]; then
             "$src_dir/dkms.conf" | head -n 1)
         [[ -n $version ]] || die "$src_dir/dkms.conf: failed to read PACKAGE_VERSION"
     else
-        version=0.2.1
+        version=0.3.0
     fi
 fi
 # The version goes into file names, dkms.conf, the maintainer scripts and the version field of Debian.

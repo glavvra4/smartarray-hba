@@ -347,7 +347,7 @@ Implications `[inferred]`:
 - Whether IOP switches its read window immediately after `0xF7` or only after reboot is not established `[unverified]`.
 - ILA falls back to the previous bank only on checksum failure (§3.5). A broken image with valid checksums stays selected, and BMIC is unavailable without stock IOP.
 
-Implementation: [`driver/vfio/src/bmic.rs`](../../driver/vfio/src/bmic.rs); flashing and recovery procedure: [`docs/flashing-and-recovery.md`](../../docs/flashing-and-recovery.md).
+Implementation: [`driver/vfio/src/bmic.rs`](../../driver/vfio/src/bmic.rs); flashing and recovery procedures: [`docs/getting-started.md`](../../docs/getting-started.md) and [`docs/recovery.md`](../../docs/recovery.md).
 
 ### 3.8. NOR Flash Driver in IOP
 
