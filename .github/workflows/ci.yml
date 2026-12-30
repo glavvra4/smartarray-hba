@@ -80,7 +80,7 @@ jobs:
 
       - name: Build DKMS tarball & .deb
         run: |
-          make dkms VERSION=0.3.1
+          make dkms VERSION=0.3.2
           ls -la dist/
-          dpkg-deb --info dist/pm8011-hba-dkms_0.3.1_all.deb
-          dpkg-deb --contents dist/pm8011-hba-dkms_0.3.1_all.deb
+          dpkg-deb --info dist/pm8011-hba-dkms_0.3.2_all.deb
+          dpkg-deb --contents dist/pm8011-hba-dkms_0.3.2_all.deb

@@ -738,7 +738,7 @@ static int pm8011_wait_command(struct pm8011_queue *q, struct pm8011_cmd_slot *s
 		return 0;
 
 	if (target_id >= PM8011_MIN_HANDLE && pm8011_has_expander(q->hba)) {
-		int tid = pm8011_find_target_by_handle(q->hba, target_id);
+		int tid = pm8011_find_target_for_reset(q->hba, target_id);
 		struct pm8011_cqe reset_cqe;
 
 		dev_err(&q->hba->pdev->dev,
@@ -2338,7 +2338,7 @@ static void __exit pm8011_module_exit(void)
 module_exit(pm8011_module_exit);
 
 MODULE_DESCRIPTION("HPE Smart Array on the PM8011 with the PM8011-HBA firmware");
-MODULE_VERSION("0.3.1");
+MODULE_VERSION("0.3.2");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE(PM8011_WCS_REV_B);
 MODULE_FIRMWARE(PM8011_WCS_REV_C);

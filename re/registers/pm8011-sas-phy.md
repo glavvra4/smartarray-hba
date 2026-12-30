@@ -749,7 +749,7 @@ Word `+0x00` flag bits `[static]`:
 |---|---|
 | 29 | Data-In / read from drive (`req+0x2e == 1`) |
 | 20 | Non-data: `len == 0`, plus STP protocols 1, 2, 4 (`0x9c8602dc..318`) |
-| 21 | `req+0x2d` bit 0 (`0x9c860320..38`); set by SATL for ATA PASS-THROUGH `CK_COND` (`0x9c8633c0..cc`, `3540..4c`) — likely requests D2H FIS return even on success `[inferred]` |
+| 21 | `req+0x2d` bit 0 (`0x9c860320..38`); set by SATL for ATA PASS-THROUGH `CK_COND` (`0x9c8633c0..cc`, `3540..4c`) `[verified]`: for Non-Data and DMA commands hardware delivers `op0 0x80000200` with D2H FIS (`hdr+0x2c` + `0x7f`); for PIO Data-In (SATA 3.x §11.7 has no trailing Register D2H FIS) hardware delivers `op0 0x00000200` without a frame (stock fast-path `0x9c85c39c` → `fis_len = 0`, SATL `0x9c8641c4..0x9c8642b4`) |
 | 28 | Always set for SSP COMMAND (`0x9c8418a4`), never set for STP (`0x9c860528..48`); exact HW effect `[unverified]` — replicate verbatim |
 
 | Offset | Software Portion |
@@ -836,7 +836,7 @@ Protocol codes (`req+0x2c`):
 
 16-byte IMQ entry `[static]`: `+0x00` opcode `[4:1]` & PHY `[10:8]`; `+0x04` ITCT; `+0x06` IOST + gen; `+0x08` status (bit 31 = received frame attached); `+0x0c` frame header offset (ring `0x7e`). Frame header: `+0x00[15:0]` length, `+0x04` bit 30 = payload buffer present, `[22:0]` buffer offset (ring `0x7f`). Return both slots after handling.
 
-**SATA FIS stitching `[static]`:** For SATA FISes (`D2H`, `SDB`, etc.), the first 4 bytes reside in `hdr+0x2c` and the remaining bytes in the ring `0x7f` buffer (same split as SMP replies, `0x80348334..0x80348468`). IDENTIFY frames reside in the header starting at `+0x10`; SSP responses reside wholly in the ring `0x7f` buffer.
+**SATA FIS stitching `[verified]`:** For SATA FISes (`D2H`, `SDB`, etc.) on both direct SATA links and behind a SAS expander, the first 4 bytes reside in `hdr+0x2c` and the remaining bytes in the ring `0x7f` buffer (same split as SMP replies, `0x80348334..0x80348468`). Note that `hdr[0]` bit 16 marks a physical SAS link (not the frame protocol), so hardware sets bit 16 = 1 on STP FISes arriving through a SAS expander as well; stock `aap2.mem` only tests bit 16 on unsolicited frames (`op3 0x80000040`, `0x8034ab1c`), never on command responses (`0x80347c0c..cb4`, `0x80348dd8`, `0x80348b9c`). IDENTIFY frames reside inline in the header starting at `+0x10`; SSP responses reside wholly in the ring `0x7f` buffer.
 
 | Opcode | Handler | Meaning |
 |---|---|---|

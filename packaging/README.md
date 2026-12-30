@@ -12,11 +12,11 @@ Every script supports `--help`.
 
 ## DKMS Installation
 
-Build packages from the repository root (`make dkms` or `packaging/build-dkms.sh --version 0.3.1 --out dist`), then install:
+Build packages from the repository root (`make dkms` or `packaging/build-dkms.sh --version 0.3.2 --out dist`), then install:
 
 **Debian, Ubuntu, and Proxmox VE:**
 ```sh
-sudo apt install ./dist/pm8011-hba-dkms_0.3.1_all.deb
+sudo apt install ./dist/pm8011-hba-dkms_0.3.2_all.deb
 dkms status -m pm8011-hba
 ```
 
@@ -24,10 +24,10 @@ The `.deb` recommends `linux-headers-amd64 | linux-headers-generic | proxmox-def
 
 **Distro-independent tarball:**
 ```sh
-sudo tar -xzf pm8011-hba-dkms-0.3.1.tar.gz -C /usr/src
-sudo dkms install -m pm8011-hba -v 0.3.1
-sudo install -m 0644 /usr/src/pm8011-hba-0.3.1/modprobe.d/pm8011-hba.conf /etc/modprobe.d/
-sudo install -m 0755 /usr/src/pm8011-hba-0.3.1/initramfs-tools/hooks/pm8011-hba /etc/initramfs-tools/hooks/
+sudo tar -xzf pm8011-hba-dkms-0.3.2.tar.gz -C /usr/src
+sudo dkms install -m pm8011-hba -v 0.3.2
+sudo install -m 0644 /usr/src/pm8011-hba-0.3.2/modprobe.d/pm8011-hba.conf /etc/modprobe.d/
+sudo install -m 0755 /usr/src/pm8011-hba-0.3.2/initramfs-tools/hooks/pm8011-hba /etc/initramfs-tools/hooks/
 sudo update-initramfs -u
 ```
 
@@ -48,7 +48,7 @@ Do not redistribute an `initrd` containing your extracted `wcs_rev*.bin`.
 
 - **Build a full release bundle** (firmware ELFs, Option ROMs, static `musl` CLIs, DKMS packages, and `SHA256SUMS`; see [`docs/building.md`](../docs/building.md)):
   ```sh
-  make release VERSION=0.3.1
+  make release VERSION=0.3.2
   ```
 - **Run destructive disk integrity verification** on a dedicated scratch drive (see [`docs/testing.md`](../docs/testing.md#4-automated-disk-integrity-testing-verify-disksh) for safety rules and `fio` profiles):
   ```sh
